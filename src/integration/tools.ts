@@ -46,7 +46,7 @@ export function registerCompressionTools(ctx: Context, engine: ContextCompressio
         defineTool({
             name: RELEASE_TOOL,
             description:
-                "Queue consumed tool-result bodies or individual attachments for batch release. Returns queued/settled IDs; applied releases leave recoverable placeholders.",
+                "Mark consumed tool-result bodies or individual attachments for queued batch release. The plugin schedules actual release. Returns queued/settled IDs; released originals remain recoverable. Call directly or in a run_code program that calls no other tools. Mixing release with other tools is forbidden; earlier completed calls are not rolled back.",
             parameters: {
                 ids: {
                     type: "array",
@@ -160,15 +160,17 @@ export function registerCompressionTools(ctx: Context, engine: ContextCompressio
                     .max(128)
                     .parse(args.limit ?? engine.releasePolicy.catalogLimit);
                 const reminder = await engine.releaseReminder(agent, exec.signal);
+                const scheduling = await engine.schedulingStatus(agent, exec.signal, limit);
                 const view = catalog(
                     engine.state(agent.session),
                     engine.releasePolicy,
                     limit,
                     ids,
                     engine.summaryPolicy,
+                    scheduling.releaseBatch.pendingReasons,
                 );
                 return {
-                    scheduling: await engine.schedulingStatus(agent, exec.signal, limit),
+                    scheduling,
                     reminders: {
                         ...reminder,
                         state: { ...reminder.state },

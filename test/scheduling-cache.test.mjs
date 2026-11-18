@@ -43,7 +43,6 @@ for (const [cacheReadTokens, cacheState, ratio, basis] of [
         assert.equal(status.plan.cacheState, cacheState);
         assert.equal(status.plan.effectiveCacheReadRatio, ratio);
         assert.equal(status.diagnostic.economics.cacheBasis, basis);
-        assert.equal(status.plan.cacheExpired, false);
         assert.ok(
             status.plan.initialRebuildPenalty > 0,
             "a historical cache miss grants no current rebuild credit",

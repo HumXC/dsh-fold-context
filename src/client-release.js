@@ -94,10 +94,10 @@ function ReleaseReason({ reason, t }) {
 function ReleaseItemDetail({ item, status, pendingReason, t, id, close }) {
     const fields = [
         ["targets", displayId(item.id)],
-        ["result", t(status)],
+        ["result", t(status === "pending" ? "pendingAfterBatch" : status)],
         ["source", text(item.tool) || (text(item.kind) ? t(item.kind) : "")],
         ["attachmentOwner", item.ownerId ? displayId(item.ownerId) : ""],
-        ["waitingReason", pendingReason ? t(pendingReason) : ""],
+        ["snapshotWaitingReason", pendingReason ? t(pendingReason) : ""],
     ].filter(([, value]) => value);
     const preview = text(item.preview);
     return h(
@@ -315,24 +315,28 @@ function ReleaseReportDetails({ report, t }) {
                     "data-release-group": index,
                 },
                 h(ReleaseReason, { reason: group.reason, t }),
-                ...group.rows.map((row) =>
-                    h(CompactReleaseIds, {
+                ...group.rows.map((row) => {
+                    const statusLabel = t(
+                        row.status === "pending" ? "pendingAfterBatch" : row.status,
+                    );
+                    return h(CompactReleaseIds, {
                         key: JSON.stringify([row.status, row.pendingReason]),
                         scope: JSON.stringify([group.reason, row.status, row.pendingReason]),
                         items: row.items,
                         status: row.status,
                         pendingReason: row.pendingReason,
                         label: row.pendingReason
-                            ? `${t(row.status)} · ${t(row.pendingReason)}`
-                            : t(row.status),
+                            ? `${statusLabel} · ${t(row.pendingReason)}`
+                            : statusLabel,
                         t,
                         active,
                         select,
                         detailId,
-                    }),
-                ),
+                    });
+                }),
             ),
         ),
+        h("p", { className: "fc-note" }, t("reportSnapshot")),
         h("p", { className: "fc-note" }, t("retained")),
     );
 }

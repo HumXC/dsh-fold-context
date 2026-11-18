@@ -1,14 +1,16 @@
 import type { FoldCompactionConfig } from "../config.js";
+import { parseTokenCount } from "./token-count.js";
 import type { SummaryPolicy } from "./summary-policy.js";
 import type { SchedulingPolicy } from "./scheduler.js";
 import type { ReminderPolicy } from "./reminder.js";
 type Words = { zh: string; en: string };
 export interface PolicyField {
     key: string;
-    type: "integer" | "number" | "boolean" | "enum";
+    type: "integer" | "number" | "boolean" | "enum" | "tokens";
     label: Words;
     help: Words;
     default: number | boolean | string | null;
+    control?: "range";
     min?: number;
     max?: number;
     optional?: boolean;
@@ -67,7 +69,7 @@ export const POLICY_GROUPS: PolicyGroup[] = [
             ),
             field(
                 "targetTokens",
-                "integer",
+                "tokens",
                 null,
                 "最佳窗口（token）",
                 "Target window (tokens)",
@@ -99,9 +101,22 @@ export const POLICY_GROUPS: PolicyGroup[] = [
     },
     {
         key: "scheduling",
-        label: words("成本估算", "Cost assumptions"),
-        help: words("相对成本，无需实际价格。", "Relative costs; no currency prices required."),
+        label: words("释放偏好与摘要成本", "Release preference and summary costs"),
+        help: words(
+            "释放由真实缓存成本比和释放偏好决定。摘要成本比仅用于摘要经济性判断。",
+            "Releases use the actual cache read cost ratio and release preference. Summary cost ratios only affect summary economics.",
+        ),
         fields: [
+            field(
+                "releasePreference",
+                "integer",
+                50,
+                "释放偏好",
+                "Release preference",
+                "0 优先节省缓存重建成本，100 优先释放上下文。默认 50；继承时由 Agent 预设决定。",
+                "0 prioritizes cache rebuild cost; 100 prioritizes freeing context. Default 50; inherited values come from the Agent preset.",
+                { min: 0, max: 100, control: "range" },
+            ),
             field(
                 "summaryInputRatio",
                 "number",
@@ -120,16 +135,6 @@ export const POLICY_GROUPS: PolicyGroup[] = [
                 "Summary output cost ratio",
                 "相对于主会话未缓存输入的成本。",
                 "Relative to primary uncached input.",
-                { min: 0, max: Number.MAX_SAFE_INTEGER },
-            ),
-            field(
-                "cacheTtlMs",
-                "integer",
-                0,
-                "缓存有效期假设（毫秒）",
-                "Assumed cache TTL (ms)",
-                "0 表示不按时间假定失效；仅在明确了解供应商缓存规则时填写。",
-                "0 disables time-based expiry assumptions; set only with known provider semantics.",
                 { min: 0, max: Number.MAX_SAFE_INTEGER },
             ),
         ],
@@ -206,6 +211,19 @@ export function normalizePolicyOverrides(input: unknown = {}): PolicyOverrides {
         if (!POLICY_GROUPS.some((group) => group.key === key)) invalid(key);
     const validate = (field: PolicyField, value: unknown, path: string): unknown => {
         if (value === undefined) return undefined;
+        if (field.type === "tokens") {
+            try {
+                value = parseTokenCount(value);
+                if (
+                    (field.min !== undefined && (value as number) < field.min) ||
+                    (field.max !== undefined && (value as number) > field.max)
+                )
+                    return invalid(path);
+                return value;
+            } catch {
+                return invalid(path);
+            }
+        }
         if (field.type === "boolean") {
             if (typeof value !== "boolean") invalid(path);
         } else if (field.type === "enum") {

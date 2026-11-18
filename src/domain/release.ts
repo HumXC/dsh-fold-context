@@ -21,11 +21,13 @@ export function pendingReleaseReason(
     state: LedgerState,
     entry: Entry,
     selectable: ReadonlySet<string>,
+    reasons: Readonly<Record<number, string>> = {},
 ): string | null {
     if (entry.status !== "queued") return null;
     if (entry.releaseMode === "inline") {
         if (state.activeStart !== null) return "summary_in_progress";
-        return canReleaseInline(state, entry) ? "awaiting_step_boundary" : "protocol_protection";
+        if (!canReleaseInline(state, entry)) return "protocol_protection";
+        return reasons[entry.currentSeq!] ?? "awaiting_evaluation";
     }
     if (!selectable.has(entry.id)) return "protocol_protection";
     if (state.activeStart !== null) return "summary_in_progress";

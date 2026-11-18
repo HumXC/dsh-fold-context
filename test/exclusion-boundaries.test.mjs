@@ -19,7 +19,7 @@ async function compactSurface(f) {
 }
 
 test("ambiguous native call IDs stay paired through modern release intent and summary filtering", async (t) => {
-    const f = await fixture();
+    const f = await fixture({ scheduling: { releasePreference: 100 } });
     t.after(f.close);
     f.session.append("turn/start", { turn: 1 });
     f.appendUser("Earlier evidence suitable for consolidation. ".repeat(200));
@@ -95,7 +95,7 @@ test("ambiguous native call IDs stay paired through modern release intent and su
     );
     const status = parsed(await f.invoke("context_status", { ids: [Number(tools[0].id)] }));
     assert.equal(status.entries[0].status, "queued");
-    assert.equal(status.entries[0].pendingReason, "awaiting_step_boundary");
+    assert.equal(status.entries[0].pendingReason, "scheduled_at_boundary");
     await compactSurface(f);
     const supplied = summaryRecords(f.calls[0].messages);
     assert.equal(

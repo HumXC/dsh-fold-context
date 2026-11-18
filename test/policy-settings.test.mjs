@@ -17,7 +17,7 @@ const defaults = () => ({
     reminders: resolveReminderPolicy(),
 });
 
-test("the clean catalog has four groups and ten fields; omitted overrides inherit without materializing defaults", () => {
+test("the catalog has four groups and ten fields; omitted overrides inherit without materializing defaults", () => {
     const original = defaults();
     const overrides = normalizePolicyOverrides();
     assert.deepEqual(POLICY_GROUPS.map((group) => group.key).sort(), [
@@ -111,11 +111,36 @@ test("legacy root fields, wrappers and removed settings fail without migration o
         { compaction: { thresholdRatio: 0.8 } },
         { scheduling: { paybackTurns: 24 } },
         { scheduling: { releaseMaxWaitSteps: 16 } },
+        { scheduling: { cacheTtlMs: 0 } },
+        { scheduling: { immediateReleaseSuffixTokens: 4000 } },
         { reminders: { ignoredBackoffSteps: [12, 24] } },
     ]) {
         assert.throws(() => normalizePolicyOverrides(overrides));
         assert.throws(() => fold.Config({ policyOverrides: overrides }));
         assert.throws(() => fold.Config({ policy: overrides }));
+    }
+});
+
+test("release preference is an integer from 0 to 100 with default 50 and inherited overrides", () => {
+    assert.equal(fold.Config({}).policy.scheduling.releasePreference, 50);
+    const preset = defaults();
+    const base = { ...preset, scheduling: { ...preset.scheduling, releasePreference: 75 } };
+    assert.equal(selectPolicyOverrides(base, {}).scheduling.releasePreference, 75);
+    for (const value of [0, 50, 100]) {
+        const policy = { scheduling: { releasePreference: value } };
+        assert.equal(normalizePolicyOverrides(policy).scheduling.releasePreference, value);
+        assert.equal(fold.Config({ policy }).policy.scheduling.releasePreference, value);
+        assert.equal(
+            fold.Config({ policyOverrides: policy }).policyOverrides.get().scheduling
+                .releasePreference,
+            value,
+        );
+    }
+    for (const value of [-1, 101, 0.5, "50", NaN, Infinity, null]) {
+        const policy = { scheduling: { releasePreference: value } };
+        assert.throws(() => normalizePolicyOverrides(policy));
+        assert.throws(() => fold.Config({ policy }));
+        assert.throws(() => fold.Config({ policyOverrides: policy }));
     }
 });
 
@@ -129,7 +154,7 @@ test("all field types and numeric boundaries share strict Host validation", () =
                       ? ["invalid", 1, null]
                       : [
                             null,
-                            "1",
+                            ...(field.type === "tokens" ? ["2kabc", "1.0001k"] : ["1"]),
                             NaN,
                             Infinity,
                             ...(field.min === undefined ? [] : [field.min - 1]),

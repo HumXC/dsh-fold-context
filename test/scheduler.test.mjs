@@ -248,7 +248,9 @@ test("removed knobs and malformed inputs are rejected", () => {
         { minIntervalSteps: 0 },
         { releaseMaxWaitSteps: 1 },
         { cacheReadRatio: 1.1 },
-        { cacheTtlMs: -1 },
+        { releasePreference: -1 },
+        { releasePreference: 101 },
+        { releasePreference: 0.5 },
         { summaryOutputRatio: Infinity },
     ]) {
         assert.equal(schedulingPolicySchema.safeParse(value).success, false);

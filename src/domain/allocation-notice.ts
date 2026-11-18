@@ -15,9 +15,11 @@ export function allocationNoticeText(
         }
     }
     if (candidates.length > 0) {
+        lines.push("", "Context maintenance — action requested");
         lines.push(`try_release: ${candidates.join(" ")}`);
         lines.push(
-            "Review try_release now; call context_release for consumed items after preserving needed facts.",
+            "In your next tool batch, review these candidates and mark consumed items with context_release. " +
+                "Keep anything still needed for the work ahead. Marking queues release; the plugin decides when to apply it.",
         );
     }
     return lines.join("\n");

@@ -40,6 +40,9 @@ window.__ModuleLoader__.load({
             rejected: "请求未接受",
             accepted: "已接受",
             pending: "等待处理",
+            pendingAfterBatch: "当次处理后待处理",
+            reportSnapshot: "此报告为当次处理后的历史快照，待处理项及等待原因不代表实时状态。",
+            snapshotWaitingReason: "当时等待原因",
             released: "已释放",
             available: "可用",
             summarized: "已由摘要覆盖",
@@ -134,7 +137,11 @@ window.__ModuleLoader__.load({
             safety_pressure: "上下文压力触发",
             safety_overflow: "上下文溢出触发",
             failed_cooldown: "上次摘要失败，等待重试间隔",
-            awaiting_step_boundary: "等待下一处理边界",
+            cache_cost: "缓存重建成本较高，暂缓释放",
+            no_net_saving: "预计无净节省，暂缓释放",
+            awaiting_evaluation: "等待调度评估",
+            scheduled_at_boundary: "已获准，待安全边界提交",
+            awaiting_step_boundary: "当时等待调度评估（旧记录）",
             protocol_protection: "受协议保护",
             awaiting_covering_summary: "等待摘要覆盖",
             summary_in_progress: "摘要生成中",
@@ -231,6 +238,10 @@ window.__ModuleLoader__.load({
             rejected: "Request rejected",
             accepted: "Accepted",
             pending: "Pending",
+            pendingAfterBatch: "Pending after this batch",
+            reportSnapshot:
+                "This report is a historical snapshot after this batch; pending items and waiting reasons are not live status.",
+            snapshotWaitingReason: "Waiting reason at that time",
             released: "Released",
             available: "Available",
             summarized: "Covered by a summary",
@@ -330,7 +341,11 @@ window.__ModuleLoader__.load({
             safety_pressure: "Context pressure",
             safety_overflow: "Context overflow",
             failed_cooldown: "Waiting after a failed summary",
-            awaiting_step_boundary: "Awaiting next step boundary",
+            cache_cost: "Release deferred due to cache rebuild cost",
+            no_net_saving: "Release deferred: no estimated net saving",
+            awaiting_evaluation: "Awaiting scheduling evaluation",
+            scheduled_at_boundary: "Approved, awaiting a safe commit boundary",
+            awaiting_step_boundary: "Awaiting scheduling evaluation at that time (legacy record)",
             protocol_protection: "Protected by protocol",
             awaiting_covering_summary: "Awaiting a covering summary",
             summary_in_progress: "Summary in progress",
@@ -1393,6 +1408,7 @@ window.__ModuleLoader__.load({
         const ids = (v) => Array.isArray(v) && v.every(storedId);
         const short = (v, n = 120) => Array.from(text(v).replace(/\s+/g, " ")).slice(0, n).join("");
         const displayId = (value) => (storedId(value) || inputId(value) ? String(value) : "");
+        const displayTokens = (value) => `${(value / 1000).toFixed(1)}k`;
         const idsSummary = (ids) =>
             list(ids).filter(inputId).slice(0, 3).map(displayId).join("、") +
             (list(ids).length > 3 ? ` … +${ids.length - 3}` : "");
@@ -1973,9 +1989,9 @@ window.__ModuleLoader__.load({
                                     economics &&
                                     Number.isFinite(economics.recommendedAtTokens) &&
                                     Number.isFinite(economics.latestStartTokens)
-                                        ? String(economics.recommendedAtTokens) +
+                                        ? displayTokens(economics.recommendedAtTokens) +
                                           " / " +
-                                          economics.latestStartTokens
+                                          displayTokens(economics.latestStartTokens)
                                         : null,
                                 ],
                                 [
@@ -1983,9 +1999,9 @@ window.__ModuleLoader__.load({
                                     limits &&
                                     Number.isFinite(limits.thresholdTokens) &&
                                     Number.isFinite(limits.safetyTokens)
-                                        ? String(limits.thresholdTokens) +
+                                        ? displayTokens(limits.thresholdTokens) +
                                           " / " +
-                                          limits.safetyTokens
+                                          displayTokens(limits.safetyTokens)
                                         : null,
                                 ],
                                 [
@@ -1995,21 +2011,21 @@ window.__ModuleLoader__.load({
                                 [
                                     "upfrontCost",
                                     economics && Number.isFinite(economics.upfrontCost)
-                                        ? `${economics.upfrontCost} ${t("costUnits")}`
+                                        ? `${displayTokens(economics.upfrontCost)} ${t("costUnits")}`
                                         : null,
                                 ],
                                 ["cacheBasis", economics ? t(economics.cacheBasis) : null],
                                 [
                                     "protectedInput",
                                     limits && Number.isFinite(limits.minimumPromptTokens)
-                                        ? `${limits.minimumPromptTokens} ${t("tokens")}`
+                                        ? `${displayTokens(limits.minimumPromptTokens)} ${t("tokens")}`
                                         : null,
                                 ],
                                 ["nextAction", diagnostic.nextAction ? t(actionKey) : null],
                                 [
                                     "estimate",
                                     Number.isFinite(plan.netSavingTokens)
-                                        ? `${plan.netSavingTokens} ${t("tokens")}`
+                                        ? `${displayTokens(plan.netSavingTokens)} ${t("tokens")}`
                                         : null,
                                 ],
                                 [
@@ -2184,7 +2200,7 @@ window.__ModuleLoader__.load({
                             ? ""
                             : t(saved >= 0 ? "tokenReduction" : "tokenIncrease").replace(
                                   "{count}",
-                                  String(Math.abs(saved)),
+                                  displayTokens(Math.abs(saved)),
                               );
                     return h(
                         Row,
@@ -2199,7 +2215,9 @@ window.__ModuleLoader__.load({
                             summary: [
                                 savings,
                                 `${r.released.length} ${t("items")}`,
-                                r.pending.length ? `${r.pending.length} ${t("pending")}` : "",
+                                r.pending.length
+                                    ? `${r.pending.length} ${t("pendingAfterBatch")}`
+                                    : "",
                             ]
                                 .filter(Boolean)
                                 .join(" · "),

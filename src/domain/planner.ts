@@ -51,6 +51,7 @@ export function catalog(
     limit = policy.catalogLimit,
     ids?: readonly string[],
     summaryPolicy: SummaryPolicy = resolveSummaryPolicy(),
+    pendingReasons: Readonly<Record<number, string>> = {},
 ) {
     ids = ids?.map(normalizeId);
     const targets =
@@ -65,7 +66,7 @@ export function catalog(
     );
     const entries = targets.slice(-limit).map((entry) => ({
         ...entry,
-        pendingReason: pendingReleaseReason(state, entry, selectable),
+        pendingReason: pendingReleaseReason(state, entry, selectable, pendingReasons),
     }));
     const matching = (values: readonly string[]) =>
         values.filter((id) => ids === undefined || ids.includes(id));

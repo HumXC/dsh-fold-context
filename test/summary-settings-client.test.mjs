@@ -939,8 +939,9 @@ test("all policy controls render inherited, editable and localized without group
                 ),
             );
             assert.equal(control.props.disabled, false);
-            assert.equal(control.props.value, "");
-            if (control.type === "input") assert.equal(control.props.required, false);
+            assert.equal(control.props.value, control.props.type === "range" ? 50 : "");
+            if (control.type === "input" && control.props.type !== "range")
+                assert.equal(control.props.required, false);
         }
         assert.doesNotMatch(visibleText(tree), /policy_[a-z]|policySettingsTitle/);
         assert.match(
@@ -955,6 +956,86 @@ test("all policy controls render inherited, editable and localized without group
     assert.equal(f.controller.getSnapshot().dirty, false);
 });
 
+test("token units validate in the built Client, save as numbers and preserve inheritance", async () => {
+    const f = fixture([route("deepseek", "flash")]);
+    await f.controller.start();
+    const key = "targetTokens";
+    const control = nodes(f.client.render(f.controller)).find(
+        (node) => node.props.id === `settings-policy-compaction-${key}`,
+    );
+    assert.equal(control.props.type, "text");
+    for (const invalid of ["2kabc", "1.0001k", "-2k", "9007199254740992", "1e3"]) {
+        f.controller.changePolicy("compaction", key, invalid);
+        assert.equal(f.controller.canSave(), false, invalid);
+        assert.equal(await f.controller.save(), false);
+    }
+    assert.equal(f.calls.length, 0);
+    for (const [value, expected] of [
+        ["2k", 2000],
+        ["20K", 20000],
+        ["1.5m", 1500000],
+        ["1", 1],
+    ]) {
+        control.props.onChange({ target: { value } });
+        assert.equal(await f.controller.save(), true);
+        assert.equal(f.calls.at(-1).ops[1].value.compaction[key], expected);
+        f.controller.changePolicy("compaction", key, String(expected));
+        assert.equal(f.controller.getSnapshot().dirty, false);
+    }
+    f.controller.changePolicy("compaction", key, "   ");
+    assert.equal(await f.controller.save(), true);
+    assert.deepEqual(f.calls.at(-1).ops[1].value.compaction, {});
+});
+
+test("release preference slider localizes endpoints, saves integer overrides and resets inheritance", async () => {
+    const f = fixture();
+    await f.controller.start();
+    const slider = () =>
+        nodes(f.client.render(f.controller)).find(
+            (node) => node.props.id === "settings-policy-scheduling-releasePreference",
+        );
+    assert.equal(slider().props.type, "range");
+    assert.equal(slider().props.min, 0);
+    assert.equal(slider().props.max, 100);
+    assert.equal(slider().props.step, 1);
+    assert.equal(slider().props.value, 50);
+    assert.match(slider().props["aria-valuetext"], /Inherit Agent preset.*Default preview/);
+    assert.equal(f.controller.getSnapshot().dirty, false);
+    for (const locale of ["en", "zh"]) {
+        f.client.setLanguage(locale);
+        const text = visibleText(f.client.render(f.controller));
+        assert.match(text, locale === "en" ? /Cost priority/ : /成本优先/);
+        assert.match(text, locale === "en" ? /Context priority/ : /上下文优先/);
+    }
+    f.client.setLanguage("en");
+    for (const value of ["0", "50", "100"]) {
+        slider().props.onChange({ target: { value } });
+        assert.equal(slider().props["aria-valuetext"], value);
+        assert.equal(await f.controller.save(), true);
+        assert.equal(f.calls.at(-1).ops[1].value.scheduling.releasePreference, Number(value));
+    }
+    for (const value of ["-1", "101", "0.5", "NaN", "Infinity"]) {
+        f.controller.changePolicy("scheduling", "releasePreference", value);
+        assert.equal(slider().props["aria-invalid"], true);
+        assert.equal(await f.controller.save(), false);
+    }
+    button(
+        f.client.render(f.controller),
+        "Release preference · Inherit Agent preset",
+    ).props.onClick();
+    assert.equal(await f.controller.save(), true);
+    assert.deepEqual(f.calls.at(-1).ops[1].value.scheduling, {});
+    assert.equal(slider().props.value, 50);
+    const readOnly = fixture([], { writable: false });
+    await readOnly.controller.start();
+    const locked = nodes(readOnly.client.render(readOnly.controller)).find(
+        (node) => node.props.id === "settings-policy-scheduling-releasePreference",
+    );
+    assert.equal(locked.props.disabled, true);
+    locked.props.onChange({ target: { value: "100" } });
+    assert.equal(readOnly.controller.getSnapshot().dirty, false);
+});
+
 test("boolean, enum and numeric overrides round-trip and clearing restores field inheritance", async () => {
     const f = fixture([route("deepseek", "flash")]);
     await f.controller.start();
@@ -963,13 +1044,13 @@ test("boolean, enum and numeric overrides round-trip and clearing restores field
     control("settings-policy-compaction-auto").props.onChange({ target: { value: "false" } });
     control("settings-policy-summary-images").props.onChange({ target: { value: "references" } });
     control("settings-policy-compaction-cacheReadRatio").props.onChange({ target: { value: "0" } });
-    f.controller.changePolicy("scheduling", "cacheTtlMs", "0");
+    f.controller.changePolicy("scheduling", "releasePreference", "0");
     f.controller.changePolicy("reminders", "enabled", false);
     assert.equal(control("settings-policy-compaction-auto").props.value, "false");
     assert.equal(await f.controller.save(), true);
     assert.deepEqual(f.calls[0].ops[1].value, {
         compaction: { auto: false, cacheReadRatio: 0 },
-        scheduling: { cacheTtlMs: 0 },
+        scheduling: { releasePreference: 0 },
         summary: { images: "references" },
         reminders: { enabled: false },
     });
@@ -982,7 +1063,7 @@ test("boolean, enum and numeric overrides round-trip and clearing restores field
         ["compaction", "auto"],
         ["compaction", "cacheReadRatio"],
         ["summary", "images"],
-        ["scheduling", "cacheTtlMs"],
+        ["scheduling", "releasePreference"],
         ["reminders", "enabled"],
     ])
         f.controller.changePolicy(group, key, "");
@@ -1152,6 +1233,11 @@ for (const [kind, invalidate] of [
         (entry) => (entry.value.policyOverrides.compaction = { enabled: true, values: {} }),
     ],
     ["legacy field", (entry) => (entry.value.policyOverrides.scheduling.paybackTurns = 24)],
+    ["removed TTL", (entry) => (entry.value.policyOverrides.scheduling.cacheTtlMs = 0)],
+    [
+        "removed suffix",
+        (entry) => (entry.value.policyOverrides.scheduling.immediateReleaseSuffixTokens = 0),
+    ],
 ]) {
     test(`${kind} policy documents reject load without saving defaults`, async () => {
         const f = fixture([route("deepseek", "flash")]);

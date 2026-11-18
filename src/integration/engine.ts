@@ -22,6 +22,7 @@ import type { ContentBlock, Message, TokenUsage, ToolSchema } from "@deepseek-ai
 import { estimateMessage } from "@deepseek-ai/dsh-token-meter/estimate";
 import { SessionSeq, type Session } from "@deepseek-ai/dsh-session";
 import { observeSessionCut, type SessionCut } from "./session-cut.js";
+import { registerReleaseFreshness, type ReleaseFreshness } from "./release-freshness.js";
 import { SessionSummaryCoordinator, hasSessionDriver } from "./session-summary.js";
 import { validateSummaryRange } from "../domain/summary-range.js";
 import { MAX_SUMMARY_STEPS, type SessionSummaryPlan } from "../domain/session-summary.js";
@@ -52,11 +53,9 @@ import type { PolicyValues } from "../domain/settings-catalog.js";
 import { selectedExclusions } from "../domain/exclusion.js";
 import { projectSummaryInput } from "../domain/summary-projection.js";
 import {
-    cacheExpiryEvidence,
     planReleaseBatch,
     planScheduledCompaction,
     type ReleaseBatchPlan,
-    type ReleaseCacheEvidence,
     type ReleaseOpportunity,
     resolveSchedulingPolicy,
     selectScheduledRange,
@@ -110,6 +109,7 @@ interface EnginePolicySnapshot {
 }
 export class ContextCompressionEngine extends BasicCompactionEngine {
     readonly releasePolicy: Readonly<ReleasePolicy>;
+    private readonly releaseFreshness: ReleaseFreshness;
     private policyState: EnginePolicySnapshot;
     private readonly policyScope = new AsyncLocalStorage<{
         session: Session;
@@ -156,6 +156,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         // The base owns overflow retry handling, including when ordinary automation is disabled.
         super(ctx, nativeCompactionConfig(compaction));
         this.releasePolicy = releasePolicy;
+        this.releaseFreshness = registerReleaseFreshness(ctx);
         this.policyState = {
             fold: resolveFoldCompactionConfig(compaction),
             summary: summaryPolicy,
@@ -355,23 +356,9 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         using cut = await observeSessionCut(this.ctx, agent.session, signal);
         if (!cut.current(agent.session)) return null;
         const opportunity = this.rebuildEvidence(agent.session, cut);
-        const rebuildFrom =
-            opportunity.rebuildStartSeq === null
-                ? -1
-                : agent.session.surface.nodes.indexOf(SessionSeq(opportunity.rebuildStartSeq));
-        const targets =
-            rebuildFrom < 0
-                ? []
-                : estimateInlineReleases(this.ctx, agent.session, this.state(agent.session), cut)
-                      .replacements;
-        const coveredRebuild =
-            rebuildFrom >= 0 &&
-            targets.length > 0 &&
-            targets.every(
-                (target) =>
-                    agent.session.surface.nodes.indexOf(SessionSeq(target.seq)) >= rebuildFrom,
-            );
-        await this.releaseBatch(agent, signal, coveredRebuild ? "rebuild" : undefined);
+        // Rebuild credit is per candidate: an original after the invalidated point is
+        // free to remove, while one before it still breaks a warm prefix.
+        await this.releaseBatch(agent, signal, undefined, opportunity.rebuildStartSeq);
         if (!requested && !this.autoEnabled) return null;
         // Release may have changed pressure. Skip auxiliary planning only when
         // fresh pressure and pending intent both rule out ordinary compaction.
@@ -398,7 +385,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             signal,
         );
     }
-    private cacheEvidence(session: Session, cut: SessionCut): ReleaseCacheEvidence | null {
+    private cacheEvidence(session: Session, cut: SessionCut) {
         const measurement = this.measurement(session);
         const usageSeq = measurement.usageSeq;
         if (usageSeq === null) return null;
@@ -417,7 +404,6 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         return {
             routeSignature: JSON.stringify([routed.provider, routed.model]),
             usageRouteSignature: JSON.stringify([source.provider, source.model]),
-            usageAtMs: event.time,
             cacheReadTokens: event.data.usage.cacheReadTokens ?? 0,
         };
     }
@@ -458,25 +444,33 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         return {
             independentRebuildTokens,
             rebuildStartSeq,
-            cacheExpired: cacheExpiryEvidence(cache, Date.now(), this.schedulingPolicy.cacheTtlMs),
         };
     }
     private releasePlan(
         session: Session,
         cut: SessionCut,
         opportunity?: ReleaseOpportunity,
+        rebuildStartSeq?: number | null,
     ): ReleaseBatchPlan {
         const state = this.state(session);
         const estimate = estimateInlineReleases(this.ctx, session, state, cut);
+        const rebuildFrom = rebuildStartSeq == null ? -1 : cut.surface.indexOf(rebuildStartSeq);
+        const surfacePositions = new Map(cut.surface.map((seq, index) => [seq, index]));
         const measurement = this.measurement(session);
         const positions = new Map(
             measurement.nodes.map((node, index) => [Number(node.seq), index]),
         );
         const suffixes = new Array<number>(measurement.nodes.length);
+        const cacheSuffixes = new Array<number>(measurement.nodes.length);
         let suffix = 0;
+        let cacheSuffix = 0;
         for (let index = measurement.nodes.length - 1; index >= 0; index--) {
+            const node = measurement.nodes[index]!;
             suffixes[index] = suffix;
-            suffix += measurement.nodes[index]!.tokens;
+            cacheSuffixes[index] = cacheSuffix;
+            suffix += node.tokens;
+            if (!this.releaseFreshness.isFresh(session, Number(node.seq)))
+                cacheSuffix += node.tokens;
         }
         return planReleaseBatch(
             {
@@ -504,13 +498,16 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                                 before + item.afterTokens - item.beforeTokens,
                             ),
                             suffixTokens: suffixes[index]!,
+                            cacheSuffixTokens: cacheSuffixes[index]!,
+                            fresh: this.releaseFreshness.isFresh(session, item.seq),
+                            rebuildPaid:
+                                rebuildFrom >= 0 &&
+                                (surfacePositions.get(Number(item.seq)) ?? -1) >= rebuildFrom,
                         },
                     ];
                 }),
                 activeCompaction: state.activeStart !== null,
                 ...(opportunity === undefined ? {} : { opportunity }),
-                cache: this.cacheEvidence(session, cut),
-                nowMs: Date.now(),
             },
             this.routeCosts(session),
         );
@@ -544,12 +541,13 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         agent: Agent,
         signal: AbortSignal,
         opportunity?: ReleaseOpportunity,
+        rebuildStartSeq?: number | null,
     ) {
         signal.throwIfAborted();
         const session = agent.session;
         using cut = await observeSessionCut(this.ctx, session, signal);
         if (!cut.current(session)) return 0;
-        const permit = this.releasePlan(session, cut, opportunity);
+        const permit = this.releasePlan(session, cut, opportunity, rebuildStartSeq);
         const released = commitInlineReleases(
             this.ctx,
             session,
@@ -799,13 +797,19 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         if (!cut.current(agent.session))
             throw new Error("fold-context: scheduling observation changed");
         const pressure = this.pressureStatus(agent.session);
-        const snapshot = await this.inspectScheduleCut(agent, cut, signal);
+        const opportunity = this.rebuildEvidence(agent.session, cut);
+        const snapshot = await this.inspectScheduleCut(agent, cut, signal, opportunity);
         if (snapshot.limits?.safetyTokens)
             this.windowBudgets.set(agent.session, {
                 threshold: snapshot.limits.thresholdTokens,
                 safety: snapshot.limits.safetyTokens,
             });
-        const releaseBatch = this.releasePlan(agent.session, cut);
+        const releaseBatch = this.releasePlan(
+            agent.session,
+            cut,
+            undefined,
+            opportunity.rebuildStartSeq,
+        );
         const plan = snapshot.plan;
         const bound = Math.max(1, Math.min(128, limit));
         const effect = pressure.effect;
@@ -920,6 +924,13 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                 },
             ];
         });
+        const coveredIds = new Set(state.lastSummary?.ids ?? []);
+        const summarySeq = state.entries.some(
+            (entry) =>
+                entry.role === "tool" && entry.status === "summarized" && coveredIds.has(entry.id),
+        )
+            ? state.lastSummary!.seq
+            : 0;
         const plan = planReleaseReminder(
             {
                 step: state.businessSteps,
@@ -928,6 +939,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                 candidates,
                 previous: state.reminderState,
                 progressSeq: state.lastReleaseProgressSeq,
+                summarySeq,
                 activeCompaction: state.activeStart !== null,
                 pressure:
                     threshold !== null && threshold > 0
@@ -1151,7 +1163,6 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         }
         const cachedSummaryTokens =
             nativeAdmission !== null &&
-            !opportunity.cacheExpired &&
             cache !== null &&
             cache.routeSignature === cache.usageRouteSignature
                 ? Math.min(cache.cacheReadTokens, stablePrefixTokens, currentInputTokens)
@@ -1191,7 +1202,6 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                 }),
                 cacheState,
                 independentRebuildTokens: opportunity.independentRebuildTokens,
-                cacheExpired: opportunity.cacheExpired,
                 headerOverheadTokens,
                 auto: this.autoEnabled,
                 targetTokens: threshold,

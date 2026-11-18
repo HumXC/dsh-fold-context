@@ -32,6 +32,7 @@ const reminderStateSchema = z.object({
     ignoredCount: z.number().int().nonnegative(),
     tokensAtLastReminder: z.number().int().nonnegative(),
     lastProgressSeq: z.number().int().nonnegative(),
+    lastSummarySeq: z.number().int().nonnegative().default(0),
 });
 const receiptSchema = z.object({
     version: z.literal(2),

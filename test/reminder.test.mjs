@@ -24,6 +24,73 @@ const input = (overrides = {}) => ({
     ...overrides,
 });
 
+test("a confirmed checkpoint rearms a high-water reminder once", () => {
+    const previous = {
+        ...initialReminderState(),
+        backlogSinceStep: 3,
+        lastReminderStep: 2422,
+        lastFingerprint: "3:old-pool",
+        ignoredCount: 3,
+        tokensAtLastReminder: 87422,
+        lastProgressSeq: 0,
+    };
+    const request = input({
+        step: 3200,
+        previous,
+        pressure: 1.1,
+        targetTokens: 170000,
+        candidates: [candidate({ id: "new-pool", tokens: 60000 })],
+    });
+    assert.equal(planReleaseReminder(request).reason, "unchanged");
+    const next = planReleaseReminder({ ...request, summarySeq: 30000 });
+    assert.equal(next.decision, "remind");
+    assert.equal(next.state.ignoredCount, 0);
+    assert.equal(next.state.lastProgressSeq, 0, "summary is not a semantic release");
+    assert.equal(next.state.lastSummarySeq, 30000);
+    assert.ok(next.state.lastFingerprint.startsWith("2:"), "pressure high-water resets");
+    assert.equal(next.state.tokensAtLastReminder, 60000);
+    for (const summarySeq of [29999, 30000]) {
+        const repeated = planReleaseReminder({
+            ...request,
+            step: 10000,
+            previous: next.state,
+            summarySeq,
+        });
+        assert.equal(repeated.reason, "unchanged");
+        assert.equal(repeated.state.lastSummarySeq, 30000);
+    }
+});
+
+test("checkpoint rearming waits for completion and retains minimum admission spacing", () => {
+    const first = planReleaseReminder(input());
+    const request = input({ step: 1, previous: first.state, summarySeq: 100 });
+    const active = planReleaseReminder({ ...request, activeCompaction: true });
+    assert.equal(active.reason, "active_compaction");
+    assert.equal(active.state.lastSummarySeq, 0);
+    const early = planReleaseReminder(request);
+    assert.equal(early.reason, "min_interval");
+    assert.equal(early.state.lastReminderStep, 0);
+    assert.equal(early.state.lastFingerprint, null);
+    const empty = planReleaseReminder({ ...request, previous: early.state, candidates: [] });
+    assert.equal(empty.reason, "empty");
+    const next = planReleaseReminder({ ...request, step: 4, previous: empty.state });
+    assert.equal(next.decision, "remind");
+    assert.equal(next.state.ignoredCount, 0);
+});
+
+test("checkpoint reminder sequences reject invalid persisted or supplied values", () => {
+    for (const value of [-1, 1.5, NaN, Infinity]) {
+        assert.throws(() => planReleaseReminder(input({ summarySeq: value })), /summarySeq/);
+        assert.throws(
+            () =>
+                planReleaseReminder(
+                    input({ previous: { ...initialReminderState(), lastSummarySeq: value } }),
+                ),
+            /lastSummarySeq/,
+        );
+    }
+});
+
 test("only advisory enablement is public policy; removed knobs are rejected", () => {
     assert.deepEqual(resolveReminderPolicy(), { enabled: true });
     assert.ok(Object.isFrozen(resolveReminderPolicy()));

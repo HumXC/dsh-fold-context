@@ -3,13 +3,13 @@ import { z } from "zod";
 const tokenCountSchema = z.number().finite().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const ratioSchema = z.number().finite().nonnegative().max(Number.MAX_SAFE_INTEGER);
 
-/** Relative costs only. Timing, batching and prediction are internal policy. */
+/** Relative prices and the user's willingness to pay for marked-context reclamation. */
 export const schedulingPolicySchema = z
     .object({
         cacheReadRatio: ratioSchema.max(1).default(0.1),
         summaryInputRatio: ratioSchema.default(1),
         summaryOutputRatio: ratioSchema.default(1),
-        cacheTtlMs: tokenCountSchema.default(0),
+        releasePreference: z.number().finite().int().min(0).max(100).default(50),
     })
     .strict();
 
@@ -129,7 +129,6 @@ export interface ScheduledCompactionInput {
     readonly routeSignature?: string | null;
     readonly cacheState?: SchedulingCacheState;
     readonly independentRebuildTokens?: number;
-    readonly cacheExpired?: boolean;
     readonly headerOverheadTokens?: number;
     readonly auto?: boolean;
     readonly forceSafety?: SchedulingSafetyReason;
@@ -157,7 +156,6 @@ const compactionInputSchema = z
         routeSignature: z.string().nullable().default(null),
         cacheState: z.enum(["unknown", "cached", "uncached"]).default("unknown"),
         independentRebuildTokens: tokenCountSchema.default(0),
-        cacheExpired: z.boolean().default(false),
         headerOverheadTokens: tokenCountSchema.default(0),
         auto: z.boolean().default(true),
         forceSafety: z.enum(["pressure", "overflow"]).optional(),
@@ -217,8 +215,7 @@ export function planScheduledCompaction(
     // Request envelope and stable system head precede the changed historical span.
     const rebuiltSuffixTokens = predictedSummaryTokens + retainedSurfaceTokens;
     const initialRebuildPenalty =
-        Math.max(0, rebuiltSuffixTokens - input.independentRebuildTokens) *
-        (input.cacheExpired ? 0 : 1 - r);
+        Math.max(0, rebuiltSuffixTokens - input.independentRebuildTokens) * (1 - r);
     const inputWeight = policy.summaryInputRatio * (1 - input.summaryCacheShare * (1 - r));
     const summaryCost =
         filterInputTokens * inputWeight + predictedSummaryTokens * policy.summaryOutputRatio;
@@ -252,7 +249,7 @@ export function planScheduledCompaction(
         if (work <= 0) return Number.MAX_SAFE_INTEGER;
         const summary =
             summaryCost + additional * inputWeight + extraSummary * policy.summaryOutputRatio;
-        const rebuild = initialRebuildPenalty + extraSummary * (input.cacheExpired ? 0 : 1 - r);
+        const rebuild = initialRebuildPenalty + extraSummary * (1 - r);
         return checkEstimate(
             (summary + rebuild) / work + (r * (before + after)) / (2 * growthTokens),
             "cycleCost",
@@ -270,7 +267,7 @@ export function planScheduledCompaction(
             recommendedAtTokens = postReleaseTokens + additional;
         }
     }
-    if (r === 0 && !input.cacheExpired) recommendedAtTokens = Math.ceil(latestStartTokens);
+    if (r === 0) recommendedAtTokens = Math.ceil(latestStartTokens);
     const safety =
         input.forceSafety !== undefined || postReleaseTokens + growthTokens >= input.safetyTokens;
     let reason: string;
@@ -304,7 +301,6 @@ export function planScheduledCompaction(
         markedIds: [...new Set(input.markedIds)],
         cacheState: input.cacheState,
         effectiveCacheReadRatio: r,
-        cacheExpired: input.cacheExpired,
         totalTokens: input.totalTokens,
         postReleaseTokens,
         selectedTokens: input.selectedTokens,
@@ -336,32 +332,6 @@ export function planScheduledCompaction(
 }
 export type ScheduledCompactionPlan = ReturnType<typeof planScheduledCompaction>;
 
-export interface ReleaseCacheEvidence {
-    readonly routeSignature: string;
-    readonly usageRouteSignature: string;
-    readonly usageAtMs: number;
-    readonly cacheReadTokens: number;
-}
-export function cacheExpiryEvidence(
-    evidence: ReleaseCacheEvidence | null | undefined,
-    nowMs: number,
-    ttlMs: number,
-): boolean {
-    checkCount(ttlMs, "cacheTtlMs");
-    return (
-        ttlMs > 0 &&
-        evidence != null &&
-        evidence.routeSignature.length > 0 &&
-        evidence.routeSignature === evidence.usageRouteSignature &&
-        Number.isFinite(evidence.usageAtMs) &&
-        evidence.usageAtMs >= 0 &&
-        Number.isFinite(nowMs) &&
-        nowMs >= evidence.usageAtMs &&
-        Number.isFinite(evidence.cacheReadTokens) &&
-        evidence.cacheReadTokens > 0 &&
-        nowMs - evidence.usageAtMs >= ttlMs
-    );
-}
 export type ReleaseOpportunity = SchedulingSafetyReason | "summary" | "rebuild";
 export interface ReleaseCandidate {
     readonly seq: number;
@@ -369,6 +339,12 @@ export interface ReleaseCandidate {
     readonly replacementTokens: number;
     /** Existing measured suffix strictly after this message. */
     readonly suffixTokens: number;
+    /** Possibly cached suffix; absent evidence preserves the conservative full suffix. */
+    readonly cacheSuffixTokens?: number;
+    /** Positive evidence that this original tool result has not entered a primary request. */
+    readonly fresh?: boolean;
+    /** This original already sits inside a suffix that an independent rewrite invalidated. */
+    readonly rebuildPaid?: boolean;
 }
 export interface ReleaseBatchInput {
     readonly revision: number;
@@ -378,14 +354,12 @@ export interface ReleaseBatchInput {
     readonly safetyTokens?: number;
     readonly activeCompaction?: boolean;
     readonly opportunity?: ReleaseOpportunity;
-    readonly cache?: ReleaseCacheEvidence | null;
-    readonly nowMs: number;
 }
 export function planReleaseBatch(input: ReleaseBatchInput, config: Partial<SchedulingPolicy> = {}) {
     const policy = resolveSchedulingPolicy(config);
     checkCount(input.revision, "revision");
     checkCount(input.totalTokens, "totalTokens");
-    const cacheExpired = cacheExpiryEvidence(input.cache, input.nowMs, policy.cacheTtlMs);
+    const preference = policy.releasePreference / 100;
     const seen = new Set<number>();
     const candidates = [...input.candidates].sort(
         (a, b) => a.suffixTokens - b.suffixTokens || b.seq - a.seq,
@@ -393,6 +367,11 @@ export function planReleaseBatch(input: ReleaseBatchInput, config: Partial<Sched
     for (const candidate of candidates) {
         for (const key of ["seq", "savingTokens", "replacementTokens", "suffixTokens"] as const)
             checkCount(candidate[key], key);
+        if (candidate.cacheSuffixTokens !== undefined) {
+            checkCount(candidate.cacheSuffixTokens, "cacheSuffixTokens");
+            if (candidate.cacheSuffixTokens > candidate.suffixTokens)
+                throw new RangeError("cache suffix exceeds full suffix");
+        }
         if (seen.has(candidate.seq)) throw new RangeError("duplicate release replacement");
         seen.add(candidate.seq);
     }
@@ -403,7 +382,7 @@ export function planReleaseBatch(input: ReleaseBatchInput, config: Partial<Sched
         0,
         Math.min(1, (input.totalTokens - target) / Math.max(1, safety - target)),
     );
-    let selectedSeqs: number[] = [];
+    let selectedCount = 0;
     let releaseTokens = 0;
     let rebuildTokens = 0;
     // Keep nonpositive replacements deferred, including negative deltas clamped by the caller.
@@ -411,48 +390,79 @@ export function planReleaseBatch(input: ReleaseBatchInput, config: Partial<Sched
     const beneficial = candidates.filter((candidate) => candidate.savingTokens > 0);
     // Evaluate suffix batches, allowing cheap recent replacements past an expensive older mark.
     let saving = 0;
+    let cachedSaving = 0;
+    let freshSaving = 0;
+    let evaluated: {
+        suffixTokens: number;
+        rebuildTokens: number;
+        rebuildCost: number;
+        savingCost: number;
+        weightedRebuildCost: number;
+        weightedSavingValue: number;
+    } | null = null;
+    let selectedSavingCost = 0;
+    let selectedReason = "economical_release";
     for (let index = 0; index < beneficial.length; index++) {
         const candidate = beneficial[index]!;
         saving += candidate.savingTokens;
         const suffix =
-            Math.max(0, candidate.suffixTokens - (saving - candidate.savingTokens)) +
-            candidate.replacementTokens;
-        const penalty = suffix * (cacheExpired ? 0 : 1 - r);
-        const recent = suffix <= Math.max(1, Math.min(target * 0.025, saving));
+            Math.max(0, (candidate.cacheSuffixTokens ?? candidate.suffixTokens) - cachedSaving) +
+            (candidate.fresh ? 0 : candidate.replacementTokens);
+        if (candidate.fresh) freshSaving += candidate.savingTokens;
+        else cachedSaving += candidate.savingTokens;
+        // An independent rewrite already invalidated this suffix, so removing the
+        // original adds no rebuild cost; keep the saving and drop the penalty.
+        const penalty = candidate.rebuildPaid === true ? 0 : suffix * (1 - r);
+        const savingCost = r * cachedSaving + freshSaving;
+        const weightedRebuildCost = (1 - preference) * (1 - urgency) * penalty;
+        const weightedSavingValue = (1 - preference) * savingCost + preference * saving;
+        evaluated = {
+            suffixTokens:
+                Math.max(0, candidate.suffixTokens - (saving - candidate.savingTokens)) +
+                candidate.replacementTokens,
+            rebuildTokens: candidate.rebuildPaid === true ? 0 : suffix,
+            rebuildCost: penalty,
+            savingCost,
+            weightedRebuildCost,
+            weightedSavingValue,
+        };
         if (
             saving > 0 &&
-            (input.opportunity !== undefined ||
-                cacheExpired ||
-                recent ||
-                penalty * (1 - urgency) <= r * saving)
+            (input.opportunity !== undefined || weightedRebuildCost <= weightedSavingValue)
         ) {
-            selectedSeqs = beneficial.slice(0, index + 1).map((item) => item.seq);
+            selectedCount = index + 1;
             releaseTokens = saving;
-            rebuildTokens = suffix;
+            rebuildTokens = candidate.rebuildPaid === true ? 0 : suffix;
+            selectedSavingCost = savingCost;
+            selectedReason =
+                penalty * (1 - urgency) <= savingCost ? "economical_release" : "preference_release";
         }
     }
     if (input.activeCompaction) {
-        selectedSeqs = [];
+        selectedCount = 0;
         releaseTokens = 0;
         rebuildTokens = 0;
     }
-    const decision = selectedSeqs.length > 0 ? ("execute" as const) : ("wait" as const);
+    const selectedSeqs = beneficial.slice(0, selectedCount).map((item) => item.seq);
+    const selected = new Set(selectedSeqs);
+    const decision = selectedCount > 0 ? ("execute" as const) : ("wait" as const);
     const reason = input.activeCompaction
         ? "active_compaction"
         : candidates.length === 0
           ? "no_releases"
           : decision === "wait"
-            ? "await_summary"
+            ? beneficial.length === 0
+                ? "no_net_saving"
+                : "cache_cost"
             : input.opportunity !== undefined
               ? `opportunity_${input.opportunity}`
-              : cacheExpired
-                ? "cache_expired"
-                : "economical_release";
+              : selectedReason;
     return {
         revision: input.revision,
         decision,
+        releasePreference: policy.releasePreference,
+        urgency,
         reason,
-        cacheExpired,
         selectedSeqs,
         releaseTokens,
         releaseCount: selectedSeqs.length,
@@ -460,7 +470,21 @@ export function planReleaseBatch(input: ReleaseBatchInput, config: Partial<Sched
         deferredTokens:
             candidates.reduce((sum, item) => sum + item.savingTokens, 0) - releaseTokens,
         rebuildTokens,
-        rebuildCost: rebuildTokens * (cacheExpired ? 0 : 1 - r),
+        rebuildCost: rebuildTokens * (1 - r),
+        savingCost: input.activeCompaction ? 0 : selectedSavingCost,
+        evaluated,
+        pendingReasons: Object.fromEntries(
+            candidates.map((candidate) => [
+                candidate.seq,
+                input.activeCompaction
+                    ? "summary_in_progress"
+                    : candidate.savingTokens <= 0
+                      ? "no_net_saving"
+                      : selected.has(candidate.seq)
+                        ? "scheduled_at_boundary"
+                        : "cache_cost",
+            ]),
+        ) as Record<number, string>,
     };
 }
 export type ReleaseBatchPlan = ReturnType<typeof planReleaseBatch>;

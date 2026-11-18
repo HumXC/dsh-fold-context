@@ -366,13 +366,12 @@ test("a quiet PTC filesystem write and nested release both survive cleanup", asy
     assert.deepEqual(f.engine.state(replay), f.engine.state(f.session));
 });
 
-for (const mode of ["business-call", "logs", "custom-result", "sandbox", "policy-content"])
+for (const mode of ["logs", "custom-result", "sandbox", "policy-content"])
     test(`PTC ${mode} preserves its outer call and output`, async (t) => {
         let ids;
         const f = await fixture({
             ptc: async (tools) => {
                 const receipt = await tools.context_release({ ids, reason: "Consumed" });
-                if (mode === "business-call") await tools.context_status({});
                 if (mode === "logs")
                     return { value: receipt, logs: ["Keep this business finding."] };
                 if (mode === "custom-result")

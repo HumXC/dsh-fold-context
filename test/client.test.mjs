@@ -273,7 +273,7 @@ test("search/status use structured lists and unknown old results remain inspecta
                 ],
                 scheduling: { decision: "wait", reason: "min_interval" },
             },
-            /等待下一处理边界/,
+            /当时等待调度评估（旧记录）/,
         ],
     ])
         assert.match(
@@ -320,12 +320,12 @@ test("status cards explain unit costs, start windows and protected constraints i
             }),
         );
         assert.match(text, /0.8 \/ 0.6/);
-        assert.match(text, /180000 \/ 220000/);
-        assert.match(text, /170000 \/ 226800/);
+        assert.match(text, /180\.0k \/ 220\.0k/);
+        assert.match(text, /170\.0k \/ 226\.8k/);
         assert.doesNotMatch(text, /payback|回本/);
-        assert.match(text, /10980/);
-        assert.match(text, /1900/);
-        assert.doesNotMatch(text, /10,980|1,900/);
+        assert.match(text, /11\.0k/);
+        assert.match(text, /1\.9k/);
+        assert.doesNotMatch(text, /10980|1900|10,980|1,900/);
         assert.match(text, language === "zh" ? /保守假定已缓存/ : /conservatively assumed cached/);
         assert.match(
             text,
@@ -356,14 +356,17 @@ test("release savings stay visible when collapsed, localize, and preserve increa
             }),
         );
     const saving = { beforeTokens: 2000, afterTokens: 766 };
-    assert.match(render(saving), /预计减少 1234 tokens/);
+    assert.match(render(saving), /预计减少 1\.2k tokens/);
     assert.doesNotMatch(render(saving), /估算/);
     assert.match(render(saving), /1 项/);
-    assert.match(render({ beforeTokens: 10, afterTokens: 10 }), /预计减少 0 tokens/);
-    assert.match(render({ beforeTokens: 10, afterTokens: 15 }), /预计增加 5 tokens/);
+    assert.match(render({ beforeTokens: 10, afterTokens: 10 }), /预计减少 0\.0k tokens/);
+    assert.match(render({ beforeTokens: 10, afterTokens: 15 }), /预计增加 0\.0k tokens/);
+    assert.match(render({ beforeTokens: 47323, afterTokens: 0 }), /预计减少 47\.3k tokens/);
+    assert.match(render({ beforeTokens: 1000, afterTokens: 0 }), /预计减少 1\.0k tokens/);
+    assert.deepEqual(saving, { beforeTokens: 2000, afterTokens: 766 });
     c.setLanguage("en");
-    assert.match(render(saving), /Estimated reduction: 1234 tokens/);
-    assert.match(render({ beforeTokens: 10, afterTokens: 15 }), /Estimated increase: 5 tokens/);
+    assert.match(render(saving), /Estimated reduction: 1\.2k tokens/);
+    assert.match(render({ beforeTokens: 10, afterTokens: 15 }), /Estimated increase: 0\.0k tokens/);
     for (const value of [
         undefined,
         null,

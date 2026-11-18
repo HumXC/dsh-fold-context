@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Session } from "@deepseek-ai/dsh-session";
-import { createAssistantMessage, freezeMessage } from "@deepseek-ai/dsh-llm";
+import { createAssistantMessage, freezeMessage, markAgentLoopRequest } from "@deepseek-ai/dsh-llm";
 import { commitForcedReleases } from "./release-batch-fixture.mjs";
 import { fixture } from "./fixture.mjs";
 import { planReleaseBatch } from "../lib/domain/scheduler.js";
@@ -9,19 +9,29 @@ import { commitInlineReleases, estimateInlineReleases } from "../lib/integration
 import { observeSessionCut, withSessionCut } from "../lib/integration/session-cut.js";
 
 const signal = () => new AbortController().signal;
-const waiting = {
-    cacheTtlMs: 0,
-};
+
+function observePrimaryRequest(f) {
+    // These fixtures synthesize history rather than running AgentLoop. Model the request boundary.
+    f.ctx.waterfall(
+        "llm/stream",
+        markAgentLoopRequest({
+            ...f.session.requestHeader().config,
+            sessionId: f.session.id,
+            messages: f.session.deriveMessages(),
+        }),
+        () => (async function* () {})(),
+    );
+}
 
 async function queued(t, options = {}) {
     const f = await fixture({
         ...options,
         compaction: { auto: false, targetTokens: 100000, cacheReadRatio: 0, ...options.compaction },
-        scheduling: { ...waiting, ...options.scheduling },
+        scheduling: { releasePreference: 0, ...options.scheduling },
     });
     t.after(f.close);
     f.session.append("turn/start", { turn: 1 });
-    f.appendUser("Investigate the archived evidence.");
+    const initialInput = f.appendUser("Investigate the archived evidence.");
     const original = f.toolRound("read_archive", "RELEASED_ARCHIVE_CONTENT ".repeat(2000));
     const id = f.idFor(original);
     const result = await f.invoke("context_release", {
@@ -30,7 +40,8 @@ async function queued(t, options = {}) {
     });
     assert.equal(result.isError, false);
     f.appendUser("Continue the current task using the extracted facts. ".repeat(600));
-    return { ...f, id, original };
+    observePrimaryRequest(f);
+    return { ...f, id, original, initialInput };
 }
 const entry = (f) => f.engine.state(f.session).entries.find((item) => item.id === f.id);
 
@@ -142,7 +153,6 @@ test("native replacements reject stale revision permission without side effects"
             suffixTokens: 0,
         })),
         opportunity: "pressure",
-        nowMs: Date.now(),
     });
     f.appendUser("A newer protected input invalidates the old permission.");
     const seq = f.session.seq;
@@ -155,6 +165,7 @@ test("native replacements reject stale revision permission without side effects"
 });
 
 function primaryCacheObservation(f) {
+    observePrimaryRequest(f);
     const route = f.session.requestHeader().config;
     f.session.append("step/start", { turn: 1, step: 99 });
     const observation = f.session.append(
@@ -181,20 +192,44 @@ function primaryCacheObservation(f) {
     return observation;
 }
 
-test("a real primary cache HIT permits the idle TTL batch on the same route", async (t) => {
-    const f = await queued(t, { scheduling: { cacheTtlMs: 1000 } });
+test("elapsed time after a primary cache hit does not authorize a deferred batch", async (t) => {
+    const f = await queued(t);
     const observation = primaryCacheObservation(f);
-    const now = Date.now;
-    Date.now = () => observation.time + 1000;
-    try {
-        const status = await f.engine.schedulingStatus(f.agent);
-        assert.equal(status.releaseBatch.reason, "cache_expired");
-        await f.engine.compactIfNeeded(f.agent, "pressure", signal());
-        assert.equal(entry(f).status, "released");
-        assert.equal(f.calls.length, 0);
-    } finally {
-        Date.now = now;
-    }
+    const before = (await f.engine.schedulingStatus(f.agent)).releaseBatch;
+    assert.equal(before.reason, "cache_cost");
+    t.mock.method(Date, "now", () => observation.time + 24 * 60 * 60 * 1000);
+    const after = (await f.engine.schedulingStatus(f.agent)).releaseBatch;
+    assert.deepEqual(after, before);
+    await f.engine.compactIfNeeded(f.agent, "pressure", signal());
+    assert.equal(entry(f).status, "queued");
+    assert.equal(f.calls.length, 0);
+});
+
+test("status and execution credit an earlier same-route rewrite for the same release", async (t) => {
+    const f = await queued(t);
+    primaryCacheObservation(f);
+    assert.equal((await f.engine.schedulingStatus(f.agent)).releaseBatch.reason, "cache_cost");
+
+    const victim = f.initialInput;
+    f.session.append(
+        "user/message",
+        freezeMessage({ ...victim.data, content: [{ type: "text", text: "Investigate." }] }),
+        {
+            sourceEventSeqs: [victim.seq],
+            surfaceOp: { op: "replace", startSeq: victim.seq, endSeq: victim.seq },
+        },
+    );
+    const revision = f.session.seq;
+    const { releaseBatch } = await f.engine.schedulingStatus(f.agent);
+    assert.equal(releaseBatch.revision, revision);
+    assert.equal(releaseBatch.decision, "execute");
+    assert.deepEqual(releaseBatch.selectedSeqs, [f.original.seq]);
+    assert.equal(f.session.seq, revision);
+    assert.equal(entry(f).status, "queued");
+    await f.engine.compactIfNeeded(f.agent, "pressure", signal());
+    assert.equal(entry(f).status, "released");
+    assert.equal(f.session.surface.nodes.includes(f.original.seq), false);
+    assert.equal(f.calls.length, 0);
 });
 
 test("an independent replacement later in the prompt does not authorize an earlier release", async (t) => {
@@ -273,6 +308,7 @@ test("native release-control cleanup cannot purchase another batch or rebuild cr
         reason: "Second archive consumed",
     });
     f.appendUser("Later retained task evidence. ".repeat(1000));
+    observePrimaryRequest(f);
     const cold = Session.create(
         f.session.id,
         JSON.parse(JSON.stringify(f.session.snapshotEvents())),
@@ -301,7 +337,7 @@ test("native release-control cleanup cannot purchase another batch or rebuild cr
 });
 
 test("a deferred old replacement does not hold back a cheap recent release", async (t) => {
-    const f = await queued(t);
+    const f = await queued(t, { scheduling: { releasePreference: 25 } });
     const recent = f.toolRound("read_recent", "RECENT_CONSUMED_RESULT ".repeat(400));
     const recentId = f.idFor(recent);
     const outcome = await f.invoke("context_release", {
@@ -310,6 +346,7 @@ test("a deferred old replacement does not hold back a cheap recent release", asy
     });
     assert.equal(outcome.isError, false);
     f.appendUser("Continue the current task.");
+    observePrimaryRequest(f);
     const before = await f.engine.schedulingStatus(f.agent);
     assert.equal(before.releaseBatch.decision, "execute");
     assert.ok(before.releaseBatch.deferredCount > 0);
@@ -324,4 +361,40 @@ test("a deferred old replacement does not hold back a cheap recent release", asy
     assert.ok(f.session.surface.nodes.includes(f.original.seq));
     assert.equal(f.session.surface.nodes.includes(recent.seq), false);
     assert.equal(f.calls.length, 0);
+});
+
+test("request boundary changes fresh suffix economics without changing window pressure or queue state", async (t) => {
+    const f = await fixture({
+        compaction: { auto: false, targetTokens: 100000, cacheReadRatio: 0 },
+    });
+    t.after(f.close);
+    f.session.append("turn/start", { turn: 1 });
+    f.appendUser("Investigate.");
+    const original = f.toolRound("read_original", "Original consumed evidence. ".repeat(200));
+    const id = f.idFor(original);
+    observePrimaryRequest(f);
+    f.toolRound("read_new", "New file not yet submitted to the primary model. ".repeat(2000));
+    await f.invoke("context_release", { ids: [Number(id)], reason: "Facts preserved" });
+    const beforeSeq = f.session.seq;
+    const fresh = await f.engine.schedulingStatus(f.agent);
+    assert.equal(fresh.releaseBatch.decision, "execute");
+    assert.ok(
+        fresh.releaseBatch.evaluated.rebuildTokens < fresh.releaseBatch.evaluated.suffixTokens,
+    );
+    assert.ok(
+        fresh.releaseBatch.evaluated.weightedRebuildCost <=
+            fresh.releaseBatch.evaluated.weightedSavingValue,
+    );
+    const pressure = f.engine.pressureStatus(f.session).totalTokens;
+    observePrimaryRequest(f);
+    const submitted = await f.engine.schedulingStatus(f.agent);
+    assert.equal(submitted.releaseBatch.decision, "wait");
+    assert.equal(submitted.releaseBatch.pendingReasons[original.seq], "cache_cost");
+    assert.ok(
+        submitted.releaseBatch.evaluated.weightedRebuildCost >
+            submitted.releaseBatch.evaluated.weightedSavingValue,
+    );
+    assert.equal(f.engine.pressureStatus(f.session).totalTokens, pressure);
+    assert.equal(f.session.seq, beforeSeq);
+    assert.equal(f.engine.state(f.session).entries.find((item) => item.id === id).status, "queued");
 });

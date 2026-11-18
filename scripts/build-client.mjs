@@ -8,6 +8,9 @@ const target = process.argv[2] ? resolve(process.argv[2]) : resolve(root, "lib/c
 const { POLICY_GROUPS, normalizePolicyOverrides } = await import(
     pathToFileURL(resolve(dirname(target), "domain/settings-catalog.js"))
 );
+const { parseTokenCount } = await import(
+    pathToFileURL(resolve(dirname(target), "domain/token-count.js"))
+);
 const original = await readFile(resolve(root, "src/client.js"), "utf8");
 const marker = "/*__FOLD_POLICY_SETTINGS__*/";
 const releaseMarker = "/*__FOLD_RELEASE_VIEWS__*/";
@@ -20,7 +23,7 @@ const releaseClient = await readFile(resolve(root, "src/client-release.js"), "ut
 const source = original
     .replace(
         marker,
-        `const POLICY_GROUPS = ${JSON.stringify(POLICY_GROUPS)};\nconst normalizePolicyOverrides = ${normalizePolicyOverrides.toString()};\n${policyClient}`,
+        `const POLICY_GROUPS = ${JSON.stringify(POLICY_GROUPS)};\nconst parseTokenCount = ${parseTokenCount.toString()};\nconst normalizePolicyOverrides = ${normalizePolicyOverrides.toString()};\n${policyClient}`,
     )
     .replace(releaseMarker, () => releaseClient);
 new Script(source, { filename: "dsh-fold-context/client.js" });

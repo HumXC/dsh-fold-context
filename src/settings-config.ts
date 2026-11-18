@@ -1,4 +1,5 @@
 import z from "@deepseek-ai/schemastery";
+import { parseTokenCount } from "./domain/token-count.js";
 import {
     POLICY_GROUPS,
     normalizePolicyOverrides,
@@ -7,6 +8,22 @@ import {
     type PolicyValues,
 } from "./domain/settings-catalog.js";
 function fieldSchema(field: PolicyField, defaults: boolean): Schemastery {
+    if (field.type === "tokens") {
+        const schema: Schemastery = z.transform(
+            z.union([z.number(), z.string()]),
+            (value: unknown) => {
+                const tokens = parseTokenCount(value);
+                if (
+                    (field.min !== undefined && tokens < field.min) ||
+                    (field.max !== undefined && tokens > field.max)
+                )
+                    throw new Error("Invalid token count: " + field.key);
+                return tokens;
+            },
+            true,
+        );
+        return defaults && field.default !== null ? schema.default(field.default) : schema;
+    }
     const schema: Schemastery =
         field.type === "boolean"
             ? z.boolean()

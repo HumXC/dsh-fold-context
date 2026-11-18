@@ -14,8 +14,6 @@ function permitAtCut(f, cut) {
             replacementTokens: item.afterTokens,
             suffixTokens: 0,
         })),
-        nowMs: Date.now(),
-        cache: null,
         opportunity: "summary",
         activeCompaction: state.activeStart !== null,
     });

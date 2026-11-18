@@ -89,7 +89,7 @@ test("matching adjacent checkpoint settles version8 exclusions; subsequent end e
 });
 
 test("signed replay stays immutable while a modern tool exclusion ignores an obsolete assistant mark", async (t) => {
-    const f = await fixture();
+    const f = await fixture({ scheduling: { releasePreference: 100 } });
     t.after(f.close);
     f.session.append("turn/start", { turn: 1 });
     f.appendUser("Keep the task goal. ".repeat(200));
@@ -141,7 +141,7 @@ test("signed replay stays immutable while a modern tool exclusion ignores an obs
     assert.equal(status.entries.find((entry) => entry.id === ids[0]).pendingReason, null);
     assert.equal(
         status.entries.find((entry) => entry.id === ids[1]).pendingReason,
-        "awaiting_step_boundary",
+        "scheduled_at_boundary",
     );
     assert.equal(
         status.numbers.some((slot) => "summaryShape" in slot),

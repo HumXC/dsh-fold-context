@@ -10,6 +10,7 @@ export function releaseReport(
     state: LedgerState,
     releasedIds: ReadonlySet<string>,
     batchId: string,
+    pendingReasons: Readonly<Record<number, string>> = {},
 ) {
     const item = (entry: LedgerState["entries"][number], released: boolean) => ({
         id: entry.id,
@@ -21,7 +22,9 @@ export function releaseReport(
             entry.reason ??
             state.entries.find((owner) => owner.id === entry.ownerId)?.reason ??
             null,
-        pendingReason: released ? null : pendingReleaseReason(state, entry, new Set()),
+        pendingReason: released
+            ? null
+            : pendingReleaseReason(state, entry, new Set(), pendingReasons),
         sourceSeq: entry.sourceSeq,
     });
     return {

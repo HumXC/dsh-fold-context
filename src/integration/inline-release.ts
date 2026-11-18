@@ -182,7 +182,7 @@ export function commitInlineReleases(
     if (plans.length === 0 || plans.length !== permitted.size) return 0;
     const releasedIds = new Set(plans.flatMap((plan) => plan.releasedIds));
     const report = {
-        ...releaseReport(state, releasedIds, `${session.id}:${session.seq}`),
+        ...releaseReport(state, releasedIds, `${session.id}:${session.seq}`, permit.pendingReasons),
         // Price each rewritten native message once, including its replacement placeholders.
         tokenEstimate: plans.reduce(
             (total, { event, content }) => {

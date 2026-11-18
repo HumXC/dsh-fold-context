@@ -142,6 +142,60 @@ function readyEvidence(f, label) {
     return { event, id: f.idFor(event) };
 }
 
+test("a tool-covering checkpoint rearms legacy reminders and survives cold replay", async (t) => {
+    const f = await fixture();
+    t.after(f.close);
+    readyEvidence(f, "Old evidence");
+    const decision = JSON.parse(JSON.stringify(await propose(f)));
+    delete noticeOf(decision).source.releaseReminderState.lastSummarySeq;
+    await commit(f, decision, true);
+    businessSteps(f, 6);
+    assert.equal((await preview(f)).reason, "unchanged");
+    assert.ok(await f.engine.compactNow(f.agent, signal()));
+    const summarySeq = stateOf(f).lastSummary.seq;
+    readyEvidence(f, "New evidence");
+    const before = JSON.stringify(stateOf(f));
+    const plan = await preview(f);
+    assert.equal(plan.decision, "remind");
+    assert.equal(plan.state.lastSummarySeq, summarySeq);
+    assert.equal(plan.state.ignoredCount, 0);
+    assert.equal(stateOf(f).lastReleaseProgressSeq, 0);
+    assert.equal(JSON.stringify(stateOf(f)), before, "preview must not persist rearming");
+    await commit(f, await propose(f));
+    assert.equal(stateOf(f).reminderState.lastSummarySeq, summarySeq);
+    const fresh = await fixture();
+    t.after(fresh.close);
+    const replay = Session.create(
+        f.session.id,
+        JSON.parse(JSON.stringify(f.session.snapshotEvents())),
+        f.session.header,
+    );
+    const cold = { ...fresh, session: replay, agent: { ...fresh.agent, session: replay } };
+    assert.deepEqual(stateOf(cold), stateOf(f));
+    businessSteps(cold, 30);
+    assert.equal((await preview(cold)).reason, "unchanged");
+});
+
+test("a failed checkpoint cannot rearm an ignored reminder", async (t) => {
+    const f = await fixture({
+        onStream() {
+            throw new Error("summary unavailable");
+        },
+    });
+    t.after(f.close);
+    readyEvidence(f);
+    await commit(f, await propose(f), true);
+    businessSteps(f, 6);
+    const previous = stateOf(f).reminderState;
+    await assert.rejects(f.engine.compactNow(f.agent, signal()), (error) => {
+        assert.match(error.cause?.message ?? "", /summary unavailable/);
+        return true;
+    });
+    assert.equal(stateOf(f).lastSummary, null);
+    assert.deepEqual(stateOf(f).reminderState, previous);
+    assert.equal((await preview(f)).reason, "unchanged");
+});
+
 test("candidate age counts completed business steps, not unfinished work", async (t) => {
     const f = await fixture();
     t.after(f.close);
@@ -471,7 +525,10 @@ test("notices contain bounded numeric IDs, with previews confined to status", as
         text.split("\n").find((line) => line.startsWith("try_release:")),
         `try_release: ${plan.candidates.map((c) => c.id).join(" ")}`,
     );
-    assert.match(text, /Review try_release/);
+    assert.match(text, /\n\nContext maintenance — action requested\ntry_release:/);
+    assert.match(text, /In your next tool batch, review these candidates/);
+    assert.match(text, /Keep anything still needed for the work ahead/);
+    assert.match(text, /Marking queues release; the plugin decides when to apply it/);
     assert.equal(JSON.stringify(stateOf(f)), before);
 });
 
@@ -481,7 +538,7 @@ test("disabled reminders neither establish cooldown nor release evidence", async
     const { id } = readyEvidence(f);
     assert.equal((await preview(f)).reason, "disabled");
     const decision = await propose(f);
-    assert.doesNotMatch(textOf(noticeOf(decision)), /try_release:|Review try_release/);
+    assert.doesNotMatch(textOf(noticeOf(decision)), /try_release:|Context maintenance/);
     await commit(f, decision, true);
     assert.equal(stateOf(f).reminderState.lastReminderStep, null);
     assert.equal(entryFor(f, id).status, "available");

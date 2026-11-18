@@ -8,6 +8,9 @@ Object.assign(zh, {
     policyInherit: "继承 Agent 预设",
     policyCustom: "使用自定义配置",
     policyReset: "恢复本组继承",
+    policyCostPriority: "成本优先",
+    policyContextPriority: "上下文优先",
+    policyDefaultPreview: "默认预览",
     policyOn: "开启",
     policyOff: "关闭",
     policyOptional: "留空继承 Agent 预设",
@@ -34,6 +37,9 @@ Object.assign(en, {
     policyInherit: "Inherit Agent preset",
     policyCustom: "Use custom settings",
     policyReset: "Reset group inheritance",
+    policyCostPriority: "Cost priority",
+    policyContextPriority: "Context priority",
+    policyDefaultPreview: "Default preview",
     policyOn: "On",
     policyOff: "Off",
     policyOptional: "Leave blank to inherit the Agent preset",
@@ -153,37 +159,78 @@ function renderPolicySettings(controller, state, t, id) {
                           : event.target.value,
                 ),
         };
+        const rangeInherited = value === undefined || value === "";
+        const rangeValue = rangeInherited ? field.default : value;
         const control =
-            field.type === "boolean" || field.type === "enum"
+            field.control === "range"
                 ? h(
-                      "select",
-                      attributes,
-                      h("option", { value: "" }, t("policyInherit")),
-                      ...(field.type === "boolean"
-                          ? [
-                                h("option", { key: "on", value: "true" }, t("policyOn")),
-                                h("option", { key: "off", value: "false" }, t("policyOff")),
-                            ]
-                          : field.choices.map((choice) =>
-                                h(
-                                    "option",
-                                    { key: choice.value, value: choice.value },
-                                    t(policyTextKey(group.key, field.key, choice.value)),
-                                ),
-                            )),
-                  )
-                : h("input", {
-                      ...attributes,
-                      type: field.type === "steps" ? "text" : "number",
-                      value: Array.isArray(value) ? value.join(", ") : (value ?? ""),
-                      min: field.min,
-                      max: field.max,
-                      step: field.type === "integer" ? 1 : "any",
-                      required: !field.optional && !inherited,
-                      placeholder: t(
-                          prefix.includes("-model-") ? "policyModelOptional" : "policyOptional",
+                      "div",
+                      { className: "fc-policy-range" },
+                      h("input", {
+                          ...attributes,
+                          type: "range",
+                          min: field.min,
+                          max: field.max,
+                          step: 1,
+                          value: rangeValue,
+                          "aria-valuetext": rangeInherited
+                              ? `${t("policyInherit")} · ${t("policyDefaultPreview")}: ${rangeValue}`
+                              : String(rangeValue),
+                      }),
+                      h(
+                          "div",
+                          { className: "fc-policy-range-labels" },
+                          h("span", null, t("policyCostPriority")),
+                          h("span", null, t("policyContextPriority")),
                       ),
-                  });
+                      h(
+                          "output",
+                          { htmlFor: inputId },
+                          rangeInherited
+                              ? `${t("policyInherit")} · ${t("policyDefaultPreview")}: ${rangeValue}`
+                              : String(rangeValue),
+                      ),
+                      h(
+                          "button",
+                          {
+                              type: "button",
+                              disabled: disabled || rangeInherited,
+                              "aria-label": `${title} · ${t("policyInherit")}`,
+                              onClick: () => onChange(""),
+                          },
+                          t("policyInherit"),
+                      ),
+                  )
+                : field.type === "boolean" || field.type === "enum"
+                  ? h(
+                        "select",
+                        attributes,
+                        h("option", { value: "" }, t("policyInherit")),
+                        ...(field.type === "boolean"
+                            ? [
+                                  h("option", { key: "on", value: "true" }, t("policyOn")),
+                                  h("option", { key: "off", value: "false" }, t("policyOff")),
+                              ]
+                            : field.choices.map((choice) =>
+                                  h(
+                                      "option",
+                                      { key: choice.value, value: choice.value },
+                                      t(policyTextKey(group.key, field.key, choice.value)),
+                                  ),
+                              )),
+                    )
+                  : h("input", {
+                        ...attributes,
+                        type: field.type === "tokens" ? "text" : "number",
+                        value: Array.isArray(value) ? value.join(", ") : (value ?? ""),
+                        min: field.min,
+                        max: field.max,
+                        step: field.type === "integer" ? 1 : "any",
+                        required: !field.optional && !inherited,
+                        placeholder: t(
+                            prefix.includes("-model-") ? "policyModelOptional" : "policyOptional",
+                        ),
+                    });
         return h(
             "div",
             { className: "fc-settings-field", key: field.key },
@@ -420,6 +467,7 @@ const policySettingsCss = `
 .fc-policy-settings,.fc-policy-body,.fc-policy-models{display:grid;gap:14px;min-width:0}.fc-policy-settings{padding-top:8px}.fc-settings h4{margin:0;font:inherit;font-weight:500}
 .fc-policy-group{min-width:0;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-1)}.fc-policy-group>summary{cursor:pointer;padding:12px 16px;font-weight:500}.fc-policy-group>summary>span:last-child{float:right;margin-inline-start:8px;font-size:12px;font-weight:400}.fc-policy-body{padding:0 16px 16px}
 .fc-settings input:is([type=number],[type=text]){box-sizing:border-box;min-width:0;max-width:100%;width:100%;padding:7px 9px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit}.fc-settings input:disabled{opacity:.55;cursor:default}.fc-settings-help{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.5}.fc-settings input[aria-invalid=true]{border-color:var(--dsw-alias-state-error-primary)}
+.fc-policy-range{display:grid;gap:8px;min-width:0}.fc-policy-range input[type=range]{width:100%;margin:0;accent-color:var(--dsw-alias-label-primary)}.fc-policy-range-labels{display:flex;justify-content:space-between;gap:12px;color:var(--dsw-alias-label-secondary);font-size:12px}.fc-policy-range output{font-variant-numeric:tabular-nums}.fc-policy-range button{justify-self:start}
 .fc-settings-footer{position:sticky;bottom:0;padding:12px 0;background:var(--dsw-alias-bg-base);border-top:1px solid var(--dsw-alias-border-l1)}
 @media(max-width:600px){.fc-policy-group>summary>span:last-child{float:none;display:block;margin:4px 0 0}}
 `;

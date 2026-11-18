@@ -21,7 +21,7 @@ test("normalized cycle costs replace configured request horizons", () => {
     const policy = resolveSchedulingPolicy();
     assert.deepEqual(Object.keys(policy).sort(), [
         "cacheReadRatio",
-        "cacheTtlMs",
+        "releasePreference",
         "summaryInputRatio",
         "summaryOutputRatio",
     ]);
@@ -96,9 +96,11 @@ test("stable request envelope is preserved and actual summary cache share discou
     assert.equal(independent.summaryCost, 6000 + 1200 * 2);
     assert.ok(Math.abs(shared.summaryCost - (600 + 1200 * 2)) < 1e-9);
     assert.equal(shared.initialRebuildPenalty, independent.initialRebuildPenalty);
-    const expired = planScheduledCompaction({ ...base, cacheExpired: true });
-    assert.equal(expired.initialRebuildPenalty, 0);
-    assert.equal(expired.summaryCost, 7200);
+    assert.deepEqual(
+        planScheduledCompaction(base, { releasePreference: 0 }),
+        planScheduledCompaction(base, { releasePreference: 100 }),
+        "release preference does not change summary costs",
+    );
 });
 
 test("an observed cache miss is diagnostic, not proof that future caching is free", () => {

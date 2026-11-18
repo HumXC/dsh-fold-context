@@ -359,6 +359,64 @@ test("release grouping preserves exact reasons, first appearance and pending dis
 });
 
 for (const language of ["zh", "en"]) {
+    test(`release reports retain historical pending semantics and localize new and legacy reasons (${language})`, () => {
+        const h = harness({ language });
+        const reasons = [
+            "cache_cost",
+            "no_net_saving",
+            "awaiting_evaluation",
+            "awaiting_step_boundary",
+        ];
+        const report = {
+            version: 8,
+            released: [record(100)],
+            pending: [
+                ...reasons.map((pendingReason, index) =>
+                    record(101 + index, "Used conclusions", { pendingReason }),
+                ),
+                record(105),
+            ],
+        };
+        const before = normalize(report);
+        const pendingLabel = language === "zh" ? "当次处理后待处理" : "Pending after this batch";
+        h.render("fold-context-release", {
+            node: { data: report },
+            useDisclosure: () => ({ expanded: false, toggle() {} }),
+        });
+        assert.ok(h.text().includes(`5 ${pendingLabel}`));
+        h.report(report);
+        assert.match(
+            h.text(),
+            language === "zh" ? /历史快照.*不代表实时状态/ : /historical snapshot.*not live status/,
+        );
+        const labels = h.nodes((node) => node.props.className === "fc-release-label");
+        assert.equal(labels.length, 6);
+        assert.equal(
+            labels.filter((node) => node.props.children[0].startsWith(pendingLabel)).length,
+            5,
+        );
+        for (const reason of reasons) assert.ok(!h.text().includes(reason));
+        for (const expected of language === "zh"
+            ? [/缓存重建成本/, /预计无净节省/, /等待调度评估/, /旧记录/]
+            : [
+                  /cache rebuild cost/,
+                  /no estimated net saving/,
+                  /Awaiting scheduling evaluation/,
+                  /legacy record/,
+              ])
+            assert.match(h.text(), expected);
+        assert.doesNotMatch(h.text(), /下一处理边界|next step boundary/i);
+        h.click(
+            h.nodes((node) => node.type === "button" && node.props["data-release-id"] === "101")[0],
+        );
+        const detail = h.nodes((node) => node.props.role === "region")[0];
+        const fields = detail.props.children[0].props.children;
+        assert.ok(
+            fields.some((node) => node.type === "dd" && node.props.children.includes(pendingLabel)),
+        );
+        assert.match(h.text(), language === "zh" ? /当时等待原因/ : /Waiting reason at that time/);
+        assert.deepEqual(report, before);
+    });
     test(`mounted release view deduplicates reasons and opens only the selected item's metadata (${language})`, () => {
         const h = harness({ language });
         h.report({

@@ -27,6 +27,8 @@ export interface ReminderState {
     readonly ignoredCount: number;
     readonly tokensAtLastReminder: number;
     readonly lastProgressSeq: number;
+    /** Last confirmed tool-covering checkpoint considered by this reminder cycle. */
+    readonly lastSummarySeq: number;
 }
 export function initialReminderState(): ReminderState {
     return {
@@ -36,6 +38,7 @@ export function initialReminderState(): ReminderState {
         ignoredCount: 0,
         tokensAtLastReminder: 0,
         lastProgressSeq: 0,
+        lastSummarySeq: 0,
     };
 }
 export interface ReleaseReminderInput {
@@ -46,6 +49,8 @@ export interface ReleaseReminderInput {
     readonly previous: ReminderState;
     /** Last newly accepted semantic release; duplicate/no-op requests do not advance it. */
     readonly progressSeq: number;
+    /** Successful checkpoint that covered tool evidence; absent for an unconfirmed request. */
+    readonly summarySeq?: number;
     /** Measured prompt / soft target, null when unavailable. */
     readonly pressure: number | null;
     readonly targetTokens?: number;
@@ -92,6 +97,8 @@ export function planReleaseReminder(
     checkCount(previous.ignoredCount, "previous.ignoredCount");
     checkCount(previous.tokensAtLastReminder, "previous.tokensAtLastReminder");
     checkCount(previous.lastProgressSeq, "previous.lastProgressSeq");
+    checkCount(previous.lastSummarySeq, "previous.lastSummarySeq");
+    checkCount(input.summarySeq ?? 0, "summarySeq");
     if (previous.backlogSinceStep !== null)
         checkCount(previous.backlogSinceStep, "backlogSinceStep");
     if (previous.lastReminderStep !== null)
@@ -146,10 +153,13 @@ export function planReleaseReminder(
     const pressureFloor =
         target === undefined ? 2048 : Math.max(512, Math.min(2048, Math.ceil(target * 0.01)));
     const band = pressureBand(input.pressure);
-    const previousBand = /^[0-4]:/.test(previous.lastFingerprint ?? "")
-        ? Number(previous.lastFingerprint![0])
-        : 0;
     const hasProgress = input.progressSeq > previous.lastProgressSeq;
+    const hasSummary = !input.activeCompaction && (input.summarySeq ?? 0) > previous.lastSummarySeq;
+    const previousBand =
+        !hasSummary && /^[0-4]:/.test(previous.lastFingerprint ?? "")
+            ? Number(previous.lastFingerprint![0])
+            : 0;
+    const rearm = hasProgress || hasSummary;
     const growthFloor = Math.max(
         2048,
         Math.min(8192, Math.ceil((target ?? 400000) * 0.02)),
@@ -162,9 +172,11 @@ export function planReleaseReminder(
     let state: ReminderState = {
         ...previous,
         backlogSinceStep: ready.length ? (previous.backlogSinceStep ?? input.step) : null,
-        ignoredCount: hasProgress ? 0 : Math.min(previous.ignoredCount, 3),
-        lastFingerprint: hasProgress ? null : previous.lastFingerprint,
+        ignoredCount: rearm ? 0 : Math.min(previous.ignoredCount, 3),
+        lastFingerprint: rearm ? null : previous.lastFingerprint,
+        tokensAtLastReminder: hasSummary ? 0 : previous.tokensAtLastReminder,
         lastProgressSeq: Math.max(previous.lastProgressSeq, input.progressSeq),
+        lastSummarySeq: hasSummary ? input.summarySeq! : previous.lastSummarySeq,
     };
     const wait = (reason: string): ReleaseReminderPlan => ({
         decision: "wait",

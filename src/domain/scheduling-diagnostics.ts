@@ -150,7 +150,6 @@ export function describeScheduling(input: DiagnosticInput, _policy: Readonly<Sch
                       cacheBasis:
                           plan.cacheState === "unknown" ? "assumed_cached" : "primary_usage",
                       cacheReadRatio: plan.effectiveCacheReadRatio,
-                      cacheExpiredAssumed: plan.cacheExpired,
                       independentRebuildTokens: plan.independentRebuildTokens,
                       summaryCost: plan.summaryCost,
                       incrementalRebuildPenalty: plan.initialRebuildPenalty,
@@ -168,11 +167,13 @@ export function describeReleaseBatch(plan: ReleaseBatchPlan) {
     const explanations: Partial<Record<ReleaseBatchPlan["reason"], string>> = {
         no_releases: "No eligible native replacements are queued.",
         active_compaction: "A summary transaction is active; releases remain queued.",
-        await_summary: "Older replacements await a covering checkpoint or a cheaper rebuild.",
-        economical_release:
-            "The selected recent replacements can settle without rebuilding the stable prefix.",
-        cache_expired:
-            "Same-route primary cache-hit usage exceeds the configured TTL; expiry is assumed.",
+        cache_cost:
+            "Rebuilding the cached suffix exceeds the budget at this release preference; the marks stay queued.",
+        no_net_saving:
+            "The replacements do not reduce context after accounting for retained content and placeholders.",
+        economical_release: "The estimated savings cover the pressure-adjusted rebuild cost.",
+        preference_release:
+            "The release preference permits the extra rebuild cost to reclaim marked context.",
     };
     return {
         summary:

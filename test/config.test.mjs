@@ -16,11 +16,11 @@ test("public policy exposes only window, relative cost and reminder controls", (
         assert.equal(config.policy.compaction.cacheReadRatio, 0.1);
         assert.deepEqual(config.policy.reminders, { enabled: true });
         assert.deepEqual(Object.keys(config.policy.scheduling).sort(), [
-            "cacheTtlMs",
+            "releasePreference",
             "summaryInputRatio",
             "summaryOutputRatio",
         ]);
-        assert.equal(config.policy.scheduling.cacheTtlMs, 0);
+        assert.equal(config.policy.scheduling.releasePreference, 50);
         assert.equal(Object.hasOwn(config, "scheduling"), false);
         assert.equal(Object.hasOwn(config.policy.compaction, "retainTokens"), false);
     }
@@ -38,7 +38,7 @@ for (const scheduling of [null, {}]) {
 test("compaction cache ratio is authoritative when mounting the scheduling engine", async (t) => {
     const f = await fixture({
         compaction: { cacheReadRatio: 0.35, targetTokens: 17000 },
-        scheduling: { summaryInputRatio: 0.2, summaryOutputRatio: 2, cacheTtlMs: 60000 },
+        scheduling: { summaryInputRatio: 0.2, summaryOutputRatio: 2, releasePreference: 75 },
     });
     t.after(f.close);
     f.session.append("turn/start", { turn: 1 });
@@ -49,7 +49,7 @@ test("compaction cache ratio is authoritative when mounting the scheduling engin
     assert.equal(status.plan.effectiveCacheReadRatio, 0.35);
     assert.equal(f.engine.schedulingPolicy.summaryInputRatio, 0.2);
     assert.equal(f.engine.schedulingPolicy.summaryOutputRatio, 2);
-    assert.equal(f.engine.schedulingPolicy.cacheTtlMs, 60000);
+    assert.equal(status.releaseBatch.releasePreference, 75);
 });
 
 for (const invalid of [
