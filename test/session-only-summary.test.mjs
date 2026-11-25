@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Config } from "../lib/index.js";
+import { Config } from "../lib/backend.js";
 import { resolveSummaryModels, summaryCandidates } from "../lib/domain/summary-models.js";
 import { fixture } from "./fixture.mjs";
 import { assertTestRoot, call, loopFixture } from "./loop-fixture.mjs";

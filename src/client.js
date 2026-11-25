@@ -440,12 +440,12 @@ window.__ModuleLoader__.load({
         function summarySettingsNamespace(description) {
             const candidates = list(description?.namespaces).filter(
                 (entry) =>
-                    (entry.ns === "fold-context-ui" ||
-                        text(entry.ns).endsWith(":fold-context-ui")) &&
+                    (entry.ns === "fold-context-backend" ||
+                        text(entry.ns).endsWith(":fold-context-backend")) &&
                     object(entry.value) &&
                     Object.hasOwn(entry.value, "summaryModels"),
             );
-            const exact = candidates.filter((entry) => entry.ns === "fold-context-ui");
+            const exact = candidates.filter((entry) => entry.ns === "fold-context-backend");
             const matches = exact.length ? exact : candidates;
             if (matches.length !== 1)
                 throw settingsProblem(
@@ -456,13 +456,9 @@ window.__ModuleLoader__.load({
             return matches[0];
         }
         function summarySettingsPolicies(value) {
-            if (
-                !object(value) ||
-                !Object.hasOwn(value, "policyOverrides") ||
-                !object(value.policyOverrides)
-            )
+            if (!object(value) || !Object.hasOwn(value, "policy") || !object(value.policy))
                 throw settingsProblem("summarySettingsResponse");
-            return normalizePolicyOverrides(value.policyOverrides);
+            return normalizePolicyOverrides(value.policy);
         }
         function summarySettingsRows(value) {
             if (!Array.isArray(value) || value.length > 32)
@@ -561,9 +557,20 @@ window.__ModuleLoader__.load({
                 this.active = false;
                 this.settingsGeneration = 0;
                 this.catalogGeneration = 0;
+                this.rosterGeneration = 0;
+                this.presetPolicyGeneration = 0;
                 this.saveGeneration = 0;
+                this.settingsRefreshPending = false;
                 this.keySequence = 0;
                 this.state = {
+                    page: "home",
+                    selectedPreset: "",
+                    presets: [],
+                    presetStatus: "loading",
+                    presetError: null,
+                    presetRevision: null,
+                    presetYamlReadOnly: false,
+                    baseStatus: "idle",
                     settingsStatus: "loading",
                     catalogStatus: "loading",
                     namespace: null,
@@ -572,8 +579,8 @@ window.__ModuleLoader__.load({
                     rows: [],
                     rowKeys: [],
                     baseRows: [],
-                    policyOverrides: null,
-                    basePolicyOverrides: null,
+                    policyDraft: null,
+                    basePolicy: null,
                     policyRowKeys: [],
                     dirty: false,
                     conflicted: false,
@@ -593,6 +600,12 @@ window.__ModuleLoader__.load({
                 this.listeners.add(listener);
                 return () => this.listeners.delete(listener);
             }
+            navigate(page) {
+                if (!["home", "models"].includes(page) || this.state.saving || this.state.dirty)
+                    return false;
+                this.publish({ page, saved: false, saveError: null });
+                return true;
+            }
             publish(patch) {
                 if (!this.active) return;
                 this.state = { ...this.state, ...patch };
@@ -600,10 +613,12 @@ window.__ModuleLoader__.load({
             }
             async start() {
                 this.active = true;
-                await Promise.all([this.loadSettings(), this.loadCatalog()]);
+                await Promise.all([this.loadSettings(), this.loadCatalog(), this.loadPresets()]);
             }
             stop() {
                 this.active = false;
+                this.rosterGeneration++;
+                this.presetPolicyGeneration++;
                 this.settingsGeneration += 1;
                 this.catalogGeneration += 1;
                 this.saveGeneration += 1;
@@ -622,10 +637,15 @@ window.__ModuleLoader__.load({
                     failures: [],
                     saveError: null,
                 });
-                await Promise.all([this.loadSettings(), this.loadCatalog()]);
+                await Promise.all([this.loadSettings(), this.loadCatalog(), this.loadPresets()]);
             }
             async loadSettings(discard = false) {
-                if (!this.active || this.state.saving) return;
+                if (!this.active) return;
+                if (this.state.saving) {
+                    this.settingsRefreshPending = true;
+                    return;
+                }
+                this.settingsRefreshPending = false;
                 const generation = ++this.settingsGeneration;
                 this.publish({ settingsStatus: "loading", settingsError: null });
                 try {
@@ -635,13 +655,28 @@ window.__ModuleLoader__.load({
                     if (!this.active || generation !== this.settingsGeneration) return;
                     const entry = summarySettingsNamespace(description);
                     const rows = summarySettingsRows(entry.value.summaryModels);
-                    const policyOverrides = summarySettingsPolicies(entry.value);
+                    const genericPolicy = summarySettingsPolicies(entry.value);
                     const { state } = this;
+                    if (!discard && state.page === "home" && state.selectedPreset && state.dirty) {
+                        this.publish({
+                            settingsStatus: "ready",
+                            namespace: entry.ns,
+                            revision: entry.revision,
+                            writable: description.writable === true,
+                            genericPolicy,
+                            rows,
+                            baseRows: rows,
+                            rowKeys: rows.map(() => ++this.keySequence),
+                        });
+                        return;
+                    }
+                    const policyDraft = state.selectedPreset ? state.basePolicy : genericPolicy;
                     if (
                         !discard &&
                         state.dirty &&
-                        (JSON.stringify(rows) !== JSON.stringify(state.rows) ||
-                            policyDraftDirty(state.policyOverrides, policyOverrides))
+                        (state.page === "models"
+                            ? JSON.stringify(rows) !== JSON.stringify(state.rows)
+                            : policyDraftDirty(state.policyDraft, policyDraft))
                     ) {
                         this.publish({
                             settingsStatus: "ready",
@@ -660,21 +695,104 @@ window.__ModuleLoader__.load({
                         writable: description.writable === true,
                         rows,
                         baseRows: rows,
-                        policyOverrides,
-                        basePolicyOverrides: policyOverrides,
-                        policyRowKeys: (policyOverrides.compaction.modelPolicies ?? []).map(
+                        genericPolicy,
+                        policyDraft,
+                        basePolicy: policyDraft,
+                        policyRowKeys: (policyDraft?.compaction.modelPolicies ?? []).map(
                             () => ++this.keySequence,
                         ),
                         rowKeys: rows.map(() => ++this.keySequence),
                         dirty: false,
                         conflicted: false,
                         saveError: null,
-                        saved: false,
+                        saved: !discard && state.saved,
                     });
                 } catch (error) {
                     if (generation === this.settingsGeneration)
                         this.publish({ settingsStatus: "error", settingsError: error });
                 }
+            }
+            async loadPresets() {
+                if (!this.active) return;
+                const generation = ++this.rosterGeneration;
+                this.presetPolicyGeneration++;
+                this.publish({
+                    presetStatus: "loading",
+                    presetError: null,
+                    baseStatus: "idle",
+                });
+                try {
+                    const response = settingsValue(await this.remote.agentPresets.list());
+                    if (!Array.isArray(response?.presets))
+                        throw settingsProblem("summarySettingsResponse");
+                    const ids = new Set();
+                    const presets = response.presets.map((p) => {
+                        if (!text(p?.id) || ids.has(p.id))
+                            throw settingsProblem("summarySettingsResponse");
+                        ids.add(p.id);
+                        return { id: p.id, name: text(p.name) || p.id };
+                    });
+                    if (!this.active || this.rosterGeneration !== generation) return;
+                    this.publish({ presets, presetStatus: "ready" });
+                } catch (error) {
+                    if (generation === this.rosterGeneration)
+                        this.publish({ presets: [], presetStatus: "error", presetError: error });
+                    return;
+                }
+                const { selectedPreset, presets } = this.state;
+                if (selectedPreset && presets.some(({ id }) => id === selectedPreset))
+                    await this.loadPresetPolicy(selectedPreset);
+            }
+            async loadPresetPolicy(id) {
+                const generation = ++this.presetPolicyGeneration;
+                this.publish({ baseStatus: "loading" });
+                try {
+                    const result = settingsValue(
+                        await this.remote.foldContextSettings.presetPolicy(id),
+                    );
+                    if (
+                        generation !== this.presetPolicyGeneration ||
+                        id !== this.state.selectedPreset
+                    )
+                        return;
+                    if (!result || !object(result.policy) || !text(result.revision)) {
+                        this.publish({ presetRevision: null, baseStatus: "unavailable" });
+                        return;
+                    }
+                    const presetYamlReadOnly = result.yamlReadOnly === true;
+                    if (this.state.page === "home" && this.state.dirty) {
+                        this.publish({
+                            baseStatus: "ready",
+                            presetYamlReadOnly,
+                            conflicted:
+                                this.state.conflicted ||
+                                this.state.presetRevision !== result.revision,
+                        });
+                        return;
+                    }
+                    const policy = normalizePolicyOverrides(result.policy);
+                    this.publish({
+                        presetRevision: result.revision,
+                        baseStatus: "ready",
+                        presetYamlReadOnly,
+                        policyDraft: policy,
+                        basePolicy: policy,
+                        policyRowKeys: (policy.compaction.modelPolicies ?? []).map(
+                            () => ++this.keySequence,
+                        ),
+                    });
+                } catch {
+                    if (generation === this.presetPolicyGeneration)
+                        this.publish({ presetRevision: null, baseStatus: "unavailable" });
+                }
+            }
+            presetReadable() {
+                return this.state.baseStatus === "ready" && !!this.state.presetRevision;
+            }
+            async reload() {
+                await this.loadSettings(true);
+                if (this.state.selectedPreset)
+                    await this.loadPresetPolicy(this.state.selectedPreset);
             }
             async loadCatalog() {
                 if (!this.active) return;
@@ -696,21 +814,50 @@ window.__ModuleLoader__.load({
                     this.active &&
                     this.state.settingsStatus === "ready" &&
                     this.state.writable &&
+                    (this.state.page !== "home" ||
+                        !this.state.selectedPreset ||
+                        (this.presetReadable() && !this.state.presetYamlReadOnly)) &&
                     !this.state.saving &&
                     !this.state.conflicted
                 );
             }
+            preset() {
+                return this.state.presets.find((preset) => preset.id === this.state.selectedPreset);
+            }
+            selectPreset(id) {
+                const { state } = this;
+                if (
+                    state.page !== "home" ||
+                    state.dirty ||
+                    state.saving ||
+                    !state.genericPolicy ||
+                    (id && !state.presets.some((preset) => preset.id === id))
+                )
+                    return false;
+                const policy = id ? null : state.genericPolicy;
+                this.presetPolicyGeneration++;
+                this.publish({
+                    selectedPreset: id,
+                    policyDraft: policy,
+                    basePolicy: policy,
+                    presetRevision: null,
+                    presetYamlReadOnly: false,
+                    baseStatus: "idle",
+                    policyRowKeys: (policy?.compaction.modelPolicies ?? []).map(
+                        () => ++this.keySequence,
+                    ),
+                    saved: false,
+                    saveError: null,
+                });
+                if (id && state.presetStatus === "ready") void this.loadPresetPolicy(id);
+                return true;
+            }
             edit(rows, rowKeys = this.state.rowKeys) {
-                if (!this.canEdit()) return;
+                if (!this.canEdit() || this.state.page !== "models") return;
                 this.publish({
                     rows,
                     rowKeys,
-                    dirty:
-                        JSON.stringify(rows) !== JSON.stringify(this.state.baseRows) ||
-                        policyDraftDirty(
-                            this.state.policyOverrides,
-                            this.state.basePolicyOverrides,
-                        ),
+                    dirty: JSON.stringify(rows) !== JSON.stringify(this.state.baseRows),
                     saved: false,
                     saveError: null,
                 });
@@ -790,20 +937,18 @@ window.__ModuleLoader__.load({
                 // Preserve explicit efforts across route changes until the user changes them.
                 this.edit(this.state.rows.map((old, i) => (i === index ? row : old)));
             }
-            editPolicies(policyOverrides, policyRowKeys = this.state.policyRowKeys) {
-                if (!this.canEdit()) return;
+            editPolicies(policyDraft, policyRowKeys = this.state.policyRowKeys) {
+                if (!this.canEdit() || this.state.page !== "home") return;
                 this.publish({
-                    policyOverrides,
+                    policyDraft,
                     policyRowKeys,
-                    dirty:
-                        JSON.stringify(this.state.rows) !== JSON.stringify(this.state.baseRows) ||
-                        policyDraftDirty(policyOverrides, this.state.basePolicyOverrides),
+                    dirty: policyDraftDirty(policyDraft, this.state.basePolicy),
                     saved: false,
                     saveError: null,
                 });
             }
             changePolicy(group, key, value) {
-                const entry = this.state.policyOverrides?.[group];
+                const entry = this.state.policyDraft?.[group];
                 if (
                     !entry ||
                     !POLICY_GROUPS.find((item) => item.key === group)?.fields.some(
@@ -812,52 +957,62 @@ window.__ModuleLoader__.load({
                 )
                     return;
                 this.editPolicies({
-                    ...this.state.policyOverrides,
+                    ...this.state.policyDraft,
                     [group]: { ...entry, [key]: value },
                 });
             }
             resetPolicy(group) {
-                const entry = this.state.policyOverrides?.[group];
+                const entry = this.state.policyDraft?.[group];
                 if (!entry) return;
                 const defaults = normalizePolicyOverrides({})[group];
                 this.editPolicies(
                     {
-                        ...this.state.policyOverrides,
+                        ...this.state.policyDraft,
                         [group]: defaults,
                     },
                     group === "compaction" ? [] : this.state.policyRowKeys,
                 );
             }
             policyError() {
-                if (!this.state.policyOverrides) return null;
+                if (!this.state.policyDraft) return null;
                 try {
-                    policyDraftPayload(this.state.policyOverrides);
+                    policyDraftPayload(this.state.policyDraft);
                     return null;
                 } catch (error) {
                     return error;
                 }
             }
             editPolicyModels(rows, keys = this.state.policyRowKeys) {
-                const entry = this.state.policyOverrides?.compaction;
+                const entry = this.state.policyDraft?.compaction;
                 if (!entry) return;
                 this.editPolicies(
                     {
-                        ...this.state.policyOverrides,
+                        ...this.state.policyDraft,
                         compaction: { ...entry, modelPolicies: rows },
                     },
                     keys,
                 );
             }
             inheritPolicyModels() {
-                const entry = this.state.policyOverrides?.compaction;
+                const entry = this.state.policyDraft?.compaction;
                 if (!entry) return;
                 const { modelPolicies: _models, ...inherited } = entry;
-                this.editPolicies({ ...this.state.policyOverrides, compaction: inherited }, []);
+                this.editPolicies({ ...this.state.policyDraft, compaction: inherited }, []);
+            }
+            overridePolicyModels(copyInherited) {
+                if (!this.canEdit() || this.state.page !== "home") return;
+                if (this.state.policyDraft.compaction.modelPolicies !== undefined) return;
+                const rows = copyInherited ? inheritedPolicyModels(this.state).rows : [];
+                this.editPolicyModels(
+                    rows,
+                    rows.map(() => ++this.keySequence),
+                );
             }
             addPolicyModel() {
-                const rows = this.state.policyOverrides?.compaction.modelPolicies ?? [];
+                if (this.state.page !== "home" || !this.canEdit()) return;
+                const localRows = this.state.policyDraft.compaction.modelPolicies;
+                const rows = localRows ?? inheritedPolicyModels(this.state).rows;
                 if (
-                    !rows ||
                     rows.length >= 128 ||
                     this.state.catalogStatus !== "ready" ||
                     !this.state.groups.some((group) => group.models.length)
@@ -865,11 +1020,16 @@ window.__ModuleLoader__.load({
                     return;
                 this.editPolicyModels(
                     [...rows, { provider: "", model: "" }],
-                    [...this.state.policyRowKeys, ++this.keySequence],
+                    [
+                        ...(localRows
+                            ? this.state.policyRowKeys
+                            : rows.map(() => ++this.keySequence)),
+                        ++this.keySequence,
+                    ],
                 );
             }
             removePolicyModel(index) {
-                const rows = this.state.policyOverrides?.compaction.modelPolicies;
+                const rows = this.state.policyDraft?.compaction.modelPolicies;
                 if (rows)
                     this.editPolicyModels(
                         rows.filter((_row, i) => i !== index),
@@ -877,7 +1037,7 @@ window.__ModuleLoader__.load({
                     );
             }
             movePolicyModel(index, offset) {
-                const rows = [...(this.state.policyOverrides?.compaction.modelPolicies ?? [])];
+                const rows = [...(this.state.policyDraft?.compaction.modelPolicies ?? [])];
                 const keys = [...this.state.policyRowKeys];
                 const target = index + offset;
                 if (
@@ -893,7 +1053,7 @@ window.__ModuleLoader__.load({
                 this.editPolicyModels(rows, keys);
             }
             changePolicyModel(index, key, value) {
-                const rows = this.state.policyOverrides?.compaction.modelPolicies;
+                const rows = this.state.policyDraft?.compaction.modelPolicies;
                 if (
                     !rows?.[index] ||
                     ![
@@ -910,16 +1070,15 @@ window.__ModuleLoader__.load({
                 this.editPolicyModels(rows.map((old, i) => (i === index ? row : old)));
             }
             canSave() {
+                if (!this.canEdit() || !this.state.dirty) return false;
+                if (this.state.page === "home") return this.policyError() === null;
                 try {
                     summarySettingsRows(this.state.rows);
                 } catch {
                     return false;
                 }
                 return (
-                    this.canEdit() &&
-                    this.state.dirty &&
                     this.state.rows.length <= 32 &&
-                    this.policyError() === null &&
                     this.state.rows.every((row) => {
                         const detail = summarySettingsRowState(
                             row,
@@ -934,18 +1093,42 @@ window.__ModuleLoader__.load({
                 if (!this.canSave()) return false;
                 const generation = ++this.saveGeneration;
                 ++this.settingsGeneration;
-                const { namespace, revision, rows } = this.state;
-                const value = rows.map((row) => ({ ...row }));
+                const {
+                    namespace,
+                    revision,
+                    rows,
+                    page,
+                    selectedPreset,
+                    presetRevision,
+                    policyDraft,
+                } = this.state;
+                const policy = page === "home" ? policyDraftPayload(policyDraft) : null;
                 const operations = [
-                    { op: "set", path: ["summaryModels"], value },
-                    {
-                        op: "set",
-                        path: ["policyOverrides"],
-                        value: policyDraftPayload(this.state.policyOverrides),
-                    },
+                    page === "models"
+                        ? { op: "set", path: ["summaryModels"], value: rows }
+                        : {
+                              op: "set",
+                              path: ["policy"],
+                              value: policy,
+                          },
                 ];
                 this.publish({ saving: true, saved: false, saveError: null });
                 try {
+                    if (page === "home" && selectedPreset) {
+                        settingsValue(
+                            await this.remote.foldContextSettings.savePresetPolicy(
+                                selectedPreset,
+                                policy,
+                                presetRevision,
+                            ),
+                        );
+                        if (!this.active || generation !== this.saveGeneration) return false;
+                        this.publish({ dirty: false, conflicted: false });
+                        await this.loadPresetPolicy(selectedPreset);
+                        if (!this.active || generation !== this.saveGeneration) return false;
+                        this.publish({ saving: false, saved: true });
+                        return true;
+                    }
                     if (!this.remote?.settings?.mutate)
                         throw settingsProblem("summarySettingsTransport");
                     const entry = settingsValue(
@@ -959,13 +1142,15 @@ window.__ModuleLoader__.load({
                     )
                         throw settingsProblem("summarySettingsResponse");
                     const accepted = summarySettingsRows(entry.value?.summaryModels);
-                    const acceptedPolicies = summarySettingsPolicies(entry.value);
+                    const genericPolicy = summarySettingsPolicies(entry.value);
+                    const acceptedPolicies = selectedPreset ? this.state.basePolicy : genericPolicy;
                     this.publish({
                         rows: accepted,
                         baseRows: accepted,
-                        policyOverrides: acceptedPolicies,
-                        basePolicyOverrides: acceptedPolicies,
-                        policyRowKeys: (acceptedPolicies.compaction.modelPolicies ?? []).map(
+                        genericPolicy,
+                        policyDraft: acceptedPolicies,
+                        basePolicy: acceptedPolicies,
+                        policyRowKeys: (acceptedPolicies?.compaction.modelPolicies ?? []).map(
                             (_row, index) => this.state.policyRowKeys[index] ?? ++this.keySequence,
                         ),
                         revision: entry.revision,
@@ -986,15 +1171,23 @@ window.__ModuleLoader__.load({
                             conflicted: error?.code === "settings/conflict",
                         });
                     return false;
+                } finally {
+                    if (
+                        this.active &&
+                        generation === this.saveGeneration &&
+                        this.settingsRefreshPending
+                    ) {
+                        await this.loadSettings();
+                    }
                 }
             }
         }
         const summarySettingsCss = `
-.fc-settings{display:grid;gap:16px;min-width:0;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.55}
+.fc-settings{display:flex;flex-direction:column;max-block-size:min(72dvh,56rem);min-width:0;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.55}
 .fc-settings h3,.fc-settings p{margin:0}.fc-settings h3{font-size:15px;font-weight:500}.fc-settings-note{color:var(--dsw-alias-label-secondary)}
 .fc-settings-list{display:grid;gap:12px;list-style:none;padding:0;margin:0}.fc-settings-list>li{min-width:0}.fc-settings-row{min-width:0;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:12px 16px;margin:0;background:var(--dsw-alias-bg-layer-1)}
 .fc-settings-row legend{font-weight:500;padding:0 5px}.fc-settings-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.fc-settings-field{display:grid;gap:5px;min-width:0}.fc-settings-effort{grid-column:1/-1}.fc-settings select{box-sizing:border-box;min-width:0;max-width:100%;width:100%;padding:7px 9px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit}
-.fc-settings button{padding:6px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit;cursor:pointer}.fc-settings button:disabled,.fc-settings select:disabled{opacity:.55;cursor:default}.fc-settings :is(button,select,input):focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:3px}.fc-settings-primary{font-weight:500}
+.fc-settings button{padding:6px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit;cursor:pointer}.fc-settings button:disabled,.fc-settings select:disabled{opacity:.55;cursor:default}.fc-settings :is(button,select,input):focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:3px}.fc-settings-primary{font-weight:500;margin-inline-start:auto}
 .fc-settings-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.fc-settings-row-actions{justify-content:flex-end;margin-top:12px}.fc-settings-priority{display:flex;gap:8px;align-items:center;margin-top:12px}.fc-settings-priority input{margin:0;accent-color:var(--dsw-alias-brand-primary)}.fc-settings-help{font-size:12px;color:var(--dsw-alias-label-secondary);margin-top:5px!important}.fc-settings-error{color:var(--dsw-alias-state-error-primary)}.fc-settings-warning{color:var(--dsw-alias-state-warn-primary)}@media(max-width:560px){.fc-settings-fields{grid-template-columns:minmax(0,1fr)}}`;
         function renderSummarySettings(controller, state, t, id) {
             const editable = controller.canEdit();
@@ -1014,359 +1207,431 @@ window.__ModuleLoader__.load({
                 "section",
                 {
                     className: "fc-settings",
-                    "aria-labelledby": `${id}-title`,
+                    "aria-label": t("policySettingsTitle"),
                     "aria-busy": state.saving || state.settingsStatus === "loading",
                 },
                 h("style", null, `${summarySettingsCss}\n${policySettingsCss}`),
-                h("h3", { id: `${id}-title` }, t("policySettingsTitle")),
-                h("h4", null, t("summarySettingsTitle")),
-                h("p", { className: "fc-settings-note" }, t("summarySettingsDescription")),
-                h("p", { className: "fc-settings-note" }, t("summarySettingsEmpty")),
-                state.settingsStatus === "loading" ? message("summarySettingsLoading") : null,
-                state.settingsError
-                    ? message("summarySettingsLoadFailed", "alert", errorText(state.settingsError))
-                    : null,
-                state.settingsStatus === "ready" && !state.writable
-                    ? message("summarySettingsReadOnly")
-                    : null,
-                state.catalogStatus === "loading" ? message("summarySettingsCatalogLoading") : null,
-                state.catalogError
-                    ? message(
-                          "summarySettingsCatalogFailed",
-                          "alert",
-                          errorText(state.catalogError),
-                      )
-                    : null,
-                state.catalogStatus === "ready" && state.failures.length
-                    ? h(
-                          "div",
-                          { role: "status", className: "fc-settings-warning" },
-                          h("p", null, t("summarySettingsCatalogPartial")),
-                          h(
-                              "ul",
-                              null,
-                              ...state.failures.map((failure, index) =>
-                                  h(
-                                      "li",
-                                      { key: `${failure.id}:${index}` },
-                                      `${failure.name || failure.id}: ${failure.message}`,
+                h(
+                    "div",
+                    { className: "fc-settings-scroll" },
+                    renderSettingsNavigation(controller, state, t, id),
+                    state.page === "models"
+                        ? h("p", { className: "fc-settings-note" }, t("summarySettingsDescription"))
+                        : null,
+                    state.page === "models"
+                        ? h("p", { className: "fc-settings-note" }, t("summarySettingsEmpty"))
+                        : null,
+                    state.settingsStatus === "loading" ? message("summarySettingsLoading") : null,
+                    state.settingsError
+                        ? message(
+                              "summarySettingsLoadFailed",
+                              "alert",
+                              errorText(state.settingsError),
+                          )
+                        : null,
+                    state.settingsStatus === "ready" && !state.writable
+                        ? message("summarySettingsReadOnly")
+                        : null,
+                    state.catalogStatus === "loading"
+                        ? message("summarySettingsCatalogLoading")
+                        : null,
+                    state.catalogError
+                        ? message(
+                              "summarySettingsCatalogFailed",
+                              "alert",
+                              errorText(state.catalogError),
+                          )
+                        : null,
+                    state.catalogStatus === "ready" && state.failures.length
+                        ? h(
+                              "div",
+                              { role: "status", className: "fc-settings-warning" },
+                              h("p", null, t("summarySettingsCatalogPartial")),
+                              h(
+                                  "ul",
+                                  null,
+                                  ...state.failures.map((failure, index) =>
+                                      h(
+                                          "li",
+                                          { key: `${failure.id}:${index}` },
+                                          `${failure.name || failure.id}: ${failure.message}`,
+                                      ),
                                   ),
                               ),
-                          ),
-                      )
-                    : null,
-                state.conflicted ? message("summarySettingsConflict", "alert") : null,
-                state.saveError && !state.conflicted
-                    ? message("summarySettingsSaveFailed", "alert", errorText(state.saveError))
-                    : null,
-                h(
-                    "ol",
-                    { className: "fc-settings-list" },
-                    ...state.rows.map((row, index) => {
-                        const detail = summarySettingsRowState(
-                            row,
-                            state.groups,
-                            state.catalogStatus,
-                        );
-                        const rowTitle = t("summarySettingsRow").replace(
-                            "{index}",
-                            String(index + 1),
-                        );
-                        const rowId = `${id}-row-${state.rowKeys[index]}`;
-                        const options = (values) =>
-                            values.map((value) =>
-                                h(
-                                    "option",
-                                    {
-                                        key: value.id,
-                                        value: value.id,
-                                        title: value.description || undefined,
-                                    },
-                                    value.name,
-                                ),
-                            );
-                        const field = (fieldName, label, selected, children, disabled = false) =>
-                            h(
-                                "label",
-                                {
-                                    className: `fc-settings-field${fieldName === "reasoningEffort" ? " fc-settings-effort" : ""}`,
-                                    htmlFor: `${rowId}-${fieldName}`,
-                                },
-                                h("span", null, t(label)),
-                                h(
-                                    "select",
-                                    {
-                                        id: `${rowId}-${fieldName}`,
-                                        value: selected,
-                                        disabled: !editable || disabled,
-                                        "aria-label": `${rowTitle} · ${t(label)}`,
-                                        "aria-invalid":
-                                            fieldName === "reasoningEffort" && detail.invalidEffort
-                                                ? true
-                                                : undefined,
-                                        "aria-describedby":
-                                            fieldName === "reasoningEffort" && detail.invalidEffort
-                                                ? `${rowId}-effort-error`
-                                                : undefined,
-                                        onChange: (event) =>
-                                            controller.change(index, fieldName, event.target.value),
-                                    },
-                                    ...children,
-                                ),
-                            );
-                        const providers = [
-                            h("option", { key: "", value: "" }, t("summarySettingsChooseProvider")),
-                        ];
-                        if (row.provider && !detail.provider)
-                            providers.push(
-                                h(
-                                    "option",
-                                    { key: row.provider, value: row.provider },
-                                    `${row.provider} (${t("summarySettingsUnavailable")})`,
-                                ),
-                            );
-                        providers.push(...options(state.groups));
-                        const models = [
-                            h("option", { key: "", value: "" }, t("summarySettingsChooseModel")),
-                        ];
-                        if (row.model && !detail.model)
-                            models.push(
-                                h(
-                                    "option",
-                                    { key: row.model, value: row.model },
-                                    `${row.model} (${t("summarySettingsUnavailable")})`,
-                                ),
-                            );
-                        models.push(...options(detail.provider?.models ?? []));
-                        const efforts = [
-                            h("option", { key: "", value: "" }, t("summarySettingsAuto")),
-                        ];
-                        if (
-                            row.reasoningEffort !== undefined &&
-                            !detail.model?.efforts.some(
-                                (effort) => effort.id === row.reasoningEffort,
-                            )
-                        )
-                            efforts.push(
-                                h(
-                                    "option",
-                                    { key: row.reasoningEffort, value: row.reasoningEffort },
-                                    `${row.reasoningEffort} (${t("summarySettingsUnavailable")})`,
-                                ),
-                            );
-                        efforts.push(...options(detail.model?.efforts ?? []));
-                        return h(
-                            "li",
-                            { key: state.rowKeys[index] },
-                            h(
-                                "fieldset",
-                                { className: "fc-settings-row" },
-                                h("legend", null, rowTitle),
-                                h(
-                                    "div",
-                                    { className: "fc-settings-fields" },
-                                    field(
-                                        "provider",
-                                        "summarySettingsProvider",
-                                        row.provider,
-                                        providers,
-                                        state.catalogStatus !== "ready",
-                                    ),
-                                    field(
-                                        "model",
-                                        "summarySettingsModel",
-                                        row.model,
-                                        models,
-                                        !detail.provider || state.catalogStatus !== "ready",
-                                    ),
-                                    field(
-                                        "reasoningEffort",
-                                        "summarySettingsEffort",
-                                        row.reasoningEffort ?? "",
-                                        efforts,
-                                    ),
-                                ),
-                                detail.unavailable
-                                    ? h(
-                                          "p",
-                                          { className: "fc-settings-help fc-settings-warning" },
-                                          t("summarySettingsUnavailableHelp"),
-                                      )
-                                    : null,
-                                detail.invalidEffort
-                                    ? h(
-                                          "p",
+                          )
+                        : null,
+                    state.page === "models"
+                        ? h(
+                              "ol",
+                              { className: "fc-settings-list" },
+                              ...state.rows.map((row, index) => {
+                                  const detail = summarySettingsRowState(
+                                      row,
+                                      state.groups,
+                                      state.catalogStatus,
+                                  );
+                                  const rowTitle = t("summarySettingsRow").replace(
+                                      "{index}",
+                                      String(index + 1),
+                                  );
+                                  const rowId = `${id}-row-${state.rowKeys[index]}`;
+                                  const options = (values) =>
+                                      values.map((value) =>
+                                          h(
+                                              "option",
+                                              {
+                                                  key: value.id,
+                                                  value: value.id,
+                                                  title: value.description || undefined,
+                                              },
+                                              value.name,
+                                          ),
+                                      );
+                                  const field = (
+                                      fieldName,
+                                      label,
+                                      selected,
+                                      children,
+                                      disabled = false,
+                                  ) =>
+                                      h(
+                                          "label",
                                           {
-                                              id: `${rowId}-effort-error`,
-                                              className: "fc-settings-help fc-settings-error",
-                                              role: "alert",
+                                              className: `fc-settings-field${fieldName === "reasoningEffort" ? " fc-settings-effort" : ""}`,
+                                              htmlFor: `${rowId}-${fieldName}`,
                                           },
-                                          t("summarySettingsInvalidEffort"),
+                                          h("span", null, t(label)),
+                                          h(
+                                              "select",
+                                              {
+                                                  id: `${rowId}-${fieldName}`,
+                                                  value: selected,
+                                                  disabled: !editable || disabled,
+                                                  "aria-label": `${rowTitle} · ${t(label)}`,
+                                                  "aria-invalid":
+                                                      fieldName === "reasoningEffort" &&
+                                                      detail.invalidEffort
+                                                          ? true
+                                                          : undefined,
+                                                  "aria-describedby":
+                                                      fieldName === "reasoningEffort" &&
+                                                      detail.invalidEffort
+                                                          ? `${rowId}-effort-error`
+                                                          : undefined,
+                                                  onChange: (event) =>
+                                                      controller.change(
+                                                          index,
+                                                          fieldName,
+                                                          event.target.value,
+                                                      ),
+                                              },
+                                              ...children,
+                                          ),
+                                      );
+                                  const providers = [
+                                      h(
+                                          "option",
+                                          { key: "", value: "" },
+                                          t("summarySettingsChooseProvider"),
+                                      ),
+                                  ];
+                                  if (row.provider && !detail.provider)
+                                      providers.push(
+                                          h(
+                                              "option",
+                                              { key: row.provider, value: row.provider },
+                                              `${row.provider} (${t("summarySettingsUnavailable")})`,
+                                          ),
+                                      );
+                                  providers.push(...options(state.groups));
+                                  const models = [
+                                      h(
+                                          "option",
+                                          { key: "", value: "" },
+                                          t("summarySettingsChooseModel"),
+                                      ),
+                                  ];
+                                  if (row.model && !detail.model)
+                                      models.push(
+                                          h(
+                                              "option",
+                                              { key: row.model, value: row.model },
+                                              `${row.model} (${t("summarySettingsUnavailable")})`,
+                                          ),
+                                      );
+                                  models.push(...options(detail.provider?.models ?? []));
+                                  const efforts = [
+                                      h("option", { key: "", value: "" }, t("summarySettingsAuto")),
+                                  ];
+                                  if (
+                                      row.reasoningEffort !== undefined &&
+                                      !detail.model?.efforts.some(
+                                          (effort) => effort.id === row.reasoningEffort,
                                       )
-                                    : null,
-                                detail.incomplete
-                                    ? h(
-                                          "p",
-                                          { className: "fc-settings-help" },
-                                          t("summarySettingsIncomplete"),
-                                      )
-                                    : null,
-                                h(
-                                    "label",
-                                    {
-                                        className: "fc-settings-priority",
-                                        htmlFor: `${rowId}-priority`,
-                                    },
-                                    h("input", {
-                                        type: "checkbox",
-                                        role: "switch",
-                                        id: `${rowId}-priority`,
-                                        checked: row.preferWhenSessionMatches,
-                                        "aria-checked": row.preferWhenSessionMatches,
-                                        "aria-label": `${rowTitle} · ${t("summarySettingsPrefer")}`,
-                                        "aria-describedby": `${rowId}-priority-help`,
-                                        disabled: !editable || row.onlyWhenSessionMatches,
-                                        onChange: (event) =>
-                                            controller.change(
-                                                index,
-                                                "preferWhenSessionMatches",
-                                                event.target.checked,
-                                            ),
-                                    }),
-                                    h("span", null, t("summarySettingsPrefer")),
-                                ),
-                                h(
-                                    "p",
-                                    { id: `${rowId}-priority-help`, className: "fc-settings-help" },
-                                    t("summarySettingsPreferHelp"),
-                                ),
-                                h(
-                                    "label",
-                                    {
-                                        className: "fc-settings-priority",
-                                        htmlFor: `${rowId}-session-agent`,
-                                    },
-                                    h("input", {
-                                        type: "checkbox",
-                                        role: "switch",
-                                        id: `${rowId}-session-agent`,
-                                        checked: row.useSessionAgent,
-                                        "aria-checked": row.useSessionAgent,
-                                        "aria-label": `${rowTitle} · ${t("summarySettingsSessionAgent")}`,
-                                        "aria-describedby": `${rowId}-session-agent-help`,
-                                        disabled: !editable || row.onlyWhenSessionMatches,
-                                        onChange: (event) =>
-                                            controller.change(
-                                                index,
-                                                "useSessionAgent",
-                                                event.target.checked,
-                                            ),
-                                    }),
-                                    h("span", null, t("summarySettingsSessionAgent")),
-                                ),
-                                h(
-                                    "p",
-                                    {
-                                        id: `${rowId}-session-agent-help`,
-                                        className: "fc-settings-help",
-                                    },
-                                    t("summarySettingsSessionAgentHelp"),
-                                ),
-                                h(
-                                    "label",
-                                    {
-                                        className: "fc-settings-priority",
-                                        htmlFor: `${rowId}-only-matching`,
-                                    },
-                                    h("input", {
-                                        type: "checkbox",
-                                        role: "switch",
-                                        id: `${rowId}-only-matching`,
-                                        checked: row.onlyWhenSessionMatches,
-                                        "aria-checked": row.onlyWhenSessionMatches,
-                                        "aria-label": `${rowTitle} · ${t("summarySettingsOnly")}`,
-                                        "aria-describedby": `${rowId}-only-matching-help`,
-                                        disabled: !editable,
-                                        onChange: (event) =>
-                                            controller.change(
-                                                index,
-                                                "onlyWhenSessionMatches",
-                                                event.target.checked,
-                                            ),
-                                    }),
-                                    h("span", null, t("summarySettingsOnly")),
-                                ),
-                                h(
-                                    "p",
-                                    {
-                                        id: `${rowId}-only-matching-help`,
-                                        className: "fc-settings-help",
-                                    },
-                                    t("summarySettingsOnlyHelp"),
-                                ),
-                                h(
-                                    "div",
-                                    { className: "fc-settings-actions fc-settings-row-actions" },
-                                    ...[
-                                        [
-                                            "summarySettingsUp",
-                                            () => controller.move(index, -1),
-                                            index === 0,
-                                        ],
-                                        [
-                                            "summarySettingsDown",
-                                            () => controller.move(index, 1),
-                                            index === state.rows.length - 1,
-                                        ],
-                                        [
-                                            "summarySettingsDelete",
-                                            () => controller.remove(index),
-                                            false,
-                                        ],
-                                    ].map(([key, action, disabled]) =>
-                                        h(
-                                            "button",
-                                            {
-                                                key,
-                                                type: "button",
-                                                "aria-label": `${rowTitle} · ${t(key)}`,
-                                                disabled: !editable || disabled,
-                                                onClick: action,
-                                            },
-                                            t(key),
-                                        ),
-                                    ),
-                                ),
-                            ),
-                        );
-                    }),
+                                  )
+                                      efforts.push(
+                                          h(
+                                              "option",
+                                              {
+                                                  key: row.reasoningEffort,
+                                                  value: row.reasoningEffort,
+                                              },
+                                              `${row.reasoningEffort} (${t("summarySettingsUnavailable")})`,
+                                          ),
+                                      );
+                                  efforts.push(...options(detail.model?.efforts ?? []));
+                                  return h(
+                                      "li",
+                                      { key: state.rowKeys[index] },
+                                      h(
+                                          "fieldset",
+                                          { className: "fc-settings-row" },
+                                          h("legend", null, rowTitle),
+                                          h(
+                                              "div",
+                                              { className: "fc-settings-fields" },
+                                              field(
+                                                  "provider",
+                                                  "summarySettingsProvider",
+                                                  row.provider,
+                                                  providers,
+                                                  state.catalogStatus !== "ready",
+                                              ),
+                                              field(
+                                                  "model",
+                                                  "summarySettingsModel",
+                                                  row.model,
+                                                  models,
+                                                  !detail.provider ||
+                                                      state.catalogStatus !== "ready",
+                                              ),
+                                              field(
+                                                  "reasoningEffort",
+                                                  "summarySettingsEffort",
+                                                  row.reasoningEffort ?? "",
+                                                  efforts,
+                                              ),
+                                          ),
+                                          detail.unavailable
+                                              ? h(
+                                                    "p",
+                                                    {
+                                                        className:
+                                                            "fc-settings-help fc-settings-warning",
+                                                    },
+                                                    t("summarySettingsUnavailableHelp"),
+                                                )
+                                              : null,
+                                          detail.invalidEffort
+                                              ? h(
+                                                    "p",
+                                                    {
+                                                        id: `${rowId}-effort-error`,
+                                                        className:
+                                                            "fc-settings-help fc-settings-error",
+                                                        role: "alert",
+                                                    },
+                                                    t("summarySettingsInvalidEffort"),
+                                                )
+                                              : null,
+                                          detail.incomplete
+                                              ? h(
+                                                    "p",
+                                                    { className: "fc-settings-help" },
+                                                    t("summarySettingsIncomplete"),
+                                                )
+                                              : null,
+                                          h(
+                                              "details",
+                                              { className: "fc-settings-model-options" },
+                                              h("summary", null, t("settingsRouteOptions")),
+                                              h(
+                                                  "label",
+                                                  {
+                                                      className: "fc-settings-priority",
+                                                      htmlFor: `${rowId}-priority`,
+                                                  },
+                                                  h("input", {
+                                                      type: "checkbox",
+                                                      role: "switch",
+                                                      id: `${rowId}-priority`,
+                                                      checked: row.preferWhenSessionMatches,
+                                                      "aria-checked": row.preferWhenSessionMatches,
+                                                      "aria-label": `${rowTitle} · ${t("summarySettingsPrefer")}`,
+                                                      "aria-describedby": `${rowId}-priority-help`,
+                                                      disabled:
+                                                          !editable || row.onlyWhenSessionMatches,
+                                                      onChange: (event) =>
+                                                          controller.change(
+                                                              index,
+                                                              "preferWhenSessionMatches",
+                                                              event.target.checked,
+                                                          ),
+                                                  }),
+                                                  h("span", null, t("summarySettingsPrefer")),
+                                              ),
+                                              h(
+                                                  "p",
+                                                  {
+                                                      id: `${rowId}-priority-help`,
+                                                      className: "fc-settings-help",
+                                                  },
+                                                  t("summarySettingsPreferHelp"),
+                                              ),
+                                              h(
+                                                  "label",
+                                                  {
+                                                      className: "fc-settings-priority",
+                                                      htmlFor: `${rowId}-session-agent`,
+                                                  },
+                                                  h("input", {
+                                                      type: "checkbox",
+                                                      role: "switch",
+                                                      id: `${rowId}-session-agent`,
+                                                      checked: row.useSessionAgent,
+                                                      "aria-checked": row.useSessionAgent,
+                                                      "aria-label": `${rowTitle} · ${t("summarySettingsSessionAgent")}`,
+                                                      "aria-describedby": `${rowId}-session-agent-help`,
+                                                      disabled:
+                                                          !editable || row.onlyWhenSessionMatches,
+                                                      onChange: (event) =>
+                                                          controller.change(
+                                                              index,
+                                                              "useSessionAgent",
+                                                              event.target.checked,
+                                                          ),
+                                                  }),
+                                                  h("span", null, t("summarySettingsSessionAgent")),
+                                              ),
+                                              h(
+                                                  "p",
+                                                  {
+                                                      id: `${rowId}-session-agent-help`,
+                                                      className: "fc-settings-help",
+                                                  },
+                                                  t("summarySettingsSessionAgentHelp"),
+                                              ),
+                                              h(
+                                                  "label",
+                                                  {
+                                                      className: "fc-settings-priority",
+                                                      htmlFor: `${rowId}-only-matching`,
+                                                  },
+                                                  h("input", {
+                                                      type: "checkbox",
+                                                      role: "switch",
+                                                      id: `${rowId}-only-matching`,
+                                                      checked: row.onlyWhenSessionMatches,
+                                                      "aria-checked": row.onlyWhenSessionMatches,
+                                                      "aria-label": `${rowTitle} · ${t("summarySettingsOnly")}`,
+                                                      "aria-describedby": `${rowId}-only-matching-help`,
+                                                      disabled: !editable,
+                                                      onChange: (event) =>
+                                                          controller.change(
+                                                              index,
+                                                              "onlyWhenSessionMatches",
+                                                              event.target.checked,
+                                                          ),
+                                                  }),
+                                                  h("span", null, t("summarySettingsOnly")),
+                                              ),
+                                              h(
+                                                  "p",
+                                                  {
+                                                      id: `${rowId}-only-matching-help`,
+                                                      className: "fc-settings-help",
+                                                  },
+                                                  t("summarySettingsOnlyHelp"),
+                                              ),
+                                          ),
+                                          h(
+                                              "div",
+                                              {
+                                                  className:
+                                                      "fc-settings-actions fc-settings-row-actions",
+                                              },
+                                              ...[
+                                                  [
+                                                      "summarySettingsUp",
+                                                      () => controller.move(index, -1),
+                                                      index === 0,
+                                                  ],
+                                                  [
+                                                      "summarySettingsDown",
+                                                      () => controller.move(index, 1),
+                                                      index === state.rows.length - 1,
+                                                  ],
+                                                  [
+                                                      "summarySettingsDelete",
+                                                      () => controller.remove(index),
+                                                      false,
+                                                  ],
+                                              ].map(([key, action, disabled]) =>
+                                                  h(
+                                                      "button",
+                                                      {
+                                                          key,
+                                                          type: "button",
+                                                          "aria-label": `${rowTitle} · ${t(key)}`,
+                                                          disabled: !editable || disabled,
+                                                          onClick: action,
+                                                      },
+                                                      t(key),
+                                                  ),
+                                              ),
+                                          ),
+                                      ),
+                                  );
+                              }),
+                          )
+                        : null,
+                    state.page === "home" && (!state.selectedPreset || controller.presetReadable())
+                        ? renderPolicySettings(controller, state, t, id)
+                        : null,
                 ),
-                renderPolicySettings(controller, state, t, id),
                 h(
                     "div",
                     { className: "fc-settings-actions fc-settings-footer" },
-                    h(
-                        "button",
-                        {
-                            type: "button",
-                            disabled:
-                                !editable ||
-                                state.catalogStatus !== "ready" ||
-                                state.rows.length >= 32 ||
-                                !state.groups.some((group) => group.models.length),
-                            onClick: () => controller.add(),
-                        },
-                        t("summarySettingsAdd"),
-                    ),
-                    h(
-                        "button",
-                        {
-                            type: "button",
-                            disabled: state.catalogStatus === "loading" || state.saving,
-                            onClick: () => controller.loadCatalog(),
-                        },
-                        t("summarySettingsRefreshCatalog"),
-                    ),
+                    state.conflicted ? message("summarySettingsConflict", "alert") : null,
+                    state.saveError && !state.conflicted
+                        ? message("summarySettingsSaveFailed", "alert", errorText(state.saveError))
+                        : null,
+                    state.dirty && !state.conflicted && !state.saveError
+                        ? message("settingsDraft")
+                        : null,
+                    state.saved
+                        ? message(
+                              state.selectedPreset && state.page === "home"
+                                  ? "settingsPresetSaved"
+                                  : "summarySettingsSavedAll",
+                          )
+                        : null,
+                    state.page === "models"
+                        ? h(
+                              "button",
+                              {
+                                  type: "button",
+                                  disabled:
+                                      !editable ||
+                                      state.catalogStatus !== "ready" ||
+                                      state.rows.length >= 32 ||
+                                      !state.groups.some((group) => group.models.length),
+                                  onClick: () => controller.add(),
+                              },
+                              t("summarySettingsAdd"),
+                          )
+                        : null,
+                    state.page === "models" || state.catalogStatus === "error"
+                        ? h(
+                              "button",
+                              {
+                                  type: "button",
+                                  disabled: state.catalogStatus === "loading" || state.saving,
+                                  onClick: () => controller.loadCatalog(),
+                              },
+                              t("summarySettingsRefreshCatalog"),
+                          )
+                        : null,
                     state.settingsStatus === "error"
                         ? h(
                               "button",
@@ -1384,7 +1649,7 @@ window.__ModuleLoader__.load({
                               {
                                   type: "button",
                                   disabled: state.saving || state.settingsStatus === "loading",
-                                  onClick: () => controller.loadSettings(true),
+                                  onClick: () => controller.reload(),
                               },
                               t("summarySettingsReload"),
                           )
@@ -1397,10 +1662,14 @@ window.__ModuleLoader__.load({
                             disabled: !controller.canSave(),
                             onClick: () => controller.save(),
                         },
-                        t(state.saving ? "summarySettingsSaving" : "summarySettingsSave"),
+                        state.page === "home" && !state.saving && state.selectedPreset
+                            ? t("settingsSaveTo").replace(
+                                  "{preset}",
+                                  controller.preset()?.name || state.selectedPreset,
+                              )
+                            : t(state.saving ? "summarySettingsSaving" : "summarySettingsSave"),
                     ),
                 ),
-                state.saved ? message("summarySettingsSavedAll") : null,
             );
         }
         const inputId = (v) => Number.isSafeInteger(v) && v > 0;
@@ -2226,59 +2495,91 @@ window.__ModuleLoader__.load({
                     );
                 }
                 // Only the settings surface waits for its Remote services; tool views remain independent.
-                ctx.inject(["remote", "remote.settings", "remote.session"], (settingsCtx) => {
-                    const controllers = new Set();
-                    settingsCtx.effect(() => () => {
-                        for (const controller of controllers) controller.stop();
-                        controllers.clear();
-                    });
-                    function SummarySettings() {
-                        const t = useText();
-                        const id = React.useId();
-                        const [controller] = React.useState(
-                            () => new SummarySettingsController(settingsCtx.remote),
+                ctx.inject(
+                    [
+                        "remote",
+                        "remote.settings",
+                        "remote.session",
+                        "remote.agentPresets",
+                        "connection",
+                    ],
+                    (settingsCtx) => {
+                        const controllers = new Set();
+                        settingsCtx.effect(() => () => {
+                            for (const controller of controllers) controller.stop();
+                            controllers.clear();
+                        });
+                        function SummarySettings() {
+                            const t = useText();
+                            const id = React.useId();
+                            const [controller] = React.useState(
+                                () =>
+                                    new SummarySettingsController({
+                                        settings: settingsCtx.remote.settings,
+                                        session: settingsCtx.remote.session,
+                                        get agentPresets() {
+                                            return settingsCtx.remote.agentPresets;
+                                        },
+                                        foldContextSettings: {
+                                            presetPolicy: (id) =>
+                                                settingsCtx.connection.rpc.call(
+                                                    "/api",
+                                                    "foldContextSettings/presetPolicy",
+                                                    { args: { id } },
+                                                ),
+                                            savePresetPolicy: (id, policy, revision) =>
+                                                settingsCtx.connection.rpc.call(
+                                                    "/api",
+                                                    "foldContextSettings/savePresetPolicy",
+                                                    { args: { id, policy, revision } },
+                                                ),
+                                        },
+                                    }),
+                            );
+                            const state = React.useSyncExternalStore(
+                                (listener) => controller.subscribe(listener),
+                                () => controller.getSnapshot(),
+                            );
+                            React.useEffect(() => {
+                                controllers.add(controller);
+                                controller.start();
+                                const dispose = [];
+                                dispose.push(
+                                    settingsCtx.remote.$on("settings/document-updated", (ns) => {
+                                        if (
+                                            ns === "fold-context-backend" ||
+                                            text(ns).endsWith(":fold-context-backend")
+                                        )
+                                            controller.loadSettings();
+                                        else controller.loadCatalog();
+                                    }),
+                                );
+                                dispose.push(
+                                    settingsCtx.remote.$on("llm/adapters-updated", () =>
+                                        controller.loadCatalog(),
+                                    ),
+                                );
+                                dispose.push(
+                                    settingsCtx.on("connection/reset", () =>
+                                        controller.reconnect(),
+                                    ),
+                                );
+                                return () => {
+                                    controller.stop();
+                                    controllers.delete(controller);
+                                    for (const cleanup of dispose) cleanup();
+                                };
+                            }, [controller]);
+                            return renderSummarySettings(controller, state, t, id);
+                        }
+                        settingsCtx.slots.inject("plugins.bundle.config", () =>
+                            settingsCtx.slots.register(
+                                { name: "plugins.bundle.config", key: "dsh-fold-context" },
+                                SummarySettings,
+                            ),
                         );
-                        const state = React.useSyncExternalStore(
-                            (listener) => controller.subscribe(listener),
-                            () => controller.getSnapshot(),
-                        );
-                        React.useEffect(() => {
-                            controllers.add(controller);
-                            controller.start();
-                            const dispose = [];
-                            dispose.push(
-                                settingsCtx.remote.$on("settings/document-updated", (ns) => {
-                                    if (
-                                        ns === "fold-context-ui" ||
-                                        text(ns).endsWith(":fold-context-ui")
-                                    )
-                                        controller.loadSettings();
-                                    else controller.loadCatalog();
-                                }),
-                            );
-                            dispose.push(
-                                settingsCtx.remote.$on("llm/adapters-updated", () =>
-                                    controller.loadCatalog(),
-                                ),
-                            );
-                            dispose.push(
-                                settingsCtx.on("connection/reset", () => controller.reconnect()),
-                            );
-                            return () => {
-                                controller.stop();
-                                controllers.delete(controller);
-                                for (const cleanup of dispose) cleanup();
-                            };
-                        }, [controller]);
-                        return renderSummarySettings(controller, state, t, id);
-                    }
-                    settingsCtx.slots.inject("plugins.bundle.config", () =>
-                        settingsCtx.slots.register(
-                            { name: "plugins.bundle.config", key: "dsh-fold-context" },
-                            SummarySettings,
-                        ),
-                    );
-                });
+                    },
+                );
                 ctx.uiConversation.events.register(releaseDefinition);
                 for (const key of Object.keys(TOOLS)) {
                     ctx.slots.inject("tool.call.toolview", () =>

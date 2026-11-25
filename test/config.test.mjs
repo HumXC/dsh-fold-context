@@ -13,14 +13,7 @@ test("public policy exposes only window, relative cost and reminder controls", (
             "scheduling",
             "summary",
         ]);
-        assert.equal(config.policy.compaction.cacheReadRatio, 0.1);
-        assert.deepEqual(config.policy.reminders, { enabled: true });
-        assert.deepEqual(Object.keys(config.policy.scheduling).sort(), [
-            "releasePreference",
-            "summaryInputRatio",
-            "summaryOutputRatio",
-        ]);
-        assert.equal(config.policy.scheduling.releasePreference, 50);
+        for (const group of Object.values(config.policy)) assert.deepEqual(group, {});
         assert.equal(Object.hasOwn(config, "scheduling"), false);
         assert.equal(Object.hasOwn(config.policy.compaction, "retainTokens"), false);
     }

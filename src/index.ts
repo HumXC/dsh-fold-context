@@ -1,15 +1,9 @@
-import type { Context, Volatile } from "@deepseek-ai/cordis";
-import z from "@deepseek-ai/schemastery";
-import { summaryModelConfigSchema } from "./config.js";
-import { resolveSummaryModels, type SummaryModel } from "./domain/summary-models.js";
-import { FoldContextSettings } from "./integration/settings.js";
-import { policySchema, policyOverridesSchema, selectPolicyOverrides } from "./settings-config.js";
-import type { PolicyOverrides } from "./domain/settings-catalog.js";
+import type { Context } from "@deepseek-ai/cordis";
+import { mergePolicy, policySchema, strictConfig } from "./settings-config.js";
+import type {} from "./integration/settings.js";
+import { normalizePolicyOverrides, type PolicyOverrides } from "./domain/settings-catalog.js";
 import { resolveReleasePolicy } from "./domain/planner.js";
-import { resolveSummaryPolicy } from "./domain/summary-policy.js";
-import { resolveSchedulingPolicy } from "./domain/scheduler.js";
 import { ContextCompressionEngine } from "./integration/engine.js";
-import { resolveReminderPolicy } from "./domain/reminder.js";
 import { registerCompressionTools } from "./integration/tools.js";
 import { registerPtcPurity } from "./integration/ptc-purity.js";
 import { registerRecoveryTools } from "./integration/recovery.js";
@@ -30,56 +24,15 @@ export const inject = [
     "systemPrompt",
 ];
 export interface Config {
-    uiOnly?: boolean;
-    policy?: Partial<import("./domain/settings-catalog.js").PolicyValues>;
-    summaryModels?: Volatile<SummaryModel[]>;
-    policyOverrides?: Volatile<PolicyOverrides>;
+    policy?: PolicyOverrides;
 }
-const configBody: Schemastery = z.object({
-    uiOnly: z.boolean().default(false),
-    policy: policySchema.default({}),
-    summaryModels: z.array(summaryModelConfigSchema).max(32).default([]).volatile(),
-    policyOverrides: policyOverridesSchema.volatile(),
-});
-function validateConfigKeys(input: unknown) {
-    if (input === undefined) return;
-    if (input === null || typeof input !== "object" || Array.isArray(input))
-        throw new Error("Expected fold configuration object");
-    const allowed = ["uiOnly", "policy", "summaryModels", "policyOverrides"];
-    for (const key of Object.keys(input))
-        if (!allowed.includes(key)) throw new Error("Unknown fold configuration field: " + key);
-}
-// Preserve the native object topology required for fixed-path volatile fields.
-// Direct schema calls and plugin apply both reject unknown root vocabulary.
-export const Config: Schemastery = new Proxy(configBody, {
-    apply(target, receiver, args) {
-        validateConfigKeys(args[0]);
-        return Reflect.apply(target, receiver, args);
-    },
-    construct(target, args, receiver) {
-        validateConfigKeys(args[0]);
-        return Reflect.construct(target, args, receiver);
-    },
-});
+export const Config = strictConfig({ policy: policySchema });
+
 export function apply(ctx: Context, config: Config = {}) {
-    validateConfigKeys(config);
-    if (config.uiOnly) {
-        if (config.summaryModels === undefined)
-            throw new Error("fold-context: settings require validated Config");
-        new FoldContextSettings(ctx, config.summaryModels, config.policyOverrides);
-        return;
-    }
-    // Each safe operation captures policy; active preparation and transactions keep that snapshot.
-    const readPolicy = () =>
-        selectPolicyOverrides(
-            {
-                compaction: config.policy?.compaction ?? {},
-                summary: resolveSummaryPolicy(config.policy?.summary),
-                scheduling: resolveSchedulingPolicy(config.policy?.scheduling),
-                reminders: resolveReminderPolicy(config.policy?.reminders),
-            },
-            ctx.get("foldContextSettings")?.policies(),
-        );
+    Config(config);
+    const declared = normalizePolicyOverrides(config.policy);
+    // A preset keeps its declaration for the lifetime of its Loader revision.
+    const readPolicy = () => mergePolicy(ctx.get("foldContextSettings")?.policies(), declared);
     const policy = readPolicy();
     const engine = new ContextCompressionEngine(
         ctx,
@@ -88,9 +41,7 @@ export function apply(ctx: Context, config: Config = {}) {
         policy.summary,
         policy.scheduling,
         policy.reminders,
-        () =>
-            ctx.get("foldContextSettings")?.current() ??
-            resolveSummaryModels(config.summaryModels?.get() ?? []),
+        () => ctx.get("foldContextSettings")?.current() ?? [],
         readPolicy,
     );
     registerCompressionTools(ctx, engine);

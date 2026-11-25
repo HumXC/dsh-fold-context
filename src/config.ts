@@ -34,14 +34,13 @@ export function resolveFoldCompactionConfig(config: FoldCompactionConfig) {
     };
 }
 /** Only the adapter speaks the native engine's execution vocabulary. */
-export function nativeCompactionConfig(config: FoldCompactionConfig) {
-    const resolved = resolveFoldCompactionConfig(config);
+export function nativeCompactionConfig(summaryMaxTokens: number) {
     return {
         auto: true,
         thresholdRatio: 0.9,
         retainRatio: 1 / 6,
-        headroomTokens: resolved.summaryMaxTokens,
-        maxTokens: resolved.summaryMaxTokens,
+        headroomTokens: summaryMaxTokens,
+        maxTokens: summaryMaxTokens,
         compactionRetries: 1,
         maxOverflowRetries: 1,
         modelPolicies: [],

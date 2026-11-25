@@ -111,7 +111,7 @@ pressure -> release -> remeasure -> summary if still needed
 
 摘要路由由 fold 自有 `summaryModels` 有序列表决定。`preferWhenSessionMatches` 默认 `true`，供应商与模型都匹配会话的开启项稳定提前，其余项保持顺序。`useSessionAgent` 默认 `false`，界面标签为 **沿用会话生成摘要**。`onlyWhenSessionMatches` 默认 `false`，界面标签为 **仅为同模型会话生成摘要**，与前两个选项互斥；它先过滤不匹配的路由，匹配项与优先项一起稳定提前，并强制走会话准备路径。手写第三项为 `true` 且省略优先项时，优先项解析为 `false`，显式冲突则拒绝。仅排序后的首个候选开启会话选项且精确匹配供应商、模型时，才尝试主 Agent 准备。空列表构造跟随会话供应商和模型的独立候选；非空列表过滤后为空时报告 `no_matching_summary_model`，不会补入隐式候选。
 
-显式思考强度用于该摘要项，未指定时使用供应商默认值。profile 根 `uiOnly` 条目提供 `foldContextSettings` 服务，保存 `.volatile()` 列表，preset 内的引擎在摘要规划时读取；没有根服务时使用引擎本地配置。页面通过 settings Remote 的修订号保护写入。引擎保持 `BasicCompactionEngine` 继承，两条生成路径均由官方事务提交 checkpoint。
+显式思考强度用于该摘要项，未指定时使用供应商默认值。profile 根的 `dsh-fold-context/backend` 提供 `foldContextSettings` 服务，保存 `summaryModels` 和通用策略。预设只声明自己的 `policy`。引擎按字段优先使用预设值，其次使用通用值，最后使用插件默认值。缺少后端服务时，摘要模型列表为空，由会话路由提供候选。页面通过 settings Remote 的修订号保护写入。引擎保持 `BasicCompactionEngine` 继承，两条生成路径均由官方事务提交 checkpoint。
 
 ### 独立摘要请求
 
@@ -191,11 +191,15 @@ PTC 程序内 `context_release` 不得与其他工具混用，可以连续标记
 
 ## 配置所有权与生效
 
-profile 根条目 `fold-context-ui` 提供 `foldContextSettings`，持有 `summaryModels` 与 `policyOverrides` 两个 volatile 字段。运行策略分 compaction、release、summary、scheduling、reminders 五组，各组保存 `enabled` 与 `values`。`enabled: false` 代表继承该 Agent 预设；启用时整组使用界面值，防止根条目的默认值覆盖已有预设。
+profile 根条目 `fold-context-backend` 持有通用 `policy` 与共享的 `summaryModels`。各 Agent 预设的 Fold 引擎条目只声明 `policy`，与后端使用同一套策略字段。引擎逐字段采用预设显式值、通用配置、插件默认值的优先级。模型策略列表作为一个字段合并，显式空列表表示该预设不使用模型专属策略。
 
-策略目录集中记录 37 个字段及其双语说明、默认值和约束，并覆盖按模型策略的可选字段。Host schema 与 Client 共享同一个规范化校验器，Client 构建把目录与自包含校验器注入普通 JavaScript 工厂，不依赖 Harness Client 私有包。Host 在持久化前拒绝非法边界和递减的退避列表。
+通用配置通过 DSH Settings 服务的修订号更新。具名预设由 `agentPresets.list()` 提供目录。Fold 从 DSH ConfigEditor 定位该预设声明中的引擎条目，在锁定后的当前配置上校验修订号并修改 `policy`，由宿主写入 profile 补丁和协调 Loader。预设没有唯一且可编辑的 Fold 条目时，设置页显示不可用。已有 Agent 保留绑定的预设版本，下一次安全决策会读取最新通用值。已开始的事务保留自己的策略和模型快照。
 
-页面用同一个 namespace revision 原子保存模型列表与全部策略，断线、冲突或异常回执保留草稿。新引擎从根服务选取运行策略并克隆快照，运行中的原生事务保持自己的配置；摘要模型仍在每次摘要时读取最新列表。
+### 旧版配置迁移
+
+将旧 `fold-context-ui` 的 `summaryModels` 移到 `fold-context-backend.config.summaryModels`，将 `policyOverrides` 移到 `fold-context-backend.config.policy`。把 `presetPolicyOverrides` 中每个 ID 的策略字段移入对应预设的 Fold `config.policy`。旧版通用覆盖曾高于预设声明。若要保持有效值，把旧预设声明、旧通用覆盖、旧具名覆盖按这个顺序逐字段叠加，再保留原预设声明字段和有意单独设置的字段。迁移完成后移除旧的 UI 配置条目。
+
+若历史配置还含有 `immediateReleaseSuffixTokens`、`cacheTtlMs` 或 `modelCosts`，先移除旧键。模型缓存成本可按 `cachedInput / input` 计算，并写入 `policy.compaction.modelPolicies` 中对应模型的 `cacheReadRatio`。
 
 ## Client 回执与行展示
 

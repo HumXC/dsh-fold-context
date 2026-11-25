@@ -2,10 +2,9 @@
 Object.assign(zh, {
     policySettingsTitle: "上下文压缩设置",
     policyTitle: "运行策略",
-    policyDescription:
-        "每个字段可继承 Agent 预设。留空或选择继承时不写入覆盖值；运行时状态显示最终生效策略。",
+    policyDescription: "各预设可单独设置策略。未填写的字段使用通用配置或插件默认值。",
     policyApplies: "修改在下一次安全决策边界生效；进行中的摘要继续使用原配置。",
-    policyInherit: "继承 Agent 预设",
+    policyInherit: "使用默认值",
     policyCustom: "使用自定义配置",
     policyReset: "恢复本组继承",
     policyCostPriority: "成本优先",
@@ -13,10 +12,10 @@ Object.assign(zh, {
     policyDefaultPreview: "默认预览",
     policyOn: "开启",
     policyOff: "关闭",
-    policyOptional: "留空继承 Agent 预设",
-    policyModelOptional: "留空继承本组设置",
-    policyModelsInherit: "继承预设的模型策略",
-    policyModelsExplicit: "使用此模型策略列表（空列表表示禁用预设的模型策略）",
+    policyModelsInherit: "使用默认模型策略",
+    policyModelsExplicit: "使用此模型策略列表（空列表表示不使用任何模型策略）",
+    policyModelsCopy: "复制继承的模型策略",
+    policyModelsClear: "使用空模型策略列表",
     policyInvalid: "配置有误，请检查：",
     policyFieldInvalid: "请输入符合范围和格式要求的值。",
     policyModelsTitle: "按会话模型覆盖",
@@ -31,10 +30,10 @@ Object.assign(en, {
     policySettingsTitle: "Context compression settings",
     policyTitle: "Runtime policies",
     policyDescription:
-        "Each omitted field inherits the Agent preset. Runtime status reports the effective policy.",
+        "Each preset can set its own policy. Omitted fields use the common settings or plugin defaults.",
     policyApplies:
         "Changes apply at the next safe decision boundary; active summaries keep their configuration.",
-    policyInherit: "Inherit Agent preset",
+    policyInherit: "Use default",
     policyCustom: "Use custom settings",
     policyReset: "Reset group inheritance",
     policyCostPriority: "Cost priority",
@@ -42,11 +41,10 @@ Object.assign(en, {
     policyDefaultPreview: "Default preview",
     policyOn: "On",
     policyOff: "Off",
-    policyOptional: "Leave blank to inherit the Agent preset",
-    policyModelOptional: "Leave blank to inherit this group",
-    policyModelsInherit: "Inherit preset model policies",
-    policyModelsExplicit:
-        "Use this model policy list (an empty list disables preset model policies)",
+    policyModelsInherit: "Use default model policies",
+    policyModelsExplicit: "Use this model policy list (an empty list selects no model policies)",
+    policyModelsCopy: "Copy inherited model policies",
+    policyModelsClear: "Use an empty model policy list",
     policyInvalid: "Check these settings:",
     policyFieldInvalid: "Enter a value within the allowed range and format.",
     policyModelsTitle: "Per-session-model overrides",
@@ -76,14 +74,11 @@ for (const group of POLICY_GROUPS) {
 }
 function policyDraftPayload(draft) {
     const result = {};
-    const convert = (fields, values, inherited) => {
+    const convert = (fields, values) => {
         const converted = { ...values };
         for (const field of fields) {
             const value = converted[field.key];
-            if (
-                (field.optional || inherited) &&
-                (value === undefined || (typeof value === "string" && value.trim() === ""))
-            )
+            if (value === undefined || (typeof value === "string" && value.trim() === ""))
                 delete converted[field.key];
             else if (typeof value === "string" && ["number", "integer"].includes(field.type))
                 converted[field.key] = Number(value);
@@ -92,13 +87,12 @@ function policyDraftPayload(draft) {
     };
     for (const group of POLICY_GROUPS) {
         const entry = draft[group.key] ?? {};
-        const values = convert(group.fields, entry, true);
+        const values = convert(group.fields, entry);
         if (group.key === "compaction" && entry.modelPolicies !== undefined)
             values.modelPolicies = entry.modelPolicies.map((row) =>
                 convert(
                     group.fields.filter((field) => field.perModel),
                     row,
-                    true,
                 ),
             );
         result[group.key] = values;
@@ -124,7 +118,7 @@ function policyErrorLabel(error, t) {
     return `${prefix}${parts[1] ? ` · ${t(policyTextKey(group.key, parts[1]))}` : ""}`;
 }
 function renderPolicySettings(controller, state, t, id) {
-    if (!state.policyOverrides) return null;
+    if (!state.policyDraft) return null;
     const editable = controller.canEdit();
     const error = controller.policyError();
     const renderField = (
@@ -134,7 +128,6 @@ function renderPolicySettings(controller, state, t, id) {
         disabled,
         onChange,
         prefix,
-        inherited = false,
         path = `${group.key}.${field.key}`,
     ) => {
         const inputId = `${prefix}-${field.key}`;
@@ -148,7 +141,7 @@ function renderPolicySettings(controller, state, t, id) {
                     ? String(value)
                     : (value ?? ""),
             "aria-label": `${t(policyTextKey(group.key, "group"))} · ${prefix.includes("-model-") ? `${t("policyModelRow").replace("{index}", String(Number(prefix.split("-model-").at(-1)) + 1))} · ` : ""}${title}`,
-            "aria-describedby": `${inputId}-help${invalid ? ` ${inputId}-error` : ""}`,
+            "aria-describedby": `${inputId}-effective ${inputId}-help${invalid ? ` ${inputId}-error` : ""}`,
             "aria-invalid": invalid || undefined,
             onChange: (event) =>
                 onChange(
@@ -160,9 +153,19 @@ function renderPolicySettings(controller, state, t, id) {
                 ),
         };
         const rangeInherited = value === undefined || value === "";
-        const rangeValue = rangeInherited ? field.default : value;
+        const isRoute = prefix.includes("-model-");
+        const effective = effectivePolicyField(state, group.key, field.key, value, isRoute);
+        const display =
+            effective.value === undefined
+                ? t("settingsUnset")
+                : field.type === "boolean"
+                  ? t(effective.value ? "policyOn" : "policyOff")
+                  : field.type === "enum"
+                    ? t(policyTextKey(group.key, field.key, effective.value))
+                    : String(effective.value);
+        const rangeValue = rangeInherited ? effective.value : value;
         const control =
-            field.control === "range"
+            field.control === "range" && rangeValue !== undefined
                 ? h(
                       "div",
                       { className: "fc-policy-range" },
@@ -174,7 +177,7 @@ function renderPolicySettings(controller, state, t, id) {
                           step: 1,
                           value: rangeValue,
                           "aria-valuetext": rangeInherited
-                              ? `${t("policyInherit")} · ${t("policyDefaultPreview")}: ${rangeValue}`
+                              ? `${t("policyInherit")} · ${t(effective.source)}: ${rangeValue}`
                               : String(rangeValue),
                       }),
                       h(
@@ -187,7 +190,7 @@ function renderPolicySettings(controller, state, t, id) {
                           "output",
                           { htmlFor: inputId },
                           rangeInherited
-                              ? `${t("policyInherit")} · ${t("policyDefaultPreview")}: ${rangeValue}`
+                              ? `${t(effective.source)}: ${rangeValue}`
                               : String(rangeValue),
                       ),
                       h(
@@ -226,16 +229,18 @@ function renderPolicySettings(controller, state, t, id) {
                         min: field.min,
                         max: field.max,
                         step: field.type === "integer" ? 1 : "any",
-                        required: !field.optional && !inherited,
-                        placeholder: t(
-                            prefix.includes("-model-") ? "policyModelOptional" : "policyOptional",
-                        ),
+                        placeholder: effective.value === undefined ? t(effective.source) : display,
                     });
         return h(
             "div",
             { className: "fc-settings-field", key: field.key },
             h("label", { htmlFor: inputId }, title),
             control,
+            h(
+                "p",
+                { id: `${inputId}-effective`, className: "fc-settings-help" },
+                `${t(effective.source === "policyDefaultPreview" ? "policyDefaultPreview" : "settingsEffective")}: ${display} · ${t(effective.source)}`,
+            ),
             h(
                 "p",
                 { id: `${inputId}-help`, className: "fc-settings-help" },
@@ -251,7 +256,9 @@ function renderPolicySettings(controller, state, t, id) {
         );
     };
     const renderModels = (group, disabled) => {
-        const rows = state.policyOverrides.compaction.modelPolicies ?? [];
+        const rows = state.policyDraft.compaction.modelPolicies ?? [];
+        const localList = state.policyDraft.compaction.modelPolicies !== undefined;
+        const { rows: inherited, source: inheritedSource } = inheritedPolicyModels(state);
         return h(
             "div",
             { className: "fc-policy-models" },
@@ -261,7 +268,7 @@ function renderPolicySettings(controller, state, t, id) {
                 "p",
                 { className: "fc-settings-note" },
                 t(
-                    state.policyOverrides.compaction.modelPolicies === undefined
+                    state.policyDraft.compaction.modelPolicies === undefined
                         ? "policyModelsInherit"
                         : "policyModelsExplicit",
                 ),
@@ -270,13 +277,71 @@ function renderPolicySettings(controller, state, t, id) {
                 "button",
                 {
                     type: "button",
-                    disabled:
-                        disabled || state.policyOverrides.compaction.modelPolicies === undefined,
+                    disabled: disabled || state.policyDraft.compaction.modelPolicies === undefined,
                     onClick: () => controller.inheritPolicyModels(),
                 },
                 t("policyModelsInherit"),
             ),
-            !rows.length ? h("p", { className: "fc-settings-note" }, t("policyModelsEmpty")) : null,
+            !localList && inherited.length
+                ? h(
+                      "div",
+                      { className: "fc-settings-actions" },
+                      h(
+                          "button",
+                          {
+                              type: "button",
+                              disabled,
+                              onClick: () => controller.overridePolicyModels(true),
+                          },
+                          t("policyModelsCopy"),
+                      ),
+                      h(
+                          "button",
+                          {
+                              type: "button",
+                              disabled,
+                              onClick: () => controller.overridePolicyModels(false),
+                          },
+                          t("policyModelsClear"),
+                      ),
+                  )
+                : null,
+            !localList && state.selectedPreset
+                ? h(
+                      "div",
+                      { className: "fc-settings-note" },
+                      h(
+                          "p",
+                          null,
+                          `${t("settingsEffective")}: ${inherited.length} · ${t(inheritedSource)}`,
+                      ),
+                      inherited.length
+                          ? h(
+                                "ul",
+                                null,
+                                ...inherited.map((row) =>
+                                    h(
+                                        "li",
+                                        { key: JSON.stringify([row.provider, row.model]) },
+                                        `${row.provider} / ${row.model}`,
+                                        ...group.fields
+                                            .filter(
+                                                (field) =>
+                                                    field.perModel && row[field.key] !== undefined,
+                                            )
+                                            .map(
+                                                (field) =>
+                                                    ` · ${t(policyTextKey(group.key, field.key))}: ${row[field.key]}`,
+                                            ),
+                                    ),
+                                ),
+                            )
+                          : null,
+                  )
+                : null,
+            !rows.length && (localList || !state.selectedPreset || !inherited.length)
+                ? h("p", { className: "fc-settings-note" }, t("policyModelsEmpty"))
+                : null,
             ...rows.map((row, index) => {
                 const rowId = `${id}-model-${index}`;
                 const rowTitle = t("policyModelRow").replace("{index}", String(index + 1));
@@ -338,7 +403,6 @@ function renderPolicySettings(controller, state, t, id) {
                                     (value) =>
                                         controller.changePolicyModel(index, field.key, value),
                                     rowId,
-                                    true,
                                     `compaction.modelPolicies.${index}.${field.key}`,
                                 ),
                             ),
@@ -384,7 +448,7 @@ function renderPolicySettings(controller, state, t, id) {
                     type: "button",
                     disabled:
                         disabled ||
-                        rows.length >= 128 ||
+                        (localList ? rows : inherited).length >= 128 ||
                         state.catalogStatus !== "ready" ||
                         !state.groups.some((group) => group.models.length),
                     onClick: () => controller.addPolicyModel(),
@@ -407,7 +471,7 @@ function renderPolicySettings(controller, state, t, id) {
               )
             : null,
         ...POLICY_GROUPS.map((group) => {
-            const entry = state.policyOverrides[group.key];
+            const entry = state.policyDraft[group.key];
             const title = t(policyTextKey(group.key, "group"));
             const groupId = `${id}-policy-${group.key}`;
             const disabled = !editable;
@@ -443,7 +507,6 @@ function renderPolicySettings(controller, state, t, id) {
                                 disabled,
                                 (value) => controller.changePolicy(group.key, field.key, value),
                                 groupId,
-                                true,
                             ),
                         ),
                     ),
@@ -468,6 +531,8 @@ const policySettingsCss = `
 .fc-policy-group{min-width:0;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-1)}.fc-policy-group>summary{cursor:pointer;padding:12px 16px;font-weight:500}.fc-policy-group>summary>span:last-child{float:right;margin-inline-start:8px;font-size:12px;font-weight:400}.fc-policy-body{padding:0 16px 16px}
 .fc-settings input:is([type=number],[type=text]){box-sizing:border-box;min-width:0;max-width:100%;width:100%;padding:7px 9px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit}.fc-settings input:disabled{opacity:.55;cursor:default}.fc-settings-help{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.5}.fc-settings input[aria-invalid=true]{border-color:var(--dsw-alias-state-error-primary)}
 .fc-policy-range{display:grid;gap:8px;min-width:0}.fc-policy-range input[type=range]{width:100%;margin:0;accent-color:var(--dsw-alias-label-primary)}.fc-policy-range-labels{display:flex;justify-content:space-between;gap:12px;color:var(--dsw-alias-label-secondary);font-size:12px}.fc-policy-range output{font-variant-numeric:tabular-nums}.fc-policy-range button{justify-self:start}
-.fc-settings-footer{position:sticky;bottom:0;padding:12px 0;background:var(--dsw-alias-bg-base);border-top:1px solid var(--dsw-alias-border-l1)}
+.fc-settings-scroll{min-block-size:0;overflow:auto;display:grid;gap:16px;padding:4px;scrollbar-gutter:stable}.fc-settings-footer{flex:none;padding:12px 4px 0;border-top:1px solid var(--dsw-alias-border-l1)}
+.fc-settings .fc-settings-tabs{display:flex;gap:16px;border-bottom:1px solid var(--dsw-alias-border-l1)}.fc-settings .fc-settings-tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:6px 2px;color:var(--dsw-alias-label-secondary)}.fc-settings .fc-settings-tabs button[aria-current=true]{border-bottom-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary);font-weight:600;opacity:1}
+.fc-settings-scope-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}.fc-settings-refresh{min-width:36px}.fc-settings-refresh span{display:inline-block;font-size:18px;line-height:1}@media(prefers-reduced-motion:no-preference){.fc-settings-refresh[aria-busy=true] span{animation:fc-settings-spin 1s linear infinite}@keyframes fc-settings-spin{to{transform:rotate(360deg)}}}
 @media(max-width:600px){.fc-policy-group>summary>span:last-child{float:none;display:block;margin:4px 0 0}}
 `;

@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fold from "../lib/index.js";
+import backend from "../lib/backend.js";
 import { parseTokenCount } from "../lib/domain/token-count.js";
 import { normalizePolicyOverrides } from "../lib/domain/settings-catalog.js";
-import { selectPolicyOverrides } from "../lib/settings-config.js";
+import { mergePolicy } from "../lib/settings-config.js";
 
 const key = "targetTokens";
 test("decimal token quantities are exact and normalize across preset and profile config", () => {
@@ -23,10 +24,7 @@ test("decimal token quantities are exact and normalize across preset and profile
         const policy = { compaction: { [key]: input } };
         assert.equal(normalizePolicyOverrides(policy).compaction[key], expected);
         assert.equal(fold.Config({ policy }).policy.compaction[key], expected);
-        assert.equal(
-            fold.Config({ policyOverrides: policy }).policyOverrides.get().compaction[key],
-            expected,
-        );
+        assert.equal(backend.Config({ policy }).policy.get().compaction[key], expected);
     }
 });
 
@@ -56,9 +54,9 @@ test("token quantities reject malformed, fractional and unsafe values", () => {
         "9007199254740.992k",
     ]) {
         assert.throws(() => parseTokenCount(input), String(input));
-        for (const field of ["policy", "policyOverrides"])
+        for (const plugin of [fold, backend])
             assert.throws(
-                () => fold.Config({ [field]: { compaction: { [key]: input } } }),
+                () => plugin.Config({ policy: { compaction: { [key]: input } } }),
                 String(input),
             );
     }
@@ -66,13 +64,15 @@ test("token quantities reject malformed, fractional and unsafe values", () => {
 
 test("token window overrides inherit presets and reject zero below the window minimum", () => {
     const base = fold.Config({ policy: { compaction: { [key]: "20k" } } }).policy;
-    assert.equal(selectPolicyOverrides(base, {}).compaction[key], 20000);
+    assert.equal(mergePolicy(base, normalizePolicyOverrides()).compaction[key], 20000);
     assert.equal(
-        selectPolicyOverrides(base, { compaction: { [key]: "2k" } }).compaction[key],
+        mergePolicy(base, normalizePolicyOverrides({ compaction: { [key]: "2k" } })).compaction[
+            key
+        ],
         2000,
     );
     assert.equal(parseTokenCount(0), 0);
     for (const value of [0, "0", "0k"])
-        for (const field of ["policy", "policyOverrides"])
-            assert.throws(() => fold.Config({ [field]: { compaction: { [key]: value } } }));
+        for (const plugin of [fold, backend])
+            assert.throws(() => plugin.Config({ policy: { compaction: { [key]: value } } }));
 });

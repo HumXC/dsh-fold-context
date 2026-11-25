@@ -1,7 +1,7 @@
-# Load the Client half without changing any Agent preset.
-# Enable the compression engine in the selected preset's compaction group.
+# Profile-wide configuration for engines mounted in Agent presets.
 - insert:
-    - id: fold-context-ui
-      name: dsh-fold-context
-      config:
-        uiOnly: true
+    - id: fold-context-backend
+      name: dsh-fold-context/backend
+    # A package-relative file lets DSH discover the Web client from its manifest.
+    - id: fold-context-client
+      name: ./lib/client-host.js

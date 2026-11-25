@@ -13,7 +13,6 @@ export interface PolicyField {
     control?: "range";
     min?: number;
     max?: number;
-    optional?: boolean;
     perModel?: boolean;
     choices?: { value: string; label: Words }[];
 }
@@ -54,8 +53,8 @@ export const POLICY_GROUPS: PolicyGroup[] = [
         key: "compaction",
         label: words("窗口与自动摘要", "Window and automation"),
         help: words(
-            "未设置的字段继承预设。模型专属值覆盖通用值。",
-            "Omitted fields inherit the preset. Model-specific values override general values.",
+            "未设置的字段使用默认值。模型专属值覆盖通用值。",
+            "Omitted fields use defaults. Model-specific values override general values.",
         ),
         fields: [
             field(
@@ -75,7 +74,7 @@ export const POLICY_GROUPS: PolicyGroup[] = [
                 "Target window (tokens)",
                 "留空自动推导；高于安全边界时按实际容量限制。",
                 "Leave automatic; constrained by the actual safety boundary.",
-                { min: 1, max: Number.MAX_SAFE_INTEGER, optional: true, perModel: true },
+                { min: 1, max: Number.MAX_SAFE_INTEGER, perModel: true },
             ),
             field(
                 "cacheReadRatio",
@@ -113,8 +112,8 @@ export const POLICY_GROUPS: PolicyGroup[] = [
                 50,
                 "释放偏好",
                 "Release preference",
-                "0 优先节省缓存重建成本，100 优先释放上下文。默认 50；继承时由 Agent 预设决定。",
-                "0 prioritizes cache rebuild cost; 100 prioritizes freeing context. Default 50; inherited values come from the Agent preset.",
+                "0 优先节省缓存重建成本，100 优先释放上下文。插件默认值为 50。",
+                "0 prioritizes cache rebuild cost; 100 prioritizes freeing context. The plugin default is 50.",
                 { min: 0, max: 100, control: "range" },
             ),
             field(
@@ -206,7 +205,7 @@ export function normalizePolicyOverrides(input: unknown = {}): PolicyOverrides {
     };
     const record = (value: unknown): value is Record<string, unknown> =>
         value !== null && typeof value === "object" && !Array.isArray(value);
-    if (!record(input)) return invalid("policyOverrides");
+    if (!record(input)) return invalid("policy");
     for (const key of Object.keys(input))
         if (!POLICY_GROUPS.some((group) => group.key === key)) invalid(key);
     const validate = (field: PolicyField, value: unknown, path: string): unknown => {

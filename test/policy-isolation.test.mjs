@@ -8,12 +8,12 @@ const signal = () => new AbortController().signal;
 test("another session's boundary cannot change an active summary policy or model snapshot", async (t) => {
     const profile = {
         summaryModels: [{ provider: "test", model: "old-summary" }],
-        policyOverrides: normalizePolicyOverrides({
+        policy: normalizePolicyOverrides({
             compaction: { auto: false, summaryMaxTokens: 333 },
             summary: { reasoning: "preserve", images: "auto" },
         }),
     };
-    const f = await fixture({ profileSettings: profile });
+    const f = await fixture({ profileSettings: profile, presetPolicy: {} });
     t.after(f.close);
     f.session.append("turn/start", { turn: 1 });
     const start = f.appendUser("Historical objective. ".repeat(200));
@@ -33,8 +33,8 @@ test("another session's boundary cannot change an active summary policy or model
     const pending = f.engine.compactRegion(start.seq, end.seq, f.agent, signal());
     try {
         await entered.promise;
-        profile.policyOverrides.summary.reasoning = "omit-from-summary";
-        profile.policyOverrides.compaction.summaryMaxTokens = 999;
+        profile.policy.summary.reasoning = "omit-from-summary";
+        profile.policy.compaction.summaryMaxTokens = 999;
         profile.summaryModels = [{ provider: "test", model: "new-summary" }];
         const second = f.sessions.create();
         second.append("request/header", {

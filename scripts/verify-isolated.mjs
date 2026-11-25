@@ -7,7 +7,9 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const stage = await mkdtemp(join(tmpdir(), "fold-context-verify-"));
 await cp(join(root, "test"), join(stage, "test"), { recursive: true });
+await cp(join(root, "examples"), join(stage, "examples"), { recursive: true });
 await copyFile(join(root, "package.json"), join(stage, "package.json"));
+await copyFile(join(root, "cordis.patch.yml"), join(stage, "cordis.patch.yml"));
 await symlink(join(root, "node_modules"), join(stage, "node_modules"), "dir");
 console.log(`Isolated build and tests: ${stage}`);
 

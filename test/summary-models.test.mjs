@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Context } from "@deepseek-ai/cordis";
 import { createAssistantMessage, LlmError } from "@deepseek-ai/dsh-llm";
-import { Config, apply } from "../lib/index.js";
+import { Config, apply } from "../lib/backend.js";
 import { resolveSummaryModels, summaryCandidates } from "../lib/domain/summary-models.js";
 import { fixture } from "./fixture.mjs";
 
@@ -51,7 +51,7 @@ test("session matches are stably promoted only within the configured list", () =
 test("fold owns its Config schema and the profile settings owner never mounts compaction", async (t) => {
     const ctx = new Context();
     t.after(() => ctx.fiber.dispose());
-    const config = Config({ uiOnly: true, summaryModels: [model("fixture")] });
+    const config = Config({ summaryModels: [model("fixture")] });
     apply(ctx, config);
     assert.equal(ctx.get("compaction"), undefined);
     assert.deepEqual(ctx.foldContextSettings.current(), resolveSummaryModels([model("fixture")]));
@@ -259,19 +259,13 @@ test("all candidates failing preserves history and reports every model", async (
 });
 
 test("existing engines read the profile owner's latest snapshot at each summary", async (t) => {
-    const f = await fixture();
+    const profileSettings = { summaryModels: [model("first")] };
+    const f = await fixture({ profileSettings });
     t.after(f.close);
-    let current = resolveSummaryModels([model("first")]);
-    const owner = f.ctx.plugin({
-        apply(ctx) {
-            apply(ctx, { uiOnly: true, summaryModels: { get: () => current } });
-        },
-    });
-    await owner.await();
     evidence(f);
     await compact(f);
     assert.equal(f.calls[0].model, "first");
-    current = resolveSummaryModels([model("second")]);
+    profileSettings.summaryModels = [model("second")];
     evidence(f);
     await compact(f);
     assert.equal(f.calls.at(-1).model, "second");

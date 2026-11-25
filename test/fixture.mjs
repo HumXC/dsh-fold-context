@@ -68,16 +68,18 @@ export async function fixture(options = {}) {
         const { ToolResultPruner } = await import("@deepseek-ai/dsh-compaction-tool-result-pruner");
         new ToolResultPruner(ctx, options.pruner);
     }
-    if (options.profileSettings)
-        new FoldContextSettings(
-            ctx,
-            { get: () => options.profileSettings.summaryModels ?? [] },
-            { get: () => options.profileSettings.policyOverrides },
-        );
+    new FoldContextSettings(
+        ctx,
+        {
+            get: () =>
+                options.profileSettings?.summaryModels ??
+                options.summaryModels ?? [{ provider: "test", model: "summary-fixture" }],
+        },
+        { get: () => options.profileSettings?.policy },
+    );
     const fiber = ctx.plugin(foldContext, {
-        policy: {
+        policy: options.presetPolicy ?? {
             compaction: { auto: false, summaryMaxTokens: 1024, ...options.compaction },
-
             scheduling: options.scheduling ?? {},
             reminders: options.reminders ?? {},
             summary: {
@@ -85,7 +87,6 @@ export async function fixture(options = {}) {
                 images: options.images ?? "auto",
             },
         },
-        summaryModels: options.summaryModels ?? [{ provider: "test", model: "summary-fixture" }],
     });
     await fiber.await();
     const engine = ctx.compaction;

@@ -2,8 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Context } from "@deepseek-ai/cordis";
 import fold from "../lib/index.js";
+import backend from "../lib/backend.js";
 import { POLICY_GROUPS, normalizePolicyOverrides } from "../lib/domain/settings-catalog.js";
-import { selectPolicyOverrides } from "../lib/settings-config.js";
+import { mergePolicy } from "../lib/settings-config.js";
 import { resolveFoldCompactionConfig } from "../lib/config.js";
 import { resolveSummaryPolicy } from "../lib/domain/summary-policy.js";
 import { resolveSchedulingPolicy } from "../lib/domain/scheduler.js";
@@ -37,7 +38,7 @@ test("the catalog has four groups and ten fields; omitted overrides inherit with
                 assert.deepEqual(original[group.key][field.key], field.default);
         }
     }
-    assert.deepEqual(selectPolicyOverrides(original, overrides), original);
+    assert.deepEqual(mergePolicy(original, overrides), original);
     assert.deepEqual(
         POLICY_GROUPS.flatMap((group) =>
             group.fields.filter((field) => field.perModel).map((field) => field.key),
@@ -59,12 +60,12 @@ test("field overrides preserve preset siblings, false and zero; empty model arra
         compaction: { cacheReadRatio: 0 },
         reminders: { enabled: false },
     });
-    const selected = selectPolicyOverrides(base, overrides);
+    const selected = mergePolicy(base, overrides);
     assert.deepEqual(selected.compaction, { ...base.compaction, cacheReadRatio: 0 });
     assert.deepEqual(selected.summary, base.summary);
     assert.equal(selected.reminders.enabled, false);
     assert.deepEqual(overrides.compaction, { cacheReadRatio: 0 });
-    const cleared = selectPolicyOverrides(
+    const cleared = mergePolicy(
         base,
         normalizePolicyOverrides({ compaction: { modelPolicies: [] } }),
     );
@@ -81,12 +82,11 @@ test("field overrides preserve preset siblings, false and zero; empty model arra
 test("profile Config preserves summary models and validates clean field overrides before persistence", async (t) => {
     const ctx = new Context();
     t.after(() => ctx.fiber.dispose());
-    const config = fold.Config({
-        uiOnly: true,
+    const config = backend.Config({
         summaryModels: [{ provider: "test", model: "summary-fixture" }],
-        policyOverrides: { compaction: { targetTokens: 170000 }, reminders: { enabled: false } },
+        policy: { compaction: { targetTokens: 170000 }, reminders: { enabled: false } },
     });
-    fold.apply(ctx, config);
+    backend.apply(ctx, config);
     assert.equal(ctx.get("compaction"), undefined);
     assert.equal(ctx.foldContextSettings.current()[0].model, "summary-fixture");
     assert.deepEqual(ctx.foldContextSettings.policies().compaction, { targetTokens: 170000 });
@@ -99,7 +99,7 @@ test("profile Config preserves summary models and validates clean field override
         { compaction: { modelPolicies: [{ provider: "p", model: "m", targetTokens: -1 }] } },
         { compaction: { modelPolicies: [{ provider: "p", model: "m", auto: true }] } },
     ])
-        assert.throws(() => fold.Config({ uiOnly: true, policyOverrides }));
+        assert.throws(() => backend.Config({ policy: policyOverrides }));
 });
 
 test("legacy root fields, wrappers and removed settings fail without migration or silent defaults", () => {
@@ -116,31 +116,27 @@ test("legacy root fields, wrappers and removed settings fail without migration o
         { reminders: { ignoredBackoffSteps: [12, 24] } },
     ]) {
         assert.throws(() => normalizePolicyOverrides(overrides));
-        assert.throws(() => fold.Config({ policyOverrides: overrides }));
+        assert.throws(() => backend.Config({ policy: overrides }));
         assert.throws(() => fold.Config({ policy: overrides }));
     }
 });
 
 test("release preference is an integer from 0 to 100 with default 50 and inherited overrides", () => {
-    assert.equal(fold.Config({}).policy.scheduling.releasePreference, 50);
+    assert.equal(Object.hasOwn(fold.Config({}).policy.scheduling, "releasePreference"), false);
     const preset = defaults();
     const base = { ...preset, scheduling: { ...preset.scheduling, releasePreference: 75 } };
-    assert.equal(selectPolicyOverrides(base, {}).scheduling.releasePreference, 75);
+    assert.equal(mergePolicy(base, normalizePolicyOverrides()).scheduling.releasePreference, 75);
     for (const value of [0, 50, 100]) {
         const policy = { scheduling: { releasePreference: value } };
         assert.equal(normalizePolicyOverrides(policy).scheduling.releasePreference, value);
         assert.equal(fold.Config({ policy }).policy.scheduling.releasePreference, value);
-        assert.equal(
-            fold.Config({ policyOverrides: policy }).policyOverrides.get().scheduling
-                .releasePreference,
-            value,
-        );
+        assert.equal(backend.Config({ policy }).policy.get().scheduling.releasePreference, value);
     }
     for (const value of [-1, 101, 0.5, "50", NaN, Infinity, null]) {
         const policy = { scheduling: { releasePreference: value } };
         assert.throws(() => normalizePolicyOverrides(policy));
         assert.throws(() => fold.Config({ policy }));
-        assert.throws(() => fold.Config({ policyOverrides: policy }));
+        assert.throws(() => backend.Config({ policy }));
     }
 });
 
@@ -167,7 +163,7 @@ test("all field types and numeric boundaries share strict Host validation", () =
                     () => normalizePolicyOverrides(overrides),
                     `${group.key}.${field.key}: ${String(value)}`,
                 );
-                assert.throws(() => fold.Config({ policyOverrides: overrides }));
+                assert.throws(() => backend.Config({ policy: overrides }));
             }
         }
     for (const value of [null, [], false])
@@ -187,18 +183,18 @@ test("all field types and numeric boundaries share strict Host validation", () =
 test("profile changes become effective at the next decision boundary instead of requiring a new engine", async (t) => {
     const profile = {
         summaryModels: [{ provider: "test", model: "summary-fixture" }],
-        policyOverrides: normalizePolicyOverrides({
+        policy: normalizePolicyOverrides({
             compaction: { auto: false, summaryMaxTokens: 333 },
             summary: { reasoning: "preserve", images: "references" },
             reminders: { enabled: false },
         }),
     };
-    const f = await fixture({ profileSettings: profile });
+    const f = await fixture({ profileSettings: profile, presetPolicy: {} });
     t.after(f.close);
     assert.deepEqual(f.engine.summaryPolicy, { reasoning: "preserve", images: "references" });
     assert.equal(f.engine.reminderPolicy.enabled, false);
-    profile.policyOverrides.summary.reasoning = "omit-from-summary";
-    profile.policyOverrides.reminders.enabled = true;
+    profile.policy.summary.reasoning = "omit-from-summary";
+    profile.policy.reminders.enabled = true;
     assert.equal(
         f.engine.summaryPolicy.reasoning,
         "preserve",

@@ -5,9 +5,8 @@ import {
     normalizePolicyOverrides,
     type PolicyField,
     type PolicyOverrides,
-    type PolicyValues,
 } from "./domain/settings-catalog.js";
-function fieldSchema(field: PolicyField, defaults: boolean): Schemastery {
+function fieldSchema(field: PolicyField): Schemastery {
     if (field.type === "tokens") {
         const schema: Schemastery = z.transform(
             z.union([z.number(), z.string()]),
@@ -22,7 +21,7 @@ function fieldSchema(field: PolicyField, defaults: boolean): Schemastery {
             },
             true,
         );
-        return defaults && field.default !== null ? schema.default(field.default) : schema;
+        return schema;
     }
     const schema: Schemastery =
         field.type === "boolean"
@@ -34,13 +33,13 @@ function fieldSchema(field: PolicyField, defaults: boolean): Schemastery {
                 : z.number();
     if (field.min !== undefined) schema.min(field.min);
     if (field.max !== undefined) schema.max(field.max);
-    return defaults && field.default !== null ? schema.default(field.default) : schema;
+    return schema;
 }
-function groups(defaults: boolean) {
+function groups() {
     return Object.fromEntries(
         POLICY_GROUPS.map((group) => {
             const fields: Record<string, Schemastery> = Object.fromEntries(
-                group.fields.map((field) => [field.key, fieldSchema(field, defaults)]),
+                group.fields.map((field) => [field.key, fieldSchema(field)]),
             );
             if (group.key === "compaction")
                 fields.modelPolicies = z
@@ -51,7 +50,7 @@ function groups(defaults: boolean) {
                             ...Object.fromEntries(
                                 group.fields
                                     .filter((field) => field.perModel)
-                                    .map((field) => [field.key, fieldSchema(field, false)]),
+                                    .map((field) => [field.key, fieldSchema(field)]),
                             ),
                         }),
                     )
@@ -69,19 +68,60 @@ const validateKeys = z.transform(
     },
     true,
 );
-export const policySchema: Schemastery = z.intersect([validateKeys, z.object(groups(true))]);
-export const policyOverridesSchema: Schemastery<any, PolicyOverrides, "defined"> = z
-    .transform(z.intersect([validateKeys, z.object(groups(false))]), normalizePolicyOverrides, true)
+// Both configuration owners validate the same sparse policy fields.
+export const policySchema: Schemastery<any, PolicyOverrides, "defined"> = z
+    .transform(z.intersect([validateKeys, z.object(groups())]), normalizePolicyOverrides, true)
     .default({});
-export function selectPolicyOverrides(
-    base: PolicyValues,
-    overrides?: PolicyOverrides,
-): PolicyValues {
-    const values = normalizePolicyOverrides(overrides);
+
+export function strictConfig(fields: Record<string, Schemastery>): Schemastery {
+    const validate = (input: unknown) => {
+        if (input === undefined) return;
+        if (input === null || typeof input !== "object" || Array.isArray(input))
+            throw new Error("Expected fold configuration object");
+        for (const key of Object.keys(input))
+            if (!Object.hasOwn(fields, key))
+                throw new Error("Unknown fold configuration field: " + key);
+    };
+    // Preserve the object topology used by the Loader to discover volatile fields.
+    return new Proxy(z.object(fields), {
+        get(target, key, receiver) {
+            if (key !== "~standard") return Reflect.get(target, key, receiver);
+            const standard = target["~standard"];
+            return {
+                ...standard,
+                validate(input: unknown) {
+                    try {
+                        validate(input);
+                    } catch (error) {
+                        return {
+                            issues: [
+                                { message: String(error instanceof Error ? error.message : error) },
+                            ],
+                        };
+                    }
+                    return standard.validate(input);
+                },
+            };
+        },
+        apply(target, receiver, args) {
+            validate(args[0]);
+            return Reflect.apply(target, receiver, args);
+        },
+        construct(target, args, receiver) {
+            validate(args[0]);
+            return Reflect.construct(target, args, receiver);
+        },
+    });
+}
+
+export function mergePolicy(
+    common: PolicyOverrides | undefined,
+    preset: PolicyOverrides,
+): PolicyOverrides {
     return structuredClone({
-        compaction: { ...base.compaction, ...values.compaction },
-        summary: { ...base.summary, ...values.summary },
-        scheduling: { ...base.scheduling, ...values.scheduling },
-        reminders: { ...base.reminders, ...values.reminders },
+        compaction: { ...common?.compaction, ...preset.compaction },
+        summary: { ...common?.summary, ...preset.summary },
+        scheduling: { ...common?.scheduling, ...preset.scheduling },
+        reminders: { ...common?.reminders, ...preset.reminders },
     });
 }

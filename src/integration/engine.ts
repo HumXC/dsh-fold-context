@@ -49,7 +49,7 @@ import {
     type ReminderPolicy,
 } from "../domain/reminder.js";
 import type { ReleasePolicy } from "../domain/planner.js";
-import type { PolicyValues } from "../domain/settings-catalog.js";
+import type { PolicyOverrides } from "../domain/settings-catalog.js";
 import { selectedExclusions } from "../domain/exclusion.js";
 import { projectSummaryInput } from "../domain/summary-projection.js";
 import {
@@ -107,6 +107,16 @@ interface EnginePolicySnapshot {
     reminders: Readonly<ReminderPolicy>;
     models: SummaryModel[];
 }
+
+function resolveEnginePolicy(policy: PolicyOverrides): Omit<EnginePolicySnapshot, "models"> {
+    return {
+        fold: resolveFoldCompactionConfig(policy.compaction),
+        summary: resolveSummaryPolicy(policy.summary),
+        scheduling: resolveSchedulingPolicy(policy.scheduling),
+        reminders: resolveReminderPolicy(policy.reminders),
+    };
+}
+
 export class ContextCompressionEngine extends BasicCompactionEngine {
     readonly releasePolicy: Readonly<ReleasePolicy>;
     private readonly releaseFreshness: ReleaseFreshness;
@@ -144,24 +154,22 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         ctx: Context,
         compaction: FoldCompactionConfig,
         releasePolicy: Readonly<ReleasePolicy>,
-        summaryPolicy: Readonly<SummaryPolicy> = resolveSummaryPolicy(),
+        summary: Partial<SummaryPolicy> = {},
         scheduling: Partial<SchedulingPolicy> = {},
         reminders: Partial<ReminderPolicy> = {},
         private readonly readSummaryModels: () => SummaryModel[] = () => [],
-        private readonly readPolicies?: () => PolicyValues,
+        private readonly readPolicies?: () => PolicyOverrides,
     ) {
         ctx.sessionProjections.register(ledgerProjection);
         ctx.sessionProjections.register(releaseControlProjection);
         ctx.sessionProjections.register(createPressureProjection(estimateMessage));
+        const policy = resolveEnginePolicy({ compaction, summary, scheduling, reminders });
         // The base owns overflow retry handling, including when ordinary automation is disabled.
-        super(ctx, nativeCompactionConfig(compaction));
+        super(ctx, nativeCompactionConfig(policy.fold.summaryMaxTokens));
         this.releasePolicy = releasePolicy;
         this.releaseFreshness = registerReleaseFreshness(ctx);
         this.policyState = {
-            fold: resolveFoldCompactionConfig(compaction),
-            summary: summaryPolicy,
-            scheduling: resolveSchedulingPolicy(scheduling),
-            reminders: resolveReminderPolicy(reminders),
+            ...policy,
             models: structuredClone(this.readSummaryModels()),
         };
         registerReleaseControlCleanup(ctx, this);
@@ -173,17 +181,12 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         const active =
             this.state(session).activeStart !== null || this.hasSessionSummaryWork(session);
         let snapshot = pinned ?? this.policyState;
-        if (refresh && !active) {
-            const policy = this.readPolicies ? structuredClone(this.readPolicies()) : null;
-            snapshot = policy
-                ? {
-                      fold: resolveFoldCompactionConfig(policy.compaction),
-                      summary: resolveSummaryPolicy(policy.summary),
-                      scheduling: resolveSchedulingPolicy(policy.scheduling),
-                      reminders: resolveReminderPolicy(policy.reminders),
-                      models: structuredClone(this.readSummaryModels()),
-                  }
-                : { ...snapshot, models: structuredClone(this.readSummaryModels()) };
+        if (!pinned || (refresh && !active)) {
+            const policy = this.readPolicies?.();
+            snapshot = {
+                ...(policy ? resolveEnginePolicy(structuredClone(policy)) : snapshot),
+                models: structuredClone(this.readSummaryModels()),
+            };
             this.sessionPolicies.set(session, snapshot);
             this.policyState = snapshot;
         }

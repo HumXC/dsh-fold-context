@@ -20,6 +20,7 @@ import { InvariantRegistry } from "@deepseek-ai/dsh-invariants";
 import { apply as installCompactionInvariants } from "@deepseek-ai/dsh-compaction/invariant";
 import JsonlSessionPersistence from "@deepseek-ai/dsh-session-persistence-jsonl";
 import { apply as mountCompression } from "../lib/index.js";
+import backend from "../lib/backend.js";
 import { LocalAttachmentStore } from "@deepseek-ai/dsh-attachment-local";
 import { LocalFileSystem } from "@deepseek-ai/dsh-fs-local";
 import { LocalSessionQuery } from "./query-fixture.mjs";
@@ -152,13 +153,15 @@ export async function loopFixture(root, options = {}) {
             scheduling: options.scheduling ?? {},
             reminders: options.reminders ?? {},
         },
-        summaryModels: {
-            get: () =>
-                options.summaryModels ?? [
-                    { provider: "test", model: "summary-mock", preferWhenSessionMatches: true },
-                ],
-        },
     };
+    backend.apply(
+        ctx,
+        backend.Config({
+            summaryModels: options.summaryModels ?? [
+                { provider: "test", model: "summary-mock", preferWhenSessionMatches: true },
+            ],
+        }),
+    );
     let compressionFiber;
     let compressionCtx = ctx;
     if (options.isolatedCompression) {

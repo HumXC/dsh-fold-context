@@ -21,101 +21,25 @@
 
 ## 安装与启用
 
-需要 Node.js **24.11.0 或更高版本**，以及 DSH **0.2.0-rc.2**。安装插件和启用压缩引擎是两个步骤：安装只加载 Web 展示，压缩引擎需要接入你实际使用的 Agent preset。
+需要 Node.js **24.11.0 或更高版本**，以及 DSH **0.2.0-rc.2**。安装会在 profile 根层挂载 Fold 后端，并提供 Web 设置页和工具卡片。压缩引擎需要接入会话所用的 Agent 预设。
 
 ### 1. 安装到目标 profile
-
-**从 0.3.x 升级：** 使用默认配置无需迁移。如果曾在 Agent 预设的 `policy.scheduling` 或插件设置的 `policyOverrides.scheduling` 中显式填写 `immediateReleaseSuffixTokens` 或 `cacheTtlMs`，请在升级前移除这两个键，即使其值是 `4000` 或 `0`。新版本会拒绝包含旧键的配置。升级后可用 `releasePreference` 选择释放倾向，省略时默认 `50`；原后缀阈值没有等价的滑条数值。
-
-从 GitHub 安装到 `web` profile：
 
 ```bash
 dsh plugin --profile web add github:HumXC/dsh-fold-context
 ```
 
-使用其他 profile 时，将 `web` 换成对应名称。GitHub 安装通过 `prepare` 从源码构建；如果 pnpm 提示阻止了该 Git 依赖的构建，按提示批准本仓库对应的准确依赖键，再重新执行安装命令。
+使用其他 profile 时，将 `web` 换成对应名称。GitHub 安装会通过 `prepare` 从源码构建。如果 pnpm 阻止了该依赖的构建，按提示批准本仓库对应的依赖键后重新安装。也可以从 [GitHub Releases](https://github.com/HumXC/dsh-fold-context/releases) 下载构建好的安装包，将命令中的包名换成安装包路径。旧版配置可按[迁移说明](<docs/architecture.md#旧版配置迁移>)迁移。
 
-也可以从 [GitHub Releases](https://github.com/HumXC/dsh-fold-context/releases) 下载已构建的安装包，通过 DSH 插件管理功能安装。
+### 2. 在 Agent 预设中启用压缩引擎
 
-本地开发使用 `packageManager` 锁定的 pnpm **11.15.0**，在仓库根目录执行：
+在会话所用预设的 `config.plugins` 中找到 `id: compaction` 组，将 `@deepseek-ai/dsh-compaction-basic` 替换为 `dsh-fold-context`。启用该组并保留 `compaction: true`、`toolResultPruner: true` 的隔离设置及原有的其他插件。每个 compaction scope 只挂载一个压缩引擎。使用 `/compact` 时保留 `command-compact`。完整结构见[预设片段](<examples/compaction-group.fragment.yml>)。
 
-```bash
-pnpm install --frozen-lockfile
-pnpm build
-```
+使用内置预设时，可用 `dsh --profile web --dump-config` 导出当前组成。找到实际使用的预设条目（例如 `preset-standard`），将完整条目复制到 profile 补丁，再调整目标组。默认补丁路径为 `~/.dsh/profiles/web/cordis.patch.yml`。设置 `DSH_HOME` 时，使用该目录下的 `profiles/web/cordis.patch.yml`。已有同 ID 的覆盖时，直接编辑现有条目。覆盖预设会替换整个 `config`，因此需保留原有字段、其他插件和 `!!js` 表达式。
 
-开发验证使用 `node scripts/verify-isolated.mjs`，构建产物和测试均放入临时目录。发布前执行 `pnpm pack` 生成安装包，再通过 DSH 插件管理功能安装该安装包或独立的已构建快照。运行中的 DSH 实例应与开发目录隔离，避免通过 `file:` 直接链接正在修改的工作区，以免开发构建或依赖安装影响现有会话。
+### 3. 验证生效
 
-### 2. 在自己的 preset 中替换压缩引擎
-
-安装会通过随包发布的 [cordis.patch.yml](./cordis.patch.yml) 在 profile 根层挂载 `fold-context-ui`（`uiOnly: true`），用于加载工具卡片和释放过程展示。要启用 `context_*` 工具、释放、提醒和摘要功能，需要在会话所用 preset 的 compaction 组内挂载压缩引擎。
-
-先确认会话使用哪个 preset，再修改该 preset 的完整声明中的 `config.plugins`。找到 `id: compaction` 组，在组内做下面的替换，保留其余插件和配置：
-
-```diff
--      - id: compaction-basic
--        name: "@deepseek-ai/dsh-compaction-basic"
-+      - id: fold-context
-+        name: dsh-fold-context
-```
-
-将该组的 `disabled` 设为 `false`，保留 `compaction: true` 和 `toolResultPruner: true` 的隔离设置。下面是完整的 compaction 组片段，放在 **preset 的 `config.plugins` 列表内**，用于替换其中的 compaction 组：
-
-```yaml
-- id: compaction
-  name: cordis:group
-  group: true
-  disabled: false
-  isolate:
-      compaction: true
-      toolResultPruner: true
-  config:
-      - id: fold-context
-        name: dsh-fold-context
-        config:
-            policy:
-                compaction:
-                    auto: true
-                    cacheReadRatio: 0.1
-      - id: command-compact
-        name: "@deepseek-ai/dsh-command-compact"
-      - id: tool-result-pruner
-        name: "@deepseek-ai/dsh-compaction-tool-result-pruner"
-        config:
-            thresholdChars: 8192
-            headChars: 4096
-            tailChars: 1024
-```
-
-这里，组的 `config` 是子插件列表；`fold-context` 行下的 `config.policy` 是本插件的基础策略。`policy.compaction.auto` 关闭时，只停止没有申请的常规主动摘要；排队申请、窗口安全恢复和独立释放仍然运行。
-
-每个 compaction scope 只保留一个压缩引擎，不能同时挂载 `compaction-basic` 和 `dsh-fold-context`。`command-compact` 提供手动 `/compact`，`tool-result-pruner` 可选共存，后两者的运行包由 DSH 提供。仅在 profile 根层增加引擎行，无法替换 preset 内的隔离服务。
-
-#### 使用内置 preset、还没有自己的声明时
-
-先导出当前 profile 的配置，作为本地核对依据：
-
-```bash
-dsh --profile web --dump-config > web.config.yml
-```
-
-在导出结果中找到实际使用的声明，例如 `id: preset-standard`，将**这一整条声明**复制到你自己的 profile 覆盖层，再只替换其中的 compaction 组。默认覆盖文件为 `~/.dsh/profiles/web/cordis.patch.yml`；设置了 `DSH_HOME` 时，使用该目录下的 `profiles/web/cordis.patch.yml`。已有同 id 的覆盖时，直接修改已有条目；其他 profile 补丁条目继续保留。也可以在自己维护的 preset bundle 中完成同样修改。
-
-**不要把上面的组片段直接粘到 profile 补丁顶层，也不要用它替换整份 preset。** 当前 Loader 不会进入 `config.plugins` 查找组 id，对 preset 的 `config` 也不做深度合并。覆盖内置 preset 时必须保留该声明完整的 `id`、`order`、全部 `plugins`、其他原有字段及 `!!js` 表达式；否则可能丢失其他工具。只复制目标 preset，保留你已有的自定义内容，不要把整个导出结果覆盖回 profile 文件。
-
-### 3. 生效与检查
-
-安装返回 `restart-required` 时，先重启 DSH，再刷新页面；live profile 应用成功后可刷新页面。修改 preset 后创建一个选择了该 preset 的**新会话**进行验证，已有会话不会自动切换正在使用的 preset revision。
-
-在新会话中让助手调用 `context_status`：能调用该工具，才说明压缩引擎已接入。仅看到专用卡片样式不能证明引擎已经启用。若没有 `context_*` 工具，检查是否修改了当前会话选择的 preset、compaction 组是否启用，以及是否仍只挂载了根层的 `uiOnly` 展示入口。
-
-pruner 在符合压缩触发条件时可以先按字符预算截短工具结果，再决定是否生成摘要。`context_release` 记录释放意图，由插件在安全步骤边界检查合批条件；两者都不必调用模型，原始结果保存在会话日志中。普通 pruner 截短只有对应真实释放替换时才形成语义释放回执。
-
-原文恢复需要 `sessionQuery` 服务；图片和文件恢复还需要可见的附件存储，文件句柄需要文件系统路径映射。持久恢复依赖 DSH 会话日志正常保留，以及官方 `session-checkpoint-policy` 成功落盘。
-
-释放元数据使用 v8 回执，记录在本批最后一个 `compaction/prune` 的 `data.foldContextRelease` 中。Client 观察到紧随其后、引用相同目标的替换事件，才展示完成行。排队状态与实际替换分别记录。
-
-完成行显示“已释放上下文 — 预计减少 N tokens”，并保留本批项数与等待项数，数字使用原始十进制形式。token 数按原始消息与替换消息的估算差值计算，扣除占位开销；整条工具结果及其中附件只计一次。净增加时显示“预计增加 N tokens”。
+收到 `restart-required` 时，重启 DSH 后刷新页面。选择已配置的预设创建新会话，然后调用 `context_status` 验证引擎接入。已有会话继续使用绑定的预设版本。
 
 ## 日常使用
 
@@ -217,9 +141,13 @@ Web 消息流区分“标记释放”和“已释放上下文”。实际释放�
 
 ## 配置
 
-fold 自行声明配置和默认值，继续使用官方引擎的锁、选区和提交事务。在 **插件 → fold-context → 配置** 中，可以配置摘要模型和全部运行策略。供应商、模型和思考强度选项来自 DSH 已配置的模型目录。
+打开 **插件 → dsh-fold-context → 配置**。在 **运行策略** 中选择 **通用配置**，编辑当前 profile 的 Fold 后端配置。选择具名 Agent 预设后，保存会更新该预设声明里 Fold 压缩引擎的 `policy`。先在预设中挂载 Fold 压缩引擎，再编辑它的策略。
 
-运行策略按组折叠展示，每项都有说明和范围校验：
+若保存会改动跨配置节点的 YAML 引用，Fold 设置页会将该预设显示为只读。可通过 **通用设置 → 打开配置文件** 编辑，并保留原有锚点和别名。
+
+在 **摘要模型** 中管理各预设共用的候选顺序和摘要方式。供应商、模型和思考强度选项来自 DSH 模型目录。缓存读价比等于缓存命中输入价除以未命中输入价，例如 `0.1` 表示命中时的输入成本是未命中的十分之一。
+
+配置项按用途分组：
 
 | 配置组       | 可调整内容                                                                             |
 | ------------ | -------------------------------------------------------------------------------------- |
@@ -228,7 +156,7 @@ fold 自行声明配置和默认值，继续使用官方引擎的锁、选区和
 | 摘要内容     | 历史思考文字、图片或图片引用。                                                         |
 | 释放候选提醒 | 是否提示检查候选。                                                                     |
 
-共 4 组、11 个字段。每个字段独立继承 Agent 预设，省略表示继承；`false`、`0` 和显式空模型策略列表保留其含义。模型策略只填写目标或缓存比，供应商/模型组合必须唯一。保存的策略在下一个安全边界刷新；活跃摘要事务或准备计划保持已有快照。
+每个字段按 **预设显式值 → 通用配置 → 插件默认值** 取值。清空预设字段后会继承通用配置，通用配置也未设置时才使用插件默认值。显式 `false`、`0` 和空模型策略列表均有效。通用配置在下一个安全决策边界读取。保存预设会发布新的预设版本，现有 Agent 继续使用它绑定的版本。
 
 每个摘要模型项有三个选项，前两个可以组合，第三个与前两个互斥：
 
@@ -242,26 +170,21 @@ fold 自行声明配置和默认值，继续使用官方引擎的锁、选区和
 
 思考强度选择“自动”时使用摘要模型的供应商默认值，显式选择则用于该项摘要请求。模型不可用、供应商失败、输入窗口不足、输出为空或被截断时继续尝试允许独立执行的候选；取消和事务错误停止。
 
-页面将摘要模型和运行策略一起保存到 profile 根条目 `fold-context-ui` 的 `summaryModels` 与 `policyOverrides`，保存带修订号且整次提交；冲突时保留草稿。没有根条目时使用引擎自身配置。以下模型 ID 请换成 DSH 目录中的实际值：
+也可以在 profile 补丁中设置通用配置。下面的配置作用于 `fold-context-backend`，模型 ID 请换成实际目录中的 ID。预设内的 `policy` 使用相同的字段，见[预设片段](./examples/compaction-group.fragment.yml)。
 
 ```yaml
-uiOnly: true
-summaryModels:
-    - provider: deepseek
-      model: deepseek-chat
-      preferWhenSessionMatches: true
-      useSessionAgent: false # 默认关闭；需要沿用会话生成摘要时改为 true
-    - provider: openai
-      model: gpt-example
-      reasoningEffort: high
-      onlyWhenSessionMatches: true # 仅在当前会话为 openai/gpt-example 时沿用 Agent
-      preferWhenSessionMatches: false
-      useSessionAgent: false
-policyOverrides:
-    compaction:
+- id: fold-context-backend
+  name: dsh-fold-context/backend
+  config:
+    policy:
+      compaction:
         cacheReadRatio: 0.1
-    reminders:
+      reminders:
         enabled: true
+    summaryModels:
+      - provider: deepseek
+        model: deepseek-chat
+        preferWhenSessionMatches: true
 ```
 
 ### 摘要如何执行

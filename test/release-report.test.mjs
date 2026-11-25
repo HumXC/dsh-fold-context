@@ -4,7 +4,7 @@ import { Session } from "@deepseek-ai/dsh-session";
 import { Context } from "@deepseek-ai/cordis";
 import { fixture } from "./fixture.mjs";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
-import { apply, Config } from "../lib/index.js";
+import { apply, Config } from "../lib/backend.js";
 import { commitForcedReleases } from "./release-batch-fixture.mjs";
 
 const reportOf = (event) =>
@@ -130,7 +130,7 @@ test("small releases retain an estimated increase instead of inventing savings",
 
 test("the profile mount owns settings without installing an engine", async () => {
     const ctx = new Context();
-    apply(ctx, Config({ uiOnly: true }));
+    apply(ctx, Config({}));
     assert.deepEqual(ctx.foldContextSettings.current(), []);
     assert.equal(ctx.get("compaction"), undefined);
     await ctx.fiber.dispose();
