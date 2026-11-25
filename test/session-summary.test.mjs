@@ -129,7 +129,10 @@ test(
         let plan;
         let outside;
         let probes = 0;
+        const promptBody = "Mention verified work before listing open actions.";
         const { f, root, open, close } = await isolated(t, {
+            summaryPromptId: "handoff",
+            summaryPrompts: [{ id: "handoff", name: "Handoff", body: promptBody }],
             tools: {
                 probe: (_args, _exec, world) => {
                     probes++;
@@ -142,6 +145,13 @@ test(
                 reply("Verified initial business evidence; preserve the unfinished action."),
                 (request, world) => {
                     plan = activePlan(world, handle);
+                    assert.equal(plan.promptBody, promptBody);
+                    const instruction = request.messages.find(
+                        (message) => message.source?.kind === SESSION_SUMMARY_SOURCE,
+                    ).content[0].text;
+                    assert.ok(instruction.includes(promptBody));
+                    assert.match(instruction, /Exact replacement targets/);
+                    assert.ok(instruction.includes(SUBMIT_SUMMARY_TOOL));
                     assert.equal(request.maxTokens, 128);
                     assert.equal(plan.originalMaxTokens, 512);
                     assert.ok(

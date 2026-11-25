@@ -5,6 +5,7 @@ import type { ProjectionDefinition } from "@deepseek-ai/dsh-session-projection";
 import type { SessionEvent } from "@deepseek-ai/dsh-session";
 import type { FrozenSummaryRange } from "./summary-range.js";
 import { readSessionSummaryIdentity } from "./summary-policy.js";
+import { MAX_SUMMARY_PROMPT_BODY } from "./summary-prompts.js";
 
 export const SESSION_SUMMARY_SOURCE = "fold-context-session-summary";
 import { SUBMIT_SUMMARY_TOOL } from "./protocol.js";
@@ -58,6 +59,7 @@ export const sessionSummaryPlanSchema = z.object({
         .passthrough()
         .nullable()
         .default(null),
+    promptBody: z.string().min(1).max(MAX_SUMMARY_PROMPT_BODY).optional(),
     manual: z.boolean(),
     sourceCommandId: z.string().nullable(),
 });

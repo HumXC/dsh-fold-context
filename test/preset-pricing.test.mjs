@@ -9,6 +9,7 @@ import backend from "../lib/backend.js";
 import { fixture } from "./fixture.mjs";
 import { parse } from "yaml";
 import { mergePolicy } from "../lib/settings-config.js";
+import { FoldContextSettings } from "../lib/integration/settings.js";
 
 function presetConfigFixture(t) {
     const ctx = new Context();
@@ -39,7 +40,16 @@ function presetConfigFixture(t) {
     });
     const alpha = preset("alpha", { compaction: { auto: false, cacheReadRatio: 0 } });
     const beta = preset("beta", {});
-    const entries = [alpha, beta];
+    const profile = {
+        disabled: false,
+        options: {
+            id: "fold-context-backend",
+            name: "dsh-fold-context/backend",
+            config: { policy: { reminders: { enabled: false } } },
+        },
+    };
+    const entries = [alpha, beta, profile];
+    const config = backend.Config(profile.options.config);
     ctx.provide("configEditor", {
         documentPath,
         entries: () => entries,
@@ -47,8 +57,10 @@ function presetConfigFixture(t) {
             entry.options.config = change(structuredClone(entry.options.config));
         },
     });
-    backend.apply(ctx, backend.Config({ policy: { reminders: { enabled: false } } }));
-    return { alpha, beta, ctx, entries, documentPath, service: ctx.foldContextSettings };
+    const service = new FoldContextSettings(ctx, config.summaryModels, config.policy,
+        () => profile.options.config.summaryPrompts ?? []);
+    assert.ok(Array.isArray(config.summaryPrompts), "SettingsForms must not expose the catalog as volatile");
+    return { alpha, beta, ctx, entries, documentPath, profile, service };
 }
 
 test("model candidates belong only to the profile backend, and the legacy override map is rejected", () => {
@@ -60,6 +72,56 @@ test("model candidates belong only to the profile backend, and the legacy overri
             );
     assert.throws(() => fold.Config({ summaryModels: [] }), /Unknown fold configuration field/);
     assert.deepEqual(backend.Config({ summaryModels: [] }).summaryModels.get(), []);
+});
+
+test("shared prompts can be renamed, but referenced IDs cannot be deleted", async (t) => {
+    const { service, alpha } = presetConfigFixture(t);
+    const initial = service.summaryPrompts();
+    const prompt = { id: "handoff", name: "Handoff", body: "Summarize deployment state first." };
+    assert.equal(initial.writable, true);
+    assert.equal(service.presetPolicy("alpha").promptId, "default");
+    await assert.rejects(
+        service.saveSummaryPrompts([{ ...prompt, id: "default" }], initial.revision),
+        /Reserved prompt ID/,
+    );
+    await assert.rejects(service.saveSummaryPrompts([prompt, prompt], initial.revision), /unique/);
+    const created = await service.saveSummaryPrompts([prompt], initial.revision);
+    await assert.rejects(service.saveSummaryPrompts([], initial.revision), /changed/);
+    const before = service.presetPolicy("alpha");
+    await assert.rejects(
+        service.savePresetPolicy("alpha", before.policy, before.revision, "missing"),
+        /no longer exists/,
+    );
+    await service.savePresetPolicy("alpha", before.policy, before.revision, prompt.id);
+    assert.equal(service.presetPolicy("alpha").promptId, prompt.id);
+    assert.deepEqual(service.presetPolicy("alpha").policy, before.policy);
+    assert.deepEqual(service.summaryPrompts().references, [
+        { promptId: prompt.id, id: "alpha", name: "alpha" },
+    ]);
+    await assert.rejects(service.saveSummaryPrompts([], created.revision), /in use by: alpha/);
+    const renamed = await service.saveSummaryPrompts(
+        [{ ...prompt, name: "Continued work" }],
+        created.revision,
+    );
+    assert.equal(service.presetPolicy("alpha").promptId, prompt.id);
+    assert.equal(renamed.prompts[0].name, "Continued work");
+    alpha.options.config.plugins[0].config[0].config.summaryPromptId = "imported-missing";
+    const imported = service.presetPolicy("alpha");
+    assert.equal(imported.promptId, "imported-missing");
+    await service.savePresetPolicy("alpha", imported.policy, imported.revision, "default");
+    assert.equal(service.presetPolicy("alpha").promptId, "default");
+    assert.deepEqual((await service.saveSummaryPrompts([], renamed.revision)).prompts, []);
+});
+
+test("opaque preset references block deletion but allow editing existing prompts", async (t) => {
+    const { service, beta } = presetConfigFixture(t);
+    const prompt = { id: "handoff", name: "Handoff", body: "Summarize the deployment." };
+    const created = await service.saveSummaryPrompts([prompt], service.summaryPrompts().revision);
+    beta.options.config.plugins[0].config[0].config.summaryPromptId = { __jsExpr: '"handoff"' };
+    assert.deepEqual(service.summaryPrompts().unknownPresets, ["beta"]);
+    await assert.rejects(service.saveSummaryPrompts([], created.revision), /Cannot verify.*beta/);
+    const edited = await service.saveSummaryPrompts([{ ...prompt, name: "Renamed" }], created.revision);
+    assert.equal(edited.prompts[0].name, "Renamed");
 });
 
 test("saving a preset changes only its Fold policy, guarding against a stale draft", async (t) => {

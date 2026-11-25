@@ -87,6 +87,7 @@ function renderSettingsNavigation(controller, state, t, id) {
             { className: "fc-settings-tabs", "aria-label": t("policySettingsTitle") },
             go("home", "policyTitle"),
             go("models", "settingsSharedModels"),
+            go("prompts", "promptTab"),
         ),
         state.page !== "home"
             ? null

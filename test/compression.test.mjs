@@ -292,14 +292,22 @@ test("sessions are isolated and status queries are bounded with targeted retriev
     const f = await fixture();
     t.after(f.close);
     const result = f.toolRound("read", longText("LOCAL"));
-    f.toolRound("grep", longText("NEXT"));
+    const second = f.toolRound("grep", longText("NEXT"));
+    await f.invoke("context_release", {
+        ids: [Number(f.idFor(result)), Number(f.idFor(second))],
+        reason: "Consumed evidence",
+    });
     const unrelated = f.sessions.create();
     assert.deepEqual(f.engine.state(unrelated).entries, []);
     const small = await f.invoke("context_status", { limit: 1 });
     assert.equal(small.value.entries.length, 1);
     assert.equal(small.value.omitted, 1);
+    assert.equal(Object.hasOwn(small.value.scheduling.releaseBatch, "pendingReasons"), false);
+    assert.ok(small.value.entries[0].pendingReason);
     const targeted = await f.invoke("context_status", { ids: [Number(f.idFor(result))] });
     assert.equal(targeted.value.entries[0].id, f.idFor(result));
+    assert.equal(Object.hasOwn(targeted.value.scheduling.releaseBatch, "pendingReasons"), false);
+    assert.ok(targeted.value.entries[0].pendingReason);
     assert.equal(unrelated.seq, 0);
 });
 

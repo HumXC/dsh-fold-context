@@ -58,7 +58,7 @@ test("a batch charges the suffix once and deducts already removed bodies", () =>
     assert.deepEqual(plan.selectedSeqs, [20, 10]);
 });
 test("independent opportunities release older evidence but active transactions protect it", () => {
-    for (const opportunity of ["summary", "rebuild", "pressure", "overflow"]) {
+    for (const opportunity of ["pressure", "overflow"]) {
         const plan = planReleaseBatch(candidate({ opportunity }));
         assert.equal(plan.decision, "execute");
         assert.equal(plan.reason, "opportunity_" + opportunity);
@@ -288,13 +288,13 @@ test("rebuild evidence credits only the candidates inside the invalidated suffix
         await f.invoke("context_release", { ids: [olderId, newerId], reason: "Consumed evidence" });
         const { plain, mixed, whole } = await withSessionCut(f.ctx, f.session, (cut) => ({
             plain: f.engine.releasePlan(f.session, cut),
-            mixed: f.engine.releasePlan(f.session, cut, undefined, Number(newer.seq)),
+            mixed: f.engine.releasePlan(f.session, cut, undefined, cut.surface[cut.surface.indexOf(older.seq) + 1]),
             whole: f.engine.releasePlan(f.session, cut, undefined, Number(older.seq)),
         }));
         assert.equal(plain.decision, "wait");
-        assert.deepEqual(mixed.selectedSeqs, [Number(newer.seq)]);
-        assert.equal(mixed.rebuildTokens, 0);
-        assert.equal(mixed.pendingReasons[Number(older.seq)], "cache_cost");
+        assert.deepEqual(mixed.selectedSeqs, [Number(newer.seq), Number(older.seq)]);
+        assert.equal(mixed.rebuildTokens, 11);
+        assert.equal(mixed.pendingReasons[Number(older.seq)], "scheduled_at_boundary");
         assert.deepEqual(whole.selectedSeqs, [Number(newer.seq), Number(older.seq)]);
         assert.equal(whole.rebuildTokens, 0);
     } finally {

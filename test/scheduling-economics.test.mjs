@@ -9,7 +9,7 @@ const candidate = (overrides = {}) => ({
     selectedTokens: 8000,
     prefixTokens: 1000,
     filterInputTokens: 6000,
-    stepsSinceSummary: 8,
+    summarySourceTokens: 6000,
     markedIds: [],
     targetTokens: 17000,
     safetyTokens: 24000,
@@ -28,11 +28,9 @@ test("normalized cycle costs replace configured request horizons", () => {
     const plan = planScheduledCompaction(candidate());
     assert.ok(Number.isFinite(plan.currentUnitCost));
     assert.ok(plan.bestUnitCost <= plan.currentUnitCost);
-    assert.ok(plan.recommendedAtTokens >= plan.postReleaseTokens);
+    assert.ok(plan.recommendedAtTokens >= plan.totalTokens);
     assert.ok(plan.recommendedAtTokens <= plan.latestStartTokens);
     assert.equal(plan.confidence, "observed_growth");
-    const later = planScheduledCompaction(candidate({ stepsSinceSummary: 100000 }));
-    assert.deepEqual(later, plan, "elapsed steps cannot manufacture economic savings");
 });
 
 test("more expensive cache never pushes the bounded execution deadline later", () => {
@@ -66,19 +64,15 @@ test("pressure urgency grows monotonically and safety overrides adverse costs", 
     assert.equal(executed, true);
 });
 
-test("inline release is discounted from summary gains without charging the summary twice", () => {
-    const baseline = planScheduledCompaction(candidate());
-    const released = planScheduledCompaction(
-        candidate({ inlineReleaseTokens: 4000, postReleaseTokens: 8000 }),
-    );
-    assert.equal(baseline.netSavingTokens, 6800);
-    assert.equal(released.netSavingTokens, 2800);
-    assert.equal(released.summaryCost, baseline.summaryCost);
-    assert.equal(released.summaryCost, 7200);
-    assert.equal(released.predictedAfterTokens, 5200);
-    const entire = planScheduledCompaction(candidate({ inlineReleaseTokens: 8000 }));
-    assert.equal(entire.netSavingTokens, 0);
-    assert.equal(entire.reason, "no_savings");
+test("a longer instruction increases input cost without expanding the checkpoint replacement", () => {
+    const base = candidate({ selectedTokens: 209, summarySourceTokens: 209, forceSafety: "pressure" });
+    const short = planScheduledCompaction({ ...base, filterInputTokens: 632 });
+    const long = planScheduledCompaction({ ...base, filterInputTokens: 2610 });
+    assert.equal(short.predictedSummaryTokens, 42);
+    assert.equal(long.predictedSummaryTokens, short.predictedSummaryTokens);
+    assert.equal(long.netSavingTokens, short.netSavingTokens);
+    assert.equal(long.reason, "safety_pressure");
+    assert.equal(long.summaryCost - short.summaryCost, 2610 - 632);
 });
 
 test("stable request envelope is preserved and actual summary cache share discounts input only", () => {

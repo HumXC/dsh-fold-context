@@ -160,17 +160,23 @@ export function registerCompressionTools(ctx: Context, engine: ContextCompressio
                     .max(128)
                     .parse(args.limit ?? engine.releasePolicy.catalogLimit);
                 const reminder = await engine.releaseReminder(agent, exec.signal);
-                const scheduling = await engine.schedulingStatus(agent, exec.signal, limit);
+                const { releaseBatch, ...scheduling } = await engine.schedulingStatus(
+                    agent,
+                    exec.signal,
+                    limit,
+                );
+                const { pendingReasons, ...releaseStatus } = releaseBatch;
+                releaseStatus.selectedSeqs = releaseStatus.selectedSeqs.slice(0, limit);
                 const view = catalog(
                     engine.state(agent.session),
                     engine.releasePolicy,
                     limit,
                     ids,
                     engine.summaryPolicy,
-                    scheduling.releaseBatch.pendingReasons,
+                    pendingReasons,
                 );
                 return {
-                    scheduling,
+                    scheduling: { ...scheduling, releaseBatch: releaseStatus },
                     reminders: {
                         ...reminder,
                         state: { ...reminder.state },

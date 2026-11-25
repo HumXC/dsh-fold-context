@@ -16,8 +16,8 @@ function candidate(overrides = {}) {
         growthTokens: 1000,
         selectedTokens: 8000,
         prefixTokens: 1000,
-        excludedTokens: 2000,
-        stepsSinceSummary: 8,
+        filterInputTokens: 6000,
+        summarySourceTokens: 6000,
         markedIds: ["17"],
         routeSignature: "summary-route-v1",
         ...overrides,
@@ -212,7 +212,7 @@ test("window pressure overrides economics without any model force mode", () => {
     );
     assert.equal(
         planScheduledCompaction(
-            candidate({ selectedTokens: 0, excludedTokens: 0, forceSafety: "overflow" }),
+            candidate({ selectedTokens: 0, summarySourceTokens: 0, forceSafety: "overflow" }),
         ).reason,
         "no_selection",
     );
@@ -236,7 +236,7 @@ test("explicit request is an intent, not an economic override", () => {
     assert.equal(planScheduledCompaction(candidate({ markedIds: [] })).reason, "no_request");
 });
 test("zero or negative predicted savings cannot manufacture eligibility", () => {
-    const plan = planScheduledCompaction(candidate({ filterInputTokens: 50000, summaryRatio: 1 }));
+    const plan = planScheduledCompaction(candidate({ summarySourceTokens: 8000, summaryRatio: 1 }));
     assert.equal(plan.netSavingTokens, 0);
     assert.equal(plan.reason, "no_savings");
     assert.equal(plan.decision, "wait");
@@ -260,7 +260,7 @@ test("removed knobs and malformed inputs are rejected", () => {
         { totalTokens: Infinity },
         { selectedTokens: -1 },
         { selectedTokens: 12000 },
-        { excludedTokens: 8001 },
+        { summarySourceTokens: -1 },
         { safetyTokens: 17000 },
         { growthTokens: 0 },
         { summaryCacheShare: 2 },

@@ -12,13 +12,25 @@ import {
     sameSummaryRoute,
     type SummaryModel,
 } from "../domain/summary-models.js";
-import { conversationRoute, isSummaryModelFailure, requestSummary } from "./summarizer.js";
+import {
+    conversationRoute,
+    independentSummaryInstruction,
+    isSummaryModelFailure,
+    requestSummary,
+} from "./summarizer.js";
+import { DEFAULT_SUMMARY_PROMPT } from "../domain/summary-prompts.js";
 import {
     toolPairingBalancedBefore,
     toolPairingBalancedAfter,
     type CompactionTrigger,
 } from "@deepseek-ai/dsh-compaction";
-import type { ContentBlock, Message, TokenUsage, ToolSchema } from "@deepseek-ai/dsh-llm";
+import {
+    createUserMessage,
+    type ContentBlock,
+    type Message,
+    type TokenUsage,
+    type ToolSchema,
+} from "@deepseek-ai/dsh-llm";
 import { estimateMessage } from "@deepseek-ai/dsh-token-meter/estimate";
 import { SessionSeq, type Session } from "@deepseek-ai/dsh-session";
 import { observeSessionCut, type SessionCut } from "./session-cut.js";
@@ -106,9 +118,12 @@ interface EnginePolicySnapshot {
     scheduling: Readonly<SchedulingPolicy>;
     reminders: Readonly<ReminderPolicy>;
     models: SummaryModel[];
+    promptBody: string;
 }
 
-function resolveEnginePolicy(policy: PolicyOverrides): Omit<EnginePolicySnapshot, "models"> {
+function resolveEnginePolicy(
+    policy: PolicyOverrides,
+): Omit<EnginePolicySnapshot, "models" | "promptBody"> {
     return {
         fold: resolveFoldCompactionConfig(policy.compaction),
         summary: resolveSummaryPolicy(policy.summary),
@@ -159,6 +174,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         reminders: Partial<ReminderPolicy> = {},
         private readonly readSummaryModels: () => SummaryModel[] = () => [],
         private readonly readPolicies?: () => PolicyOverrides,
+        private readonly readSummaryPrompt: () => string = () => DEFAULT_SUMMARY_PROMPT,
     ) {
         ctx.sessionProjections.register(ledgerProjection);
         ctx.sessionProjections.register(releaseControlProjection);
@@ -171,6 +187,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         this.policyState = {
             ...policy,
             models: structuredClone(this.readSummaryModels()),
+            promptBody: this.readSummaryPrompt(),
         };
         registerReleaseControlCleanup(ctx, this);
         this.sessionSummaries = new SessionSummaryCoordinator(ctx, this);
@@ -186,6 +203,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             snapshot = {
                 ...(policy ? resolveEnginePolicy(structuredClone(policy)) : snapshot),
                 models: structuredClone(this.readSummaryModels()),
+                promptBody: this.readSummaryPrompt(),
             };
             this.sessionPolicies.set(session, snapshot);
             this.policyState = snapshot;
@@ -240,7 +258,11 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             !sameSummaryRoute(target, current)
         )
             return null;
-        return { ...target, maxTokens: this.foldPolicy.summaryMaxTokens };
+        return {
+            ...target,
+            maxTokens: this.foldPolicy.summaryMaxTokens,
+            promptBody: this.policySnapshot.promptBody,
+        };
     }
     async manualSessionSummaryRange(session: Session, signal?: AbortSignal) {
         using cut = await observeSessionCut(this.ctx, session, signal);
@@ -472,7 +494,11 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             suffixes[index] = suffix;
             cacheSuffixes[index] = cacheSuffix;
             suffix += node.tokens;
-            if (!this.releaseFreshness.isFresh(session, Number(node.seq)))
+            const surfaceIndex = surfacePositions.get(Number(node.seq)) ?? -1;
+            if (
+                (rebuildFrom < 0 || surfaceIndex < rebuildFrom) &&
+                !this.releaseFreshness.isFresh(session, Number(node.seq))
+            )
                 cacheSuffix += node.tokens;
         }
         return planReleaseBatch(
@@ -1135,14 +1161,24 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                     (total, message) => total + this.ctx.tokenMeter.estimateMessage(message),
                     0,
                 );
-                // Include the preserved head, tools and official instruction framing.
+                const instruction = createUserMessage({
+                    source: { kind: "user" },
+                    content: [
+                        {
+                            type: "text",
+                            text: independentSummaryInstruction(this.policySnapshot.promptBody),
+                        },
+                    ],
+                });
+                const framingTokens = 256 + this.ctx.tokenMeter.estimateMessage(instruction);
                 summaryInput = {
                     execution: "independent",
                     historyTokens: projectedTokens - systemTokens,
                     systemTokens,
                     toolsTokens: this.pressureState(session).toolsTokens,
-                    framingTokens: 256,
-                    totalTokens: projectedTokens + this.pressureState(session).toolsTokens + 256,
+                    framingTokens,
+                    totalTokens:
+                        projectedTokens + this.pressureState(session).toolsTokens + framingTokens,
                 };
             }
         }
@@ -1181,16 +1217,17 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                   : "cached";
         const requested = this.hasSummaryRequest(session);
         const totalTokens = Math.max(measurement.totalTokens, measurement.surfaceTokens);
+        const selectedTokens = selectedNodes.reduce((total, node) => total + node.tokens, 0);
         const plan = planScheduledCompaction(
             {
                 trigger: requested ? "model_request" : "backlog",
                 totalTokens,
-                postReleaseTokens: totalTokens,
-                inlineReleaseTokens: 0,
-                selectedTokens: selectedNodes.reduce((total, node) => total + node.tokens, 0),
+                selectedTokens,
                 prefixTokens: firstSystemSeq === undefined ? 0 : measurement.nodes[0]!.tokens,
                 filterInputTokens,
-                stepsSinceSummary: this.committedStepsAfter(state, state.lastSummary?.seq ?? 0),
+                summarySourceTokens: summaryInput?.execution === "independent"
+                    ? Math.min(selectedTokens, Math.max(0, summaryInput.historyTokens))
+                    : selectedTokens,
                 markedIds: excluded
                     .filter((entry) => entry.status === "queued")
                     .map((entry) => entry.id),
@@ -1322,6 +1359,9 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         const current = conversationRoute(agent);
         const candidates = summaryCandidates(this.policySnapshot.models, current);
         const cap = this.foldPolicy.summaryMaxTokens;
+        const promptBody = prepared
+            ? (prepared.plan.promptBody ?? DEFAULT_SUMMARY_PROMPT)
+            : this.policySnapshot.promptBody;
         const failures: Error[] = [];
         for (const target of candidates) {
             signal?.throwIfAborted();
@@ -1352,6 +1392,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                     target,
                     cap,
                     signal,
+                    promptBody,
                 );
                 signal?.throwIfAborted();
                 return {

@@ -149,7 +149,7 @@ test("cost diagnostics explain the forecast and its next window boundary", () =>
         selectedTokens: 8000,
         prefixTokens: 1000,
         filterInputTokens: 8000,
-        stepsSinceSummary: 100,
+        summarySourceTokens: 8000,
         markedIds: ["T1"],
         targetTokens: 17000,
         safetyTokens: 24000,

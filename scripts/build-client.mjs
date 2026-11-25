@@ -11,6 +11,18 @@ const { POLICY_GROUPS, normalizePolicyOverrides } = await import(
 const { parseTokenCount } = await import(
     pathToFileURL(resolve(dirname(target), "domain/token-count.js"))
 );
+const promptSettings = await import(
+    pathToFileURL(resolve(dirname(target), "domain/summary-prompts.js"))
+);
+const promptConstants = Object.fromEntries(
+    [
+        "DEFAULT_SUMMARY_PROMPT_ID",
+        "DEFAULT_SUMMARY_PROMPT",
+        "MAX_SUMMARY_PROMPTS",
+        "MAX_SUMMARY_PROMPT_NAME",
+        "MAX_SUMMARY_PROMPT_BODY",
+    ].map((name) => [name, promptSettings[name]]),
+);
 const original = await readFile(resolve(root, "src/client.js"), "utf8");
 const marker = "/*__FOLD_POLICY_SETTINGS__*/";
 const releaseMarker = "/*__FOLD_RELEASE_VIEWS__*/";
@@ -20,7 +32,7 @@ if (original.split(releaseMarker).length !== 2)
     throw new Error("Expected one release views injection point");
 const policyClient = (
     await Promise.all(
-        ["client-policy.js", "client-scopes.js"].map((name) =>
+        ["client-policy.js", "client-scopes.js", "client-prompts.js"].map((name) =>
             readFile(resolve(root, "src", name), "utf8"),
         ),
     )
@@ -30,7 +42,7 @@ const source = original
     .replace(
         marker,
         () =>
-            `const POLICY_GROUPS = ${JSON.stringify(POLICY_GROUPS)};\nconst parseTokenCount = ${parseTokenCount.toString()};\nconst normalizePolicyOverrides = ${normalizePolicyOverrides.toString()};\n${policyClient}`,
+            `const POLICY_GROUPS = ${JSON.stringify(POLICY_GROUPS)};\nconst { ${Object.keys(promptConstants).join(", ")} } = ${JSON.stringify(promptConstants)};\nconst parseTokenCount = ${parseTokenCount.toString()};\nconst normalizePolicyOverrides = ${normalizePolicyOverrides.toString()};\n${policyClient}`,
     )
     .replace(releaseMarker, () => releaseClient);
 new Script(source, { filename: "dsh-fold-context/client.js" });

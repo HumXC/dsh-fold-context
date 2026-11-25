@@ -76,8 +76,10 @@ export async function fixture(options = {}) {
                 options.summaryModels ?? [{ provider: "test", model: "summary-fixture" }],
         },
         { get: () => options.profileSettings?.policy },
+        () => options.profileSettings?.summaryPrompts ?? [],
     );
     const fiber = ctx.plugin(foldContext, {
+        summaryPromptId: options.summaryPromptId,
         policy: options.presetPolicy ?? {
             compaction: { auto: false, summaryMaxTokens: 1024, ...options.compaction },
             scheduling: options.scheduling ?? {},

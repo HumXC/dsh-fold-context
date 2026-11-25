@@ -3,6 +3,8 @@ import { mergePolicy, policySchema, strictConfig } from "./settings-config.js";
 import type {} from "./integration/settings.js";
 import { normalizePolicyOverrides, type PolicyOverrides } from "./domain/settings-catalog.js";
 import { resolveReleasePolicy } from "./domain/planner.js";
+import { resolveSummaryPrompt, summaryPromptIdSchema } from "./domain/summary-prompts.js";
+import z from "@deepseek-ai/schemastery";
 import { ContextCompressionEngine } from "./integration/engine.js";
 import { registerCompressionTools } from "./integration/tools.js";
 import { registerPtcPurity } from "./integration/ptc-purity.js";
@@ -25,8 +27,12 @@ export const inject = [
 ];
 export interface Config {
     policy?: PolicyOverrides;
+    summaryPromptId?: string;
 }
-export const Config = strictConfig({ policy: policySchema });
+export const Config = strictConfig({
+    policy: policySchema,
+    summaryPromptId: z.transform(z.string(), (value) => summaryPromptIdSchema.parse(value), true),
+});
 
 export function apply(ctx: Context, config: Config = {}) {
     Config(config);
@@ -43,6 +49,11 @@ export function apply(ctx: Context, config: Config = {}) {
         policy.reminders,
         () => ctx.get("foldContextSettings")?.current() ?? [],
         readPolicy,
+        () =>
+            resolveSummaryPrompt(
+                config.summaryPromptId,
+                ctx.get("foldContextSettings")?.prompts() ?? [],
+            ),
     );
     registerCompressionTools(ctx, engine);
     registerPtcPurity(ctx);

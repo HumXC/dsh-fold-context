@@ -559,11 +559,24 @@ window.__ModuleLoader__.load({
                 this.catalogGeneration = 0;
                 this.rosterGeneration = 0;
                 this.presetPolicyGeneration = 0;
+                this.promptGeneration = 0;
                 this.saveGeneration = 0;
                 this.settingsRefreshPending = false;
+                this.promptRefreshPending = false;
                 this.keySequence = 0;
                 this.state = {
                     page: "home",
+                    presetPrompt: DEFAULT_SUMMARY_PROMPT_ID,
+                    basePresetPrompt: DEFAULT_SUMMARY_PROMPT_ID,
+                    promptStatus: "idle",
+                    promptError: null,
+                    promptRevision: null,
+                    promptWritable: false,
+                    promptRows: [],
+                    basePromptRows: [],
+                    promptReferences: [],
+                    unknownPromptPresets: [],
+                    activePrompt: DEFAULT_SUMMARY_PROMPT_ID,
                     selectedPreset: "",
                     presets: [],
                     presetStatus: "loading",
@@ -601,9 +614,16 @@ window.__ModuleLoader__.load({
                 return () => this.listeners.delete(listener);
             }
             navigate(page) {
-                if (!["home", "models"].includes(page) || this.state.saving || this.state.dirty)
+                if (
+                    !["home", "models", "prompts"].includes(page) ||
+                    this.state.saving ||
+                    this.state.dirty
+                )
                     return false;
+                const leavingPrompts = this.state.page === "prompts" && page !== "prompts";
                 this.publish({ page, saved: false, saveError: null });
+                if (page === "prompts") void this.loadPromptCatalog();
+                else if (leavingPrompts) void this.loadSettings();
                 return true;
             }
             publish(patch) {
@@ -617,6 +637,7 @@ window.__ModuleLoader__.load({
             }
             stop() {
                 this.active = false;
+                this.promptGeneration++;
                 this.rosterGeneration++;
                 this.presetPolicyGeneration++;
                 this.settingsGeneration += 1;
@@ -628,6 +649,7 @@ window.__ModuleLoader__.load({
                 this.settingsGeneration += 1;
                 this.catalogGeneration += 1;
                 this.saveGeneration += 1;
+                this.promptGeneration++;
                 // A new connection may point at another Host with an unrelated revision sequence.
                 this.publish({
                     saving: false,
@@ -638,6 +660,7 @@ window.__ModuleLoader__.load({
                     saveError: null,
                 });
                 await Promise.all([this.loadSettings(), this.loadCatalog(), this.loadPresets()]);
+                if (this.state.page === "prompts") await this.loadPromptCatalog();
             }
             async loadSettings(discard = false) {
                 if (!this.active) return;
@@ -657,7 +680,11 @@ window.__ModuleLoader__.load({
                     const rows = summarySettingsRows(entry.value.summaryModels);
                     const genericPolicy = summarySettingsPolicies(entry.value);
                     const { state } = this;
-                    if (!discard && state.page === "home" && state.selectedPreset && state.dirty) {
+                    if (
+                        !discard &&
+                        (state.page === "prompts" ||
+                            (state.page === "home" && state.selectedPreset && state.dirty))
+                    ) {
                         this.publish({
                             settingsStatus: "ready",
                             namespace: entry.ns,
@@ -741,7 +768,10 @@ window.__ModuleLoader__.load({
                 }
                 const { selectedPreset, presets } = this.state;
                 if (selectedPreset && presets.some(({ id }) => id === selectedPreset))
-                    await this.loadPresetPolicy(selectedPreset);
+                    await Promise.all([
+                        this.loadPresetPolicy(selectedPreset),
+                        this.loadPromptCatalog(),
+                    ]);
             }
             async loadPresetPolicy(id) {
                 const generation = ++this.presetPolicyGeneration;
@@ -773,6 +803,8 @@ window.__ModuleLoader__.load({
                     const policy = normalizePolicyOverrides(result.policy);
                     this.publish({
                         presetRevision: result.revision,
+                        presetPrompt: text(result.promptId) || DEFAULT_SUMMARY_PROMPT_ID,
+                        basePresetPrompt: text(result.promptId) || DEFAULT_SUMMARY_PROMPT_ID,
                         baseStatus: "ready",
                         presetYamlReadOnly,
                         policyDraft: policy,
@@ -790,9 +822,13 @@ window.__ModuleLoader__.load({
                 return this.state.baseStatus === "ready" && !!this.state.presetRevision;
             }
             async reload() {
+                if (this.state.page === "prompts") return this.loadPromptCatalog(true);
                 await this.loadSettings(true);
                 if (this.state.selectedPreset)
-                    await this.loadPresetPolicy(this.state.selectedPreset);
+                    await Promise.all([
+                        this.loadPresetPolicy(this.state.selectedPreset),
+                        this.loadPromptCatalog(),
+                    ]);
             }
             async loadCatalog() {
                 if (!this.active) return;
@@ -809,7 +845,109 @@ window.__ModuleLoader__.load({
                         this.publish({ catalogStatus: "error", catalogError: error });
                 }
             }
+            async loadPromptCatalog(discard = false) {
+                if (!this.active || !this.remote?.foldContextSettings?.summaryPrompts) return;
+                if (this.state.saving) {
+                    this.promptRefreshPending = true;
+                    return;
+                }
+                this.promptRefreshPending = false;
+                const generation = ++this.promptGeneration;
+                this.publish({ promptStatus: "loading", promptError: null });
+                try {
+                    const result = parsePromptCatalog(
+                        settingsValue(await this.remote.foldContextSettings.summaryPrompts()),
+                    );
+                    if (!this.active || generation !== this.promptGeneration) return;
+                    const editingPrompts = this.state.page === "prompts";
+                    const keepDraft = !discard && editingPrompts && this.state.dirty;
+                    const patch = {
+                        promptStatus: "ready",
+                        promptReferences: result.references,
+                        unknownPromptPresets: result.unknownPresets ?? [],
+                        promptWritable: result.writable === true,
+                    };
+                    if (keepDraft) {
+                        patch.conflicted =
+                            this.state.conflicted || this.state.promptRevision !== result.revision;
+                    } else {
+                        Object.assign(patch, {
+                            promptRows: result.prompts,
+                            basePromptRows: result.prompts,
+                            promptRevision: result.revision,
+                        });
+                        if (editingPrompts)
+                            Object.assign(patch, { dirty: false, conflicted: false });
+                        if (discard) Object.assign(patch, { saved: false, saveError: null });
+                    }
+                    this.publish(patch);
+                } catch (error) {
+                    if (this.active && generation === this.promptGeneration)
+                        this.publish({ promptStatus: "error", promptError: error });
+                }
+            }
+            selectPresetPrompt(id) {
+                const state = this.state;
+                if (
+                    !this.canEdit() ||
+                    state.page !== "home" ||
+                    !state.selectedPreset ||
+                    state.promptStatus !== "ready"
+                )
+                    return;
+                if (
+                    id !== DEFAULT_SUMMARY_PROMPT_ID &&
+                    !state.promptRows.some((row) => row.id === id)
+                )
+                    return;
+                const dirty =
+                    id !== state.basePresetPrompt ||
+                    policyDraftDirty(state.policyDraft, state.basePolicy);
+                this.publish({ presetPrompt: id, dirty, saved: false, saveError: null });
+            }
+            setPromptRows(rows, activePrompt = this.state.activePrompt) {
+                if (this.state.page !== "prompts" || !this.canEdit()) return;
+                const dirty = JSON.stringify(rows) !== JSON.stringify(this.state.basePromptRows);
+                this.publish({
+                    promptRows: rows,
+                    activePrompt,
+                    dirty,
+                    saved: false,
+                    saveError: null,
+                });
+            }
+            addPrompt(name, body = "") {
+                if (!this.canEdit() || this.state.promptRows.length >= MAX_SUMMARY_PROMPTS) return;
+                const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
+                const id = `prompt-${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+                this.setPromptRows([...this.state.promptRows, { id, name, body }], id);
+            }
+            editPrompt(id, field, value) {
+                this.setPromptRows(
+                    this.state.promptRows.map((row) =>
+                        row.id === id ? { ...row, [field]: value } : row,
+                    ),
+                );
+            }
+            removePrompt(id) {
+                if (
+                    this.state.unknownPromptPresets.length ||
+                    this.state.promptReferences.some(({ promptId }) => promptId === id)
+                ) return;
+                this.setPromptRows(
+                    this.state.promptRows.filter((row) => row.id !== id),
+                    DEFAULT_SUMMARY_PROMPT_ID,
+                );
+            }
             canEdit() {
+                if (this.state.page === "prompts")
+                    return (
+                        this.active &&
+                        this.state.promptStatus === "ready" &&
+                        this.state.promptWritable &&
+                        !this.state.saving &&
+                        !this.state.conflicted
+                    );
                 return (
                     this.active &&
                     this.state.settingsStatus === "ready" &&
@@ -838,6 +976,8 @@ window.__ModuleLoader__.load({
                 this.presetPolicyGeneration++;
                 this.publish({
                     selectedPreset: id,
+                    presetPrompt: DEFAULT_SUMMARY_PROMPT_ID,
+                    basePresetPrompt: DEFAULT_SUMMARY_PROMPT_ID,
                     policyDraft: policy,
                     basePolicy: policy,
                     presetRevision: null,
@@ -849,7 +989,10 @@ window.__ModuleLoader__.load({
                     saved: false,
                     saveError: null,
                 });
-                if (id && state.presetStatus === "ready") void this.loadPresetPolicy(id);
+                if (id && state.presetStatus === "ready") {
+                    void this.loadPresetPolicy(id);
+                    void this.loadPromptCatalog();
+                }
                 return true;
             }
             edit(rows, rowKeys = this.state.rowKeys) {
@@ -942,7 +1085,9 @@ window.__ModuleLoader__.load({
                 this.publish({
                     policyDraft,
                     policyRowKeys,
-                    dirty: policyDraftDirty(policyDraft, this.state.basePolicy),
+                    dirty:
+                        this.state.presetPrompt !== this.state.basePresetPrompt ||
+                        policyDraftDirty(policyDraft, this.state.basePolicy),
                     saved: false,
                     saveError: null,
                 });
@@ -1072,6 +1217,14 @@ window.__ModuleLoader__.load({
             canSave() {
                 if (!this.canEdit() || !this.state.dirty) return false;
                 if (this.state.page === "home") return this.policyError() === null;
+                if (this.state.page === "prompts")
+                    return this.state.promptRows.every(
+                        ({ name, body }) =>
+                            name.trim() &&
+                            body.trim() &&
+                            name.length <= MAX_SUMMARY_PROMPT_NAME &&
+                            body.length <= MAX_SUMMARY_PROMPT_BODY,
+                    );
                 try {
                     summarySettingsRows(this.state.rows);
                 } catch {
@@ -1101,6 +1254,10 @@ window.__ModuleLoader__.load({
                     selectedPreset,
                     presetRevision,
                     policyDraft,
+                    presetPrompt,
+                    basePresetPrompt,
+                    promptRows,
+                    promptRevision,
                 } = this.state;
                 const policy = page === "home" ? policyDraftPayload(policyDraft) : null;
                 const operations = [
@@ -1114,12 +1271,36 @@ window.__ModuleLoader__.load({
                 ];
                 this.publish({ saving: true, saved: false, saveError: null });
                 try {
+                    if (page === "prompts") {
+                        ++this.promptGeneration;
+                        const response = await this.remote.foldContextSettings.saveSummaryPrompts(
+                            promptRows,
+                            promptRevision,
+                        );
+                        if (!this.active || generation !== this.saveGeneration) return false;
+                        const result = parsePromptCatalog(settingsValue(response));
+                        this.publish({
+                            promptStatus: "ready",
+                            promptRows: result.prompts,
+                            basePromptRows: result.prompts,
+                            promptRevision: result.revision,
+                            promptReferences: result.references,
+                            unknownPromptPresets: result.unknownPresets ?? [],
+                            promptWritable: result.writable === true,
+                            dirty: false,
+                            conflicted: false,
+                            saving: false,
+                            saved: true,
+                        });
+                        return true;
+                    }
                     if (page === "home" && selectedPreset) {
                         settingsValue(
                             await this.remote.foldContextSettings.savePresetPolicy(
                                 selectedPreset,
                                 policy,
                                 presetRevision,
+                                ...(presetPrompt === basePresetPrompt ? [] : [presetPrompt]),
                             ),
                         );
                         if (!this.active || generation !== this.saveGeneration) return false;
@@ -1172,12 +1353,11 @@ window.__ModuleLoader__.load({
                         });
                     return false;
                 } finally {
-                    if (
-                        this.active &&
-                        generation === this.saveGeneration &&
-                        this.settingsRefreshPending
-                    ) {
-                        await this.loadSettings();
+                    if (this.active && generation === this.saveGeneration) {
+                        await Promise.all([
+                            this.settingsRefreshPending ? this.loadSettings() : undefined,
+                            this.promptRefreshPending ? this.loadPromptCatalog() : undefined,
+                        ]);
                     }
                 }
             }
@@ -1191,6 +1371,10 @@ window.__ModuleLoader__.load({
 .fc-settings-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.fc-settings-row-actions{justify-content:flex-end;margin-top:12px}.fc-settings-priority{display:flex;gap:8px;align-items:center;margin-top:12px}.fc-settings-priority input{margin:0;accent-color:var(--dsw-alias-brand-primary)}.fc-settings-help{font-size:12px;color:var(--dsw-alias-label-secondary);margin-top:5px!important}.fc-settings-error{color:var(--dsw-alias-state-error-primary)}.fc-settings-warning{color:var(--dsw-alias-state-warn-primary)}@media(max-width:560px){.fc-settings-fields{grid-template-columns:minmax(0,1fr)}}`;
         function renderSummarySettings(controller, state, t, id) {
             const editable = controller.canEdit();
+            const showPromptStatus = state.page === "prompts" ||
+                (state.page === "home" && !!state.selectedPreset);
+            const retrySettings = state.page !== "prompts" && state.settingsStatus === "error";
+            const retryPrompts = showPromptStatus && state.promptStatus === "error";
             const errorText = (error) =>
                 [error?.key ? t(error.key) : "", text(error?.message)].filter(Boolean).join(": ");
             const message = (key, role = "status", detail = "") =>
@@ -1210,7 +1394,11 @@ window.__ModuleLoader__.load({
                     "aria-label": t("policySettingsTitle"),
                     "aria-busy": state.saving || state.settingsStatus === "loading",
                 },
-                h("style", null, `${summarySettingsCss}\n${policySettingsCss}`),
+                h(
+                    "style",
+                    null,
+                    `${summarySettingsCss}\n${policySettingsCss}\n${promptSettingsCss}`,
+                ),
                 h(
                     "div",
                     { className: "fc-settings-scroll" },
@@ -1221,28 +1409,32 @@ window.__ModuleLoader__.load({
                     state.page === "models"
                         ? h("p", { className: "fc-settings-note" }, t("summarySettingsEmpty"))
                         : null,
-                    state.settingsStatus === "loading" ? message("summarySettingsLoading") : null,
-                    state.settingsError
+                    state.page !== "prompts" && state.settingsStatus === "loading"
+                        ? message("summarySettingsLoading")
+                        : null,
+                    state.page !== "prompts" && state.settingsError
                         ? message(
                               "summarySettingsLoadFailed",
                               "alert",
                               errorText(state.settingsError),
                           )
                         : null,
-                    state.settingsStatus === "ready" && !state.writable
+                    state.page !== "prompts" && state.settingsStatus === "ready" && !state.writable
                         ? message("summarySettingsReadOnly")
                         : null,
-                    state.catalogStatus === "loading"
+                    state.page !== "prompts" && state.catalogStatus === "loading"
                         ? message("summarySettingsCatalogLoading")
                         : null,
-                    state.catalogError
+                    state.page !== "prompts" && state.catalogError
                         ? message(
                               "summarySettingsCatalogFailed",
                               "alert",
                               errorText(state.catalogError),
                           )
                         : null,
-                    state.catalogStatus === "ready" && state.failures.length
+                    state.page !== "prompts" &&
+                        state.catalogStatus === "ready" &&
+                        state.failures.length
                         ? h(
                               "div",
                               { role: "status", className: "fc-settings-warning" },
@@ -1585,6 +1777,21 @@ window.__ModuleLoader__.load({
                               }),
                           )
                         : null,
+                    state.page === "prompts" ? renderPromptTab(controller, state, t, id) : null,
+                    state.page === "prompts" && state.promptStatus === "loading"
+                        ? message("summarySettingsLoading")
+                        : null,
+                    state.page === "prompts" &&
+                        state.promptStatus === "ready" &&
+                        !state.promptWritable
+                        ? message("promptReadOnly")
+                        : null,
+                    showPromptStatus && state.promptError
+                        ? message("promptLoadFailed", "alert", errorText(state.promptError))
+                        : null,
+                    state.page === "home" && state.selectedPreset && controller.presetReadable()
+                        ? renderPromptPicker(controller, state, t, id)
+                        : null,
                     state.page === "home" && (!state.selectedPreset || controller.presetReadable())
                         ? renderPolicySettings(controller, state, t, id)
                         : null,
@@ -1603,7 +1810,9 @@ window.__ModuleLoader__.load({
                         ? message(
                               state.selectedPreset && state.page === "home"
                                   ? "settingsPresetSaved"
-                                  : "summarySettingsSavedAll",
+                                  : state.page === "prompts"
+                                    ? "promptSaved"
+                                    : "summarySettingsSavedAll",
                           )
                         : null,
                     state.page === "models"
@@ -1621,7 +1830,8 @@ window.__ModuleLoader__.load({
                               t("summarySettingsAdd"),
                           )
                         : null,
-                    state.page === "models" || state.catalogStatus === "error"
+                    state.page !== "prompts" &&
+                        (state.page === "models" || state.catalogStatus === "error")
                         ? h(
                               "button",
                               {
@@ -1632,13 +1842,15 @@ window.__ModuleLoader__.load({
                               t("summarySettingsRefreshCatalog"),
                           )
                         : null,
-                    state.settingsStatus === "error"
+                    retrySettings || retryPrompts
                         ? h(
                               "button",
                               {
                                   type: "button",
                                   disabled: state.saving,
-                                  onClick: () => controller.loadSettings(),
+                                  onClick: () => retrySettings
+                                      ? controller.loadSettings()
+                                      : controller.loadPromptCatalog(),
                               },
                               t("summarySettingsRetry"),
                           )
@@ -2527,11 +2739,32 @@ window.__ModuleLoader__.load({
                                                     "foldContextSettings/presetPolicy",
                                                     { args: { id } },
                                                 ),
-                                            savePresetPolicy: (id, policy, revision) =>
+                                            summaryPrompts: () =>
+                                                settingsCtx.connection.rpc.call(
+                                                    "/api",
+                                                    "foldContextSettings/summaryPrompts",
+                                                    { args: {} },
+                                                ),
+                                            saveSummaryPrompts: (prompts, revision) =>
+                                                settingsCtx.connection.rpc.call(
+                                                    "/api",
+                                                    "foldContextSettings/saveSummaryPrompts",
+                                                    { args: { prompts, revision } },
+                                                ),
+                                            savePresetPolicy: (id, policy, revision, promptId) =>
                                                 settingsCtx.connection.rpc.call(
                                                     "/api",
                                                     "foldContextSettings/savePresetPolicy",
-                                                    { args: { id, policy, revision } },
+                                                    {
+                                                        args: {
+                                                            id,
+                                                            policy,
+                                                            revision,
+                                                            ...(promptId === undefined
+                                                                ? {}
+                                                                : { promptId }),
+                                                        },
+                                                    },
                                                 ),
                                         },
                                     }),
@@ -2549,9 +2782,14 @@ window.__ModuleLoader__.load({
                                         if (
                                             ns === "fold-context-backend" ||
                                             text(ns).endsWith(":fold-context-backend")
-                                        )
+                                        ) {
                                             controller.loadSettings();
-                                        else controller.loadCatalog();
+                                            if (
+                                                controller.state.page === "prompts" ||
+                                                controller.state.selectedPreset
+                                            )
+                                                controller.loadPromptCatalog();
+                                        } else controller.loadCatalog();
                                     }),
                                 );
                                 dispose.push(

@@ -140,6 +140,7 @@ export async function loopFixture(root, options = {}) {
         compression: "none",
     });
     const compressionConfig = {
+        summaryPromptId: options.summaryPromptId,
         policy: {
             compaction: {
                 auto: options.auto ?? false,
@@ -157,6 +158,7 @@ export async function loopFixture(root, options = {}) {
     backend.apply(
         ctx,
         backend.Config({
+            summaryPrompts: options.summaryPrompts ?? [],
             summaryModels: options.summaryModels ?? [
                 { provider: "test", model: "summary-mock", preferWhenSessionMatches: true },
             ],

@@ -11,7 +11,7 @@ const candidate = (extra = {}) => ({
     prefixTokens: 1000,
     headerOverheadTokens: 2000,
     filterInputTokens: 4000,
-    stepsSinceSummary: 8,
+    summarySourceTokens: 4000,
     targetTokens: 14000,
     safetyTokens: 20000,
     markedIds: [],

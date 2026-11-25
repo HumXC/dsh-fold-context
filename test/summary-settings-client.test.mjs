@@ -82,6 +82,7 @@ function load(remote = {}, { served = true } = {}) {
         },
     };
     runInNewContext(source, {
+        crypto: globalThis.crypto,
         window: {
             __ModuleLoader__: {
                 load: (module) => {
@@ -1569,4 +1570,50 @@ test("YAML-protected presets display effective values and keep summary models ed
     assert.equal(f.controller.navigate("models"), true);
     f.controller.change(0, "useSessionAgent", true);
     assert.equal(await f.controller.save(), true);
+});
+
+test("Fold can copy the built-in prompt and replace a missing preset selection", async () => {
+    const f = fixture([], { presets: [{ id: "alpha" }] });
+    let catalog = { prompts: [], revision: "empty", references: [], writable: true };
+    f.remote.foldContextSettings.summaryPrompts = async () => ok(copy(catalog));
+    f.remote.foldContextSettings.saveSummaryPrompts = async (prompts, revision) => {
+        assert.equal(revision, catalog.revision);
+        catalog = { ...catalog, prompts: copy(prompts), revision: "saved" };
+        return ok(copy(catalog));
+    };
+    let promptId = "removed-prompt";
+    f.remote.foldContextSettings.presetPolicy = async () =>
+        ok({ policy: {}, revision: "preset", promptId });
+    f.remote.foldContextSettings.savePresetPolicy = async (id, _policy, revision, selected) => {
+        assert.equal(id, "alpha");
+        assert.equal(revision, "preset");
+        promptId = selected;
+        return ok({ saved: true });
+    };
+    const view = () => f.client.render(f.controller);
+    const control = (id) => nodes(view()).find((node) => node.props?.id === id);
+    await f.controller.start();
+    button(view(), "Prompts").props.onClick();
+    await settle();
+    const builtin = control("settings-prompt-body");
+    assert.equal(builtin.props.readOnly, true);
+    assert.equal(button(view(), "Delete"), undefined);
+    button(view(), "Copy as custom").props.onClick();
+    assert.equal(control("settings-prompt-body").props.value, builtin.props.value);
+    control("settings-prompt-name").props.onChange({ target: { value: "Release handoff" } });
+    assert.equal(await f.controller.save(), true);
+    const [prompt] = catalog.prompts;
+    assert.equal(prompt.name, "Release handoff");
+    catalog.references = [{ promptId: prompt.id, id: "beta", name: "Beta" }];
+    await f.controller.loadPromptCatalog();
+    assert.equal(button(view(), "Delete").props.disabled, true);
+    assert.match(visibleText(view()), /Used by Beta/);
+    assert.equal(f.controller.navigate("home"), true);
+    f.controller.selectPreset("alpha");
+    await settle();
+    assert.match(visibleText(view()), /Missing prompt removed-prompt/);
+    control("settings-summary-prompt").props.onChange({ target: { value: prompt.id } });
+    assert.equal(await f.controller.save(), true);
+    assert.equal(promptId, prompt.id);
+    assert.doesNotMatch(visibleText(view()), /Missing prompt/);
 });

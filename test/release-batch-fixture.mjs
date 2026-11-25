@@ -14,7 +14,7 @@ function permitAtCut(f, cut) {
             replacementTokens: item.afterTokens,
             suffixTokens: 0,
         })),
-        opportunity: "summary",
+        opportunity: "pressure",
         activeCompaction: state.activeStart !== null,
     });
     // This fixture tests the transaction committer independently of economic admission,

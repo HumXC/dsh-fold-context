@@ -5,6 +5,7 @@ import { createAssistantMessage, LlmError } from "@deepseek-ai/dsh-llm";
 import { Config, apply } from "../lib/backend.js";
 import { resolveSummaryModels, summaryCandidates } from "../lib/domain/summary-models.js";
 import { fixture } from "./fixture.mjs";
+import { DEFAULT_SUMMARY_PROMPT } from "../lib/domain/summary-prompts.js";
 
 const route = { provider: "test", model: "fixture" };
 const model = (name, extra = {}) => ({ provider: "test", model: name, ...extra });
@@ -120,7 +121,7 @@ test("matching and nonmatching summaries use independent projected requests with
             );
             assert.ok(
                 !dialogue.some((event) =>
-                    JSON.stringify(event.data).includes("Create a concise checkpoint"),
+                    JSON.stringify(event.data).includes(DEFAULT_SUMMARY_PROMPT.split("\n")[0]),
                 ),
             );
             assert.equal(
@@ -150,7 +151,17 @@ test("a disabled match priority respects list order and explicit summary effort"
 });
 
 test("terminal provider failure discards partial output and commits only the next candidate", async (t) => {
-    const f = await fixture({ summaryModels: [model("first"), model("second")] });
+    const original = {
+        id: "selected",
+        name: "Selected",
+        body: "Carry forward the deployment state.",
+    };
+    const profileSettings = { summaryPrompts: [original] };
+    const f = await fixture({
+        summaryModels: [model("first"), model("second")],
+        profileSettings,
+        summaryPromptId: original.id,
+    });
     t.after(f.close);
     const stream = f.llm.stream;
     f.llm.stream = async function* (input) {
@@ -159,6 +170,9 @@ test("terminal provider failure discards partial output and commits only the nex
             return;
         }
         f.calls.push(input);
+        profileSettings.summaryPrompts = [
+            { ...original, body: "Use this body for the next compression." },
+        ];
         yield { type: "block-start", index: 0, blockType: "text" };
         yield { type: "block-end", index: 0, block: { type: "text", text: "UNCOMMITTED_PARTIAL" } };
         yield {
@@ -172,6 +186,11 @@ test("terminal provider failure discards partial output and commits only the nex
         f.calls.map((request) => request.model),
         ["first", "second"],
     );
+    for (const request of f.calls) {
+        const instruction = request.messages.at(-1).content[0].text;
+        assert.ok(instruction.startsWith(original.body));
+        assert.match(instruction, /Output only the checkpoint text/);
+    }
     const summaries = f.session
         .snapshotEvents()
         .filter((event) => event.type === "compaction/summary");
@@ -179,6 +198,17 @@ test("terminal provider failure discards partial output and commits only the nex
     assert.equal(summaries[0].data.model, "second");
     assert.ok(!JSON.stringify(summaries[0]).includes("UNCOMMITTED_PARTIAL"));
     assert.equal(summaries[0].seq, result.summarySeq);
+    f.llm.stream = stream;
+    evidence(f);
+    await compact(f);
+    assert.match(
+        f.calls.at(-1).messages.at(-1).content[0].text,
+        /^Use this body for the next compression/,
+    );
+    profileSettings.summaryPrompts = [];
+    evidence(f);
+    await compact(f);
+    assert.ok(f.calls.at(-1).messages.at(-1).content[0].text.startsWith(DEFAULT_SUMMARY_PROMPT));
 });
 
 test("an unavailable route and provider-confirmed context overflow advance to a usable candidate", async (t) => {
