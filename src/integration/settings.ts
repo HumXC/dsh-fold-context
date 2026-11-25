@@ -1,11 +1,21 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { Context, Volatile } from "@deepseek-ai/cordis";
 import { Remote, TypertRemoteService } from "@deepseek-ai/dsh-typert-protocol";
 import { resolveSummaryModels, type SummaryModel } from "../domain/summary-models.js";
 import { normalizePolicyOverrides, type PolicyOverrides } from "../domain/settings-catalog.js";
 import { canEditPresetYaml } from "./preset-yaml.js";
+import {
+    changeCompression,
+    changeRow,
+    foldModule,
+    presetCompression,
+    record,
+    staticDisabled,
+    type CompressionMode,
+    type PresetRow as RecordValue,
+} from "./preset-compression.js";
 
-type RecordValue = Record<string, unknown>;
 interface ConfigEntry {
     readonly disabled: boolean;
     options: { id: string; name: string; config?: RecordValue };
@@ -24,60 +34,53 @@ declare module "@deepseek-ai/cordis" {
     }
 }
 
-function record(value: unknown): value is RecordValue {
-    return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 const presetModule = "@deepseek-ai/dsh-agent-preset";
-const engineModule = "dsh-fold-context";
 
 function foldRows(plugins: unknown, path: number[] = []): { row: RecordValue; path: number[] }[] {
     if (!Array.isArray(plugins)) return [];
     return plugins.flatMap((row, index) => {
-        if (!record(row)) return [];
-        const { disabled } = row;
-        // Keep conditionally mounted entries in the native profile editor.
-        if (disabled != null && disabled !== false) return [];
+        if (!record(row) || staticDisabled(row) !== false) return [];
         const childPath = [...path, index];
-        if (row.name === engineModule) return [{ row, path: childPath }];
-        if (row.group === true) return foldRows(row.config, childPath);
-        return [];
+        if (row.name === foldModule) return [{ row, path: childPath }];
+        return row.group === true ? foldRows(row.config, childPath) : [];
     });
 }
 
 function presetTarget(entry: ConfigEntry, config: RecordValue, id: string) {
-    if (config.id !== id) return null;
-    const matches = foldRows(config.plugins);
-    if (matches.length !== 1) return null;
-    const { row, path } = matches[0]!;
-    // Expressions and malformed policies belong in the native profile editor.
-    if (row.config !== undefined && (!record(row.config) || Object.hasOwn(row.config, "__jsExpr")))
+    if (config.id !== id || !Array.isArray(config.plugins)) return null;
+    // The entire composition determines whether adding or switching providers is safe.
+    let revision: string;
+    try {
+        revision = createHash("sha256")
+            .update(JSON.stringify([entry.options.id, config]))
+            .digest("hex");
+    } catch {
+        return null;
+    }
+    const plugins = config.plugins as unknown[];
+    const compression = presetCompression(plugins);
+    const matches = compression ? [] : foldRows(plugins);
+    if (!compression && matches.length !== 1) return null;
+    const row = compression ? compression.fold : matches[0]?.row;
+    if (row?.config !== undefined && (!record(row.config) || Object.hasOwn(row.config, "__jsExpr")))
         return null;
     let policy: PolicyOverrides;
     try {
         policy = normalizePolicyOverrides(
-            (row.config as RecordValue | undefined)?.policy ?? undefined,
+            (row?.config as RecordValue | undefined)?.policy ?? undefined,
         );
     } catch {
         return null;
     }
-    const revision = createHash("sha256")
-        .update(JSON.stringify([entry.options.id, path, row.id, policy]))
-        .digest("hex");
-    return { path, policy, revision };
+    return { plugins, compression, policy, revision, path: matches[0]?.path };
 }
 
-function replacePolicy(plugins: unknown[], [index, ...rest]: number[], policy: PolicyOverrides) {
-    const next = [...plugins];
-    const row = next[index!] as RecordValue;
-    next[index!] = {
-        ...row,
-        config: rest.length
-            ? replacePolicy(row.config as unknown[], rest, policy)
-            : { ...(row.config as RecordValue | undefined), policy },
-    };
-    return next;
-}
+type PresetPolicySnapshot = {
+    policy: PolicyOverrides;
+    revision: string;
+    compression: { mode: CompressionMode; modes: CompressionMode[]; hasFold: boolean } | null;
+    yamlReadOnly?: true;
+};
 
 /** Profile-level Fold configuration shared by preset-scoped engines. */
 export class FoldContextSettings extends TypertRemoteService {
@@ -111,18 +114,25 @@ export class FoldContextSettings extends TypertRemoteService {
     }
 
     @Remote("presetPolicy")
-    presetPolicy(
-        id: string,
-    ): { policy: PolicyOverrides; revision: string; yamlReadOnly?: true } | null {
+    presetPolicy(id: string): PresetPolicySnapshot | null {
         const editor = this.ctx.get("configEditor");
         const entry = editor && this.declaration(editor, id);
         if (!editor || !entry) return null;
         const target = presetTarget(entry, entry.options.config ?? {}, id);
         if (!target) return null;
-        const { policy, revision } = target;
-        return canEditPresetYaml(editor.documentPath, entry.options.id)
-            ? { policy, revision }
-            : { policy, revision, yamlReadOnly: true };
+        const { policy, revision, compression } = target;
+        return {
+            policy,
+            revision,
+            compression: compression && {
+                mode: compression.mode,
+                modes: compression.modes,
+                hasFold: compression.fold !== undefined,
+            },
+            ...(!canEditPresetYaml(editor.documentPath, entry.options.id) && {
+                yamlReadOnly: true,
+            }),
+        };
     }
 
     @Remote("savePresetPolicy")
@@ -130,6 +140,7 @@ export class FoldContextSettings extends TypertRemoteService {
         id: string,
         policy: PolicyOverrides,
         revision: string,
+        mode?: CompressionMode,
     ): Promise<{ saved: true }> {
         const editor = this.ctx.get("configEditor");
         const entry = editor && this.declaration(editor, id);
@@ -147,10 +158,30 @@ export class FoldContextSettings extends TypertRemoteService {
                 throw new Error(
                     "This preset must be edited in the profile YAML to preserve its YAML references.",
                 );
-            return {
-                ...current,
-                plugins: replacePolicy(current.plugins as unknown[], target.path, next),
-            };
+            const { compression } = target;
+            let { plugins } = target;
+            if (mode !== undefined) {
+                if (!compression?.modes.includes(mode))
+                    throw new Error(
+                        "This preset's compression configuration must be edited in the profile YAML.",
+                    );
+                plugins = changeCompression(plugins, compression, mode);
+            }
+            if (!isDeepStrictEqual(next, target.policy)) {
+                const planned = compression && presetCompression(plugins);
+                const index =
+                    planned?.group && (planned.group.row.config as unknown[]).indexOf(planned.fold);
+                const path =
+                    planned?.group && index !== undefined && index >= 0
+                        ? [...planned.group.path, index]
+                        : target.path;
+                if (!path) throw new Error("Enable Fold compression before saving its policy.");
+                plugins = changeRow(plugins, path, (row) => ({
+                    ...row,
+                    config: { ...(row.config as RecordValue | undefined), policy: next },
+                }));
+            }
+            return { ...current, plugins };
         });
         return { saved: true };
     }
