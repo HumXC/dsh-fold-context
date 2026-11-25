@@ -570,8 +570,6 @@ window.__ModuleLoader__.load({
                     presetError: null,
                     presetRevision: null,
                     presetYamlReadOnly: false,
-                    presetCompression: undefined,
-                    compressionDraft: undefined,
                     baseStatus: "idle",
                     settingsStatus: "loading",
                     catalogStatus: "loading",
@@ -705,7 +703,6 @@ window.__ModuleLoader__.load({
                         ),
                         rowKeys: rows.map(() => ++this.keySequence),
                         dirty: false,
-                        compressionDraft: state.presetCompression?.mode,
                         conflicted: false,
                         saveError: null,
                         saved: !discard && state.saved,
@@ -763,7 +760,6 @@ window.__ModuleLoader__.load({
                         return;
                     }
                     const presetYamlReadOnly = result.yamlReadOnly === true;
-                    const presetCompression = result.compression;
                     if (this.state.page === "home" && this.state.dirty) {
                         this.publish({
                             baseStatus: "ready",
@@ -779,8 +775,6 @@ window.__ModuleLoader__.load({
                         presetRevision: result.revision,
                         baseStatus: "ready",
                         presetYamlReadOnly,
-                        presetCompression,
-                        compressionDraft: presetCompression?.mode,
                         policyDraft: policy,
                         basePolicy: policy,
                         policyRowKeys: (policy.compaction.modelPolicies ?? []).map(
@@ -794,38 +788,6 @@ window.__ModuleLoader__.load({
             }
             presetReadable() {
                 return this.state.baseStatus === "ready" && !!this.state.presetRevision;
-            }
-            policyVisible() {
-                const state = this.state;
-                return (
-                    !state.selectedPreset ||
-                    (this.presetReadable() &&
-                        (!state.presetCompression ||
-                            state.compressionDraft === "fold" ||
-                            policyDraftDirty(state.policyDraft, state.basePolicy)))
-                );
-            }
-            changeCompression(mode) {
-                const state = this.state;
-                if (
-                    state.page !== "home" ||
-                    !state.selectedPreset ||
-                    !this.canEdit() ||
-                    !state.presetCompression?.modes.includes(mode)
-                )
-                    return;
-                const discardNewFoldPolicy = mode !== "fold" && !state.presetCompression.hasFold;
-                const policyDraft = discardNewFoldPolicy ? state.basePolicy : state.policyDraft;
-                this.publish({
-                    compressionDraft: mode,
-                    policyDraft,
-                    policyRowKeys: discardNewFoldPolicy ? [] : state.policyRowKeys,
-                    dirty:
-                        mode !== state.presetCompression.mode ||
-                        policyDraftDirty(policyDraft, state.basePolicy),
-                    saved: false,
-                    saveError: null,
-                });
             }
             async reload() {
                 await this.loadSettings(true);
@@ -880,8 +842,6 @@ window.__ModuleLoader__.load({
                     basePolicy: policy,
                     presetRevision: null,
                     presetYamlReadOnly: false,
-                    presetCompression: undefined,
-                    compressionDraft: undefined,
                     baseStatus: "idle",
                     policyRowKeys: (policy?.compaction.modelPolicies ?? []).map(
                         () => ++this.keySequence,
@@ -978,13 +938,11 @@ window.__ModuleLoader__.load({
                 this.edit(this.state.rows.map((old, i) => (i === index ? row : old)));
             }
             editPolicies(policyDraft, policyRowKeys = this.state.policyRowKeys) {
-                if (!this.canEdit() || this.state.page !== "home" || !this.policyVisible()) return;
+                if (!this.canEdit() || this.state.page !== "home") return;
                 this.publish({
                     policyDraft,
                     policyRowKeys,
-                    dirty:
-                        policyDraftDirty(policyDraft, this.state.basePolicy) ||
-                        this.state.compressionDraft !== this.state.presetCompression?.mode,
+                    dirty: policyDraftDirty(policyDraft, this.state.basePolicy),
                     saved: false,
                     saveError: null,
                 });
@@ -1143,8 +1101,6 @@ window.__ModuleLoader__.load({
                     selectedPreset,
                     presetRevision,
                     policyDraft,
-                    presetCompression,
-                    compressionDraft,
                 } = this.state;
                 const policy = page === "home" ? policyDraftPayload(policyDraft) : null;
                 const operations = [
@@ -1164,9 +1120,6 @@ window.__ModuleLoader__.load({
                                 selectedPreset,
                                 policy,
                                 presetRevision,
-                                ...(compressionDraft !== presetCompression?.mode
-                                    ? [compressionDraft]
-                                    : []),
                             ),
                         );
                         if (!this.active || generation !== this.saveGeneration) return false;
@@ -1632,7 +1585,7 @@ window.__ModuleLoader__.load({
                               }),
                           )
                         : null,
-                    state.page === "home" && controller.policyVisible()
+                    state.page === "home" && (!state.selectedPreset || controller.presetReadable())
                         ? renderPolicySettings(controller, state, t, id)
                         : null,
                 ),

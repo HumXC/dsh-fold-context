@@ -167,7 +167,6 @@ function fixture(rows = [], options = {}) {
     let entry = descriptor(copy(rows), options.revision ?? 7, options.ns ?? "fold-context-backend");
     if (options.policies !== undefined) entry.value.policy = copy(options.policies);
     const presetPolicies = copy(options.presetPolicies ?? {});
-    const presetCompression = copy(options.presetCompression ?? {});
     const presetCalls = [];
     let presetRevision = 1;
     let directory = copy(options.catalog ?? catalog);
@@ -192,20 +191,12 @@ function fixture(rows = [], options = {}) {
             presetPolicy: async (id) =>
                 ok(
                     presetPolicies[id]
-                        ? {
-                              policy: presetPolicies[id],
-                              revision: String(presetRevision),
-                              compression: presetCompression[id],
-                          }
+                        ? { policy: presetPolicies[id], revision: String(presetRevision) }
                         : null,
                 ),
-            savePresetPolicy: async (id, policy, revision, mode) => {
+            savePresetPolicy: async (id, policy, revision) => {
                 assert.equal(revision, String(presetRevision));
-                presetCalls.push(copy({ id, policy, revision, ...(mode && { mode }) }));
-                if (mode) {
-                    presetCompression[id].mode = mode;
-                    if (mode === "fold") presetCompression[id].hasFold = true;
-                }
+                presetCalls.push(copy({ id, policy, revision }));
                 presetPolicies[id] = copy(policy);
                 presetRevision++;
                 return ok();
@@ -230,49 +221,6 @@ function fixture(rows = [], options = {}) {
         presetPolicies,
     };
 }
-
-test("preset compression and its Fold policy save together through the settings page", async () => {
-    const f = fixture([], {
-        presets: [{ id: "alpha", name: "Alpha" }],
-        presetPolicies: { alpha: {} },
-        presetCompression: {
-            alpha: { mode: "off", modes: ["off", "fold", "basic"], hasFold: false },
-        },
-    });
-    await f.controller.start();
-    f.controller.selectPreset("alpha");
-    await settle();
-    const view = () => f.client.render(f.controller);
-    const compression = () =>
-        nodes(view()).find(
-            (node) => node.type === "select" && node.props.id?.endsWith("-compression"),
-        );
-    const choose = (mode) => compression().props.onChange({ target: { value: mode } });
-    assert.equal(compression().props.value, "off");
-    assert.match(visibleText(view()), /Preset compression.*Off.*Fold.*DSH Basic/s);
-    assert.equal(f.controller.policyVisible(), false);
-    choose("fold");
-    assert.equal(f.controller.policyVisible(), true);
-    assert.equal(f.controller.navigate("models"), false);
-    f.controller.changePolicy("compaction", "targetTokens", "170000");
-    choose("off");
-    assert.equal(f.controller.policyVisible(), false);
-    assert.equal(f.controller.state.dirty, false);
-    choose("fold");
-    assert.equal(f.controller.state.policyDraft.compaction.targetTokens, undefined);
-    f.controller.changePolicy("compaction", "targetTokens", "170000");
-    assert.equal(await f.controller.save(), true);
-    assert.equal(f.presetCalls[0].mode, "fold");
-    assert.equal(f.presetCalls[0].policy.compaction.targetTokens, 170000);
-    choose("off");
-    assert.equal(await f.controller.save(), true);
-    assert.equal(compression().props.value, "off");
-    assert.equal(f.presetCalls[1].mode, "off");
-    assert.deepEqual(f.calls, []);
-    choose("basic");
-    choose("off");
-    assert.equal(f.controller.state.dirty, false);
-});
 function applyOperations(value, ops) {
     const updated = copy(value);
     for (const { op, path, value: next } of ops) {

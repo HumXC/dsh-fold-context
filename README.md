@@ -33,9 +33,9 @@ dsh plugin --profile web add github:HumXC/dsh-fold-context
 
 ### 2. 在 Agent 预设中启用压缩引擎
 
-打开 **插件 → dsh-fold-context → 配置 → 运行策略**，选择会话所用的 Agent 预设。在 **预设压缩** 中选择 **Fold**，然后保存。选择 **关闭** 会停用整个压缩组，包括组内的 `/compact` 命令和工具结果裁剪。已有 DSH 基础压缩声明的预设也可以切回 **DSH 基础压缩**，各引擎的设置会保留。
+在会话所用预设的 `config.plugins` 中找到 `id: compaction` 组，将 `@deepseek-ai/dsh-compaction-basic` 替换为 `dsh-fold-context`。启用该组并保留 `compaction: true`、`toolResultPruner: true` 的隔离设置及原有的其他插件。每个 compaction scope 只挂载一个压缩引擎。使用 `/compact` 时保留 `command-compact`。完整结构见[预设片段](<examples/compaction-group.fragment.yml>)。
 
-自定义压缩组、条件表达式或跨配置 YAML 引用可能需要通过 **通用设置 → 打开配置文件** 编辑。可参照[预设片段](<examples/compaction-group.fragment.yml>)。每个 compaction scope 只挂载一个压缩引擎。
+使用内置预设时，可用 `dsh --profile web --dump-config` 导出当前组成。找到实际使用的预设条目（例如 `preset-standard`），将完整条目复制到 profile 补丁，再调整目标组。默认补丁路径为 `~/.dsh/profiles/web/cordis.patch.yml`。设置 `DSH_HOME` 时，使用该目录下的 `profiles/web/cordis.patch.yml`。已有同 ID 的覆盖时，直接编辑现有条目。覆盖预设会替换整个 `config`，因此需保留原有字段、其他插件和 `!!js` 表达式。
 
 ### 3. 验证生效
 
@@ -141,7 +141,7 @@ Web 消息流区分“标记释放”和“已释放上下文”。实际释放�
 
 ## 配置
 
-打开 **插件 → dsh-fold-context → 配置**。在 **运行策略** 中选择 **通用配置**，编辑当前 profile 的 Fold 后端配置。选择具名 Agent 预设，在 **预设压缩** 中启用 Fold 后可以配置它的预设策略。压缩模式和策略一起保存。
+打开 **插件 → dsh-fold-context → 配置**。在 **运行策略** 中选择 **通用配置**，编辑当前 profile 的 Fold 后端配置。选择具名 Agent 预设后，保存会更新该预设声明里 Fold 压缩引擎的 `policy`。先在预设中挂载 Fold 压缩引擎，再编辑它的策略。
 
 若保存会改动跨配置节点的 YAML 引用，Fold 设置页会将该预设显示为只读。可通过 **通用设置 → 打开配置文件** 编辑，并保留原有锚点和别名。
 

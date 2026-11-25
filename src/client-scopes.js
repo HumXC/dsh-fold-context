@@ -12,14 +12,6 @@ Object.assign(en, {
         "The preset configuration could not be read. Effective values are unavailable.",
     settingsYamlReadOnly:
         "To preserve YAML references, edit this preset using General Settings → Open configuration file.",
-    settingsCompression: "Preset compression",
-    settingsCompressionOff: "Off",
-    settingsCompressionFold: "Fold",
-    settingsCompressionBasic: "DSH Basic",
-    settingsCompressionHelp:
-        "Applies to new sessions after saving. Off also disables the group’s /compact command and tool-result pruning, if present.",
-    settingsCompressionCustom:
-        "Manage this preset’s compression in General Settings → Open configuration file.",
     settingsDiscovery: "Preset discovery unavailable",
     settingsRefresh: "Refresh presets",
     settingsDiscovering: "Loading presets…",
@@ -40,13 +32,6 @@ Object.assign(zh, {
     settingsUnknown: "不可用",
     settingsUnavailable: "无法读取该预设的配置，不能确定实际生效值。",
     settingsYamlReadOnly: "为保留 YAML 引用，请通过「通用设置 → 打开配置文件」编辑此预设。",
-    settingsCompression: "预设压缩",
-    settingsCompressionOff: "关闭",
-    settingsCompressionFold: "Fold",
-    settingsCompressionBasic: "DSH 基础压缩",
-    settingsCompressionHelp:
-        "保存后对新会话生效。关闭也会停用该组内的 /compact 命令和工具结果裁剪（如有）。",
-    settingsCompressionCustom: "请通过「通用设置 → 打开配置文件」管理此预设的压缩配置。",
     settingsDiscovery: "无法发现预设",
     settingsRefresh: "刷新预设",
     settingsDiscovering: "正在读取预设…",
@@ -165,44 +150,6 @@ function renderSettingsNavigation(controller, state, t, id) {
                       : state.selectedPreset && state.presetYamlReadOnly
                         ? h("p", { role: "status" }, t("settingsYamlReadOnly"))
                         : null,
-                  state.selectedPreset && controller.presetReadable()
-                      ? renderPresetCompression(controller, state, t, id)
-                      : null,
               ),
-    );
-}
-
-function renderPresetCompression(controller, state, t, id) {
-    const compression = state.presetCompression;
-    if (compression === undefined) return null;
-    if (!compression) return h("p", { role: "status" }, t("settingsCompressionCustom"));
-    const controlId = `${id}-compression`;
-    const labels = {
-        off: "settingsCompressionOff",
-        fold: "settingsCompressionFold",
-        basic: "settingsCompressionBasic",
-    };
-    return h(
-        "div",
-        { className: "fc-settings-field" },
-        h("label", { htmlFor: controlId }, t("settingsCompression")),
-        h(
-            "select",
-            {
-                id: controlId,
-                value: state.compressionDraft,
-                disabled: !controller.canEdit(),
-                "aria-describedby": `${controlId}-help`,
-                onChange: (event) => controller.changeCompression(event.target.value),
-            },
-            ...compression.modes.map((mode) =>
-                h("option", { key: mode, value: mode }, t(labels[mode])),
-            ),
-        ),
-        h(
-            "p",
-            { id: `${controlId}-help`, className: "fc-settings-help" },
-            t("settingsCompressionHelp"),
-        ),
     );
 }
