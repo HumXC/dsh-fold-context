@@ -18,7 +18,7 @@ const defaults = () => ({
     reminders: resolveReminderPolicy(),
 });
 
-test("the catalog has four groups and ten fields; omitted overrides inherit without materializing defaults", () => {
+test("the catalog has four groups and eight fields; omitted overrides inherit without materializing defaults", () => {
     const original = defaults();
     const overrides = normalizePolicyOverrides();
     assert.deepEqual(POLICY_GROUPS.map((group) => group.key).sort(), [
@@ -29,7 +29,7 @@ test("the catalog has four groups and ten fields; omitted overrides inherit with
     ]);
     assert.equal(
         POLICY_GROUPS.reduce((count, group) => count + group.fields.length, 0),
-        10,
+        8,
     );
     for (const group of POLICY_GROUPS) {
         assert.deepEqual(overrides[group.key], {});
@@ -79,6 +79,23 @@ test("field overrides preserve preset siblings, false and zero; empty model arra
     );
 });
 
+test("preset model fields inherit updated common rules on the same and other routes", () => {
+    const common = normalizePolicyOverrides({ compaction: { modelPolicies: [
+        { provider: "p", model: "a", targetTokens: 17000, cacheReadRatio: 0.2 },
+        { provider: "p", model: "b", cacheReadRatio: 0.3 },
+    ] } });
+    const preset = normalizePolicyOverrides({ compaction: { modelPolicies: [
+        { provider: "p", model: "a", cacheReadRatio: 0 },
+    ] } });
+    common.compaction.modelPolicies[0].targetTokens = 18000;
+    common.compaction.modelPolicies[1].cacheReadRatio = 0.6;
+    assert.deepEqual(mergePolicy(common, preset).compaction.modelPolicies, [
+        { provider: "p", model: "a", targetTokens: 18000, cacheReadRatio: 0 },
+        { provider: "p", model: "b", cacheReadRatio: 0.6 },
+    ]);
+    assert.deepEqual(preset.compaction.modelPolicies, [{ provider: "p", model: "a", cacheReadRatio: 0 }]);
+});
+
 test("profile Config preserves summary models and validates clean field overrides before persistence", async (t) => {
     const ctx = new Context();
     t.after(() => ctx.fiber.dispose());
@@ -110,6 +127,8 @@ test("legacy root fields, wrappers and removed settings fail without migration o
         { compaction: { enabled: true, values: {} } },
         { compaction: { thresholdRatio: 0.8 } },
         { scheduling: { paybackTurns: 24 } },
+        { scheduling: { summaryInputRatio: 0.2 } },
+        { scheduling: { summaryOutputRatio: { invalid: true } } },
         { scheduling: { releaseMaxWaitSteps: 16 } },
         { scheduling: { cacheTtlMs: 0 } },
         { scheduling: { immediateReleaseSuffixTokens: 4000 } },

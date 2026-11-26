@@ -872,10 +872,6 @@ for (const feedback of ["pure", "text", "field", "nested", "duplicate", "scope"]
             const { f } = await isolated(t, {
                 summaryModels: [{ ...MATCHING[0], useSessionAgent: false }],
                 compaction: { targetTokens: 2048, cacheReadRatio: 1 },
-                scheduling: {
-                    summaryInputRatio: 0.01,
-                    summaryOutputRatio: 0.01,
-                },
                 tools: { probe: () => "Original investigated evidence. ".repeat(900) },
                 responses: [
                     call("probe"),

@@ -31,7 +31,7 @@ for (const scheduling of [null, {}]) {
 test("compaction cache ratio is authoritative when mounting the scheduling engine", async (t) => {
     const f = await fixture({
         compaction: { cacheReadRatio: 0.35, targetTokens: 17000 },
-        scheduling: { summaryInputRatio: 0.2, summaryOutputRatio: 2, releasePreference: 75 },
+        scheduling: { releasePreference: 75 },
     });
     t.after(f.close);
     f.session.append("turn/start", { turn: 1 });
@@ -40,8 +40,7 @@ test("compaction cache ratio is authoritative when mounting the scheduling engin
     f.appendUser("Protected current task. ".repeat(1200));
     const status = await f.engine.schedulingStatus(f.agent);
     assert.equal(status.plan.effectiveCacheReadRatio, 0.35);
-    assert.equal(f.engine.schedulingPolicy.summaryInputRatio, 0.2);
-    assert.equal(f.engine.schedulingPolicy.summaryOutputRatio, 2);
+    assert.deepEqual(status.policy, { cacheReadRatio: 0.35, releasePreference: 75 });
     assert.equal(status.releaseBatch.releasePreference, 75);
 });
 

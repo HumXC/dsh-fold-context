@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { estimateSessionInputChange } from "./session-input-cost.js";
 
 export const reminderPolicySchema = z.object({ enabled: z.boolean().default(true) }).strict();
 export type ReminderPolicy = z.infer<typeof reminderPolicySchema>;
@@ -15,8 +16,8 @@ export interface ReminderCandidate {
     readonly tokens: number;
     readonly ageSteps: number;
     readonly seq: number;
-    /** Retained suffix potentially invalidated by this replacement; omit when unknown. */
-    readonly suffixTokens?: number;
+    /** Cache hits lost by the same replacement used by release preflight. */
+    readonly lostCacheHitTokens?: number;
 }
 /** Fixed-size durable state; proposals are persisted only when admitted. */
 export interface ReminderState {
@@ -126,19 +127,20 @@ export function planReleaseReminder(
         checkCount(candidate.tokens, "candidate.tokens");
         checkCount(candidate.ageSteps, "candidate.ageSteps");
         checkCount(candidate.seq, "candidate.seq");
-        if (candidate.suffixTokens !== undefined)
-            checkCount(candidate.suffixTokens, "candidate.suffixTokens");
+        if (candidate.lostCacheHitTokens !== undefined)
+            checkCount(candidate.lostCacheHitTokens, "candidate.lostCacheHitTokens");
         if (!candidate.id || ids.has(candidate.id))
             throw new RangeError("ready candidate IDs must be nonempty and unique");
         ids.add(candidate.id);
         candidateTokens += candidate.tokens;
         checkCount(candidateTokens, "candidateTokens");
     }
-    // Unknown suffix cost is not evidence that replacement would be free.
+    // Unknown cache impact is not evidence that replacement would be free.
     const benefit = (candidate: ReminderCandidate) =>
-        candidate.suffixTokens === undefined
+        candidate.lostCacheHitTokens === undefined
             ? 0
-            : ratio * candidate.tokens - (1 - ratio) * candidate.suffixTokens;
+            : estimateSessionInputChange(candidate.tokens, candidate.lostCacheHitTokens, ratio)
+                  .firstRequestSaving;
     ready.sort(
         (left, right) =>
             benefit(right) - benefit(left) ||

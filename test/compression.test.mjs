@@ -12,7 +12,6 @@ const longText = (label) => `${label} `.repeat(1500);
 const signal = () => new AbortController().signal;
 const smallCheckpoint = {
     compaction: { targetTokens: 2048, cacheReadRatio: 1 },
-    scheduling: { summaryInputRatio: 0.01, summaryOutputRatio: 0.01 },
 };
 
 test("v8 queued release settles in a manual checkpoint transaction and remains replayable", async (t) => {

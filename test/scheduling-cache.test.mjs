@@ -43,10 +43,11 @@ for (const [cacheReadTokens, cacheState, ratio, basis] of [
         assert.equal(status.plan.cacheState, cacheState);
         assert.equal(status.plan.effectiveCacheReadRatio, ratio);
         assert.equal(status.diagnostic.economics.cacheBasis, basis);
-        assert.ok(
-            status.plan.initialRebuildPenalty > 0,
-            "a historical cache miss grants no current rebuild credit",
-        );
+        assert.equal(status.plan.inputCost.lostCacheHitTokens > 0, cacheState === "unknown");
+        if (cacheState !== "unknown") {
+            assert.equal(status.plan.initialRebuildPenalty, 0);
+            assert.equal(status.plan.inputCost.firstRequestSaving, status.plan.netSavingTokens);
+        }
         assert.equal(f.calls.length, 0);
     });
 }

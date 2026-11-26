@@ -44,7 +44,6 @@ import { commitInlineReleases, estimateInlineReleases } from "./inline-release.j
 import { releaseControlProjection, RELEASE_CLEANUP_SOURCE } from "../domain/release-controls.js";
 import { SESSION_SUMMARY_CLEANUP_SOURCE } from "../domain/session-summary-controls.js";
 import { registerReleaseControlCleanup } from "./release-control.js";
-import { canReleaseInline } from "../domain/release.js";
 import { hasSummaryBusinessEvidence, isSummaryControlNotice } from "../domain/summary-evidence.js";
 import { createPressureProjection, planningPressure } from "../domain/pressure.js";
 import { RELEASE_TARGET_KEY } from "../domain/release-report.js";
@@ -66,6 +65,8 @@ import { selectedExclusions } from "../domain/exclusion.js";
 import { projectSummaryInput } from "../domain/summary-projection.js";
 import {
     planReleaseBatch,
+    releaseCacheImpact,
+    type ReleaseCandidate,
     planScheduledCompaction,
     type ReleaseBatchPlan,
     type ReleaseOpportunity,
@@ -429,8 +430,48 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         return {
             routeSignature: JSON.stringify([routed.provider, routed.model]),
             usageRouteSignature: JSON.stringify([source.provider, source.model]),
-            cacheReadTokens: event.data.usage.cacheReadTokens ?? 0,
+            cacheReadTokens: event.data.usage.cacheReadTokens,
+            // The counters are disjoint. Both contribute to the next request's warm prefix.
+            cachedPrefixTokens:
+                event.data.usage.cacheReadTokens === undefined &&
+                event.data.usage.cacheWriteTokens === undefined
+                    ? undefined
+                    : (event.data.usage.cacheReadTokens ?? 0) +
+                      (event.data.usage.cacheWriteTokens ?? 0),
         };
+    }
+    private cacheHitEstimates(session: Session, cut: SessionCut, rebuildStartSeq: number | null) {
+        const cache = this.cacheEvidence(session, cut);
+        const measurement = this.measurement(session);
+        const usageSeq = measurement.usageSeq;
+        if (
+            cache === null ||
+            cache.cachedPrefixTokens === undefined ||
+            cache.routeSignature !== cache.usageRouteSignature ||
+            usageSeq === null
+        ) return undefined;
+        // An older usage sample cannot price newly submitted (or restored) tool results.
+        if (
+            measurement.nodes.some(
+                ({ seq }) =>
+                    seq > usageSeq &&
+                    cut.events.get(seq)?.type === "tool/result" &&
+                    !this.releaseFreshness.isFresh(session, seq),
+            )
+        ) return undefined;
+        const headerTokens = measurement.totalTokens - measurement.surfaceTokens;
+        let available = Math.max(0, cache.cachedPrefixTokens - headerTokens);
+        const cutoff = measurement.nodes.findIndex((node) => node.seq === rebuildStartSeq);
+        const hits = new Map<number, number>();
+        for (const [index, node] of measurement.nodes.entries()) {
+            if (node.seq >= usageSeq || (cutoff >= 0 && index >= cutoff) || available <= 0)
+                break;
+            if (this.releaseFreshness.isFresh(session, node.seq)) break;
+            const hit = Math.min(node.tokens, available);
+            hits.set(node.seq, hit);
+            available -= hit;
+        }
+        return hits;
     }
     private rebuildEvidence(session: Session, cut: SessionCut) {
         const measured = this.measurement(session);
@@ -471,14 +512,14 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             rebuildStartSeq,
         };
     }
-    private releasePlan(
+    private releaseCandidates(
         session: Session,
+        state: LedgerState,
         cut: SessionCut,
-        opportunity?: ReleaseOpportunity,
-        rebuildStartSeq?: number | null,
-    ): ReleaseBatchPlan {
-        const state = this.state(session);
-        const estimate = estimateInlineReleases(this.ctx, session, state, cut);
+        rebuildStartSeq: number | null,
+        mode: "queued" | "available_tools" = "queued",
+    ): ReleaseCandidate[] {
+        const estimate = estimateInlineReleases(this.ctx, session, state, cut, mode);
         const rebuildFrom = rebuildStartSeq == null ? -1 : cut.surface.indexOf(rebuildStartSeq);
         const surfacePositions = new Map(cut.surface.map((seq, index) => [seq, index]));
         const measurement = this.measurement(session);
@@ -487,6 +528,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         );
         const suffixes = new Array<number>(measurement.nodes.length);
         const cacheSuffixes = new Array<number>(measurement.nodes.length);
+        const cacheHits = this.cacheHitEstimates(session, cut, rebuildStartSeq ?? null);
         let suffix = 0;
         let cacheSuffix = 0;
         for (let index = measurement.nodes.length - 1; index >= 0; index--) {
@@ -496,45 +538,47 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             suffix += node.tokens;
             const surfaceIndex = surfacePositions.get(Number(node.seq)) ?? -1;
             if (
+                cacheHits === undefined &&
                 (rebuildFrom < 0 || surfaceIndex < rebuildFrom) &&
                 !this.releaseFreshness.isFresh(session, Number(node.seq))
             )
                 cacheSuffix += node.tokens;
+            else if (cacheHits !== undefined) cacheSuffix += cacheHits.get(node.seq) ?? 0;
         }
+        return estimate.replacements.flatMap((item) => {
+            const index = positions.get(item.seq);
+            if (index === undefined) return [];
+            const before = measurement.nodes[index]!.tokens;
+            return [{
+                seq: item.seq,
+                savingTokens: Math.max(0, Math.min(before, item.beforeTokens - item.afterTokens)),
+                replacementTokens: Math.max(0, before + item.afterTokens - item.beforeTokens),
+                suffixTokens: suffixes[index]!,
+                cacheSuffixTokens: cacheSuffixes[index]!,
+                ...(cacheHits === undefined
+                    ? {}
+                    : { cacheableOriginalTokens: cacheHits.get(item.seq) ?? 0 }),
+                fresh: this.releaseFreshness.isFresh(session, item.seq),
+                rebuildPaid:
+                    rebuildFrom >= 0 &&
+                    (surfacePositions.get(item.seq) ?? -1) >= rebuildFrom,
+            }];
+        });
+    }
+    private releasePlan(
+        session: Session,
+        cut: SessionCut,
+        opportunity?: ReleaseOpportunity,
+        rebuildStartSeq?: number | null,
+    ): ReleaseBatchPlan {
+        const state = this.state(session);
+        const budget = this.windowBudgets.get(session);
         return planReleaseBatch(
             {
-                revision: estimate.revision,
-                totalTokens: measurement.totalTokens,
-                ...(this.windowBudgets.get(session)
-                    ? {
-                          targetTokens: this.windowBudgets.get(session)!.threshold,
-                          safetyTokens: this.windowBudgets.get(session)!.safety,
-                      }
-                    : {}),
-                candidates: estimate.replacements.flatMap((item) => {
-                    const index = positions.get(item.seq);
-                    if (index === undefined) return [];
-                    const before = measurement.nodes[index]!.tokens;
-                    return [
-                        {
-                            seq: item.seq,
-                            savingTokens: Math.max(
-                                0,
-                                Math.min(before, item.beforeTokens - item.afterTokens),
-                            ),
-                            replacementTokens: Math.max(
-                                0,
-                                before + item.afterTokens - item.beforeTokens,
-                            ),
-                            suffixTokens: suffixes[index]!,
-                            cacheSuffixTokens: cacheSuffixes[index]!,
-                            fresh: this.releaseFreshness.isFresh(session, item.seq),
-                            rebuildPaid:
-                                rebuildFrom >= 0 &&
-                                (surfacePositions.get(Number(item.seq)) ?? -1) >= rebuildFrom,
-                        },
-                    ];
-                }),
+                revision: cut.revision,
+                totalTokens: this.measurement(session).totalTokens,
+                ...(budget ? { targetTokens: budget.threshold, safetyTokens: budget.safety } : {}),
+                candidates: this.releaseCandidates(session, state, cut, rebuildStartSeq ?? null),
                 activeCompaction: state.activeStart !== null,
                 ...(opportunity === undefined ? {} : { opportunity }),
             },
@@ -906,52 +950,58 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         signal?.throwIfAborted();
         const session = agent.session;
         const header = session.requestHeader()?.config;
-        let threshold: number | null = null;
-        if (this.reminderPolicy.enabled && header?.provider && header.model) {
-            const info = await this.pressureModelInfo(header.provider, header.model, signal);
-            signal?.throwIfAborted();
-            const current = session.requestHeader()?.config;
-            if (
-                info !== null &&
-                current?.provider === header.provider &&
-                current.model === header.model &&
-                current.maxTokens === header.maxTokens
-            ) {
-                threshold =
-                    this.modelPressureBudget(
-                        info.context?.contextWindow,
-                        header.provider,
-                        header.model,
-                    )?.threshold ?? null;
-            }
-        }
+        const info = this.reminderPolicy.enabled && header?.provider && header.model
+            ? await this.pressureModelInfo(header.provider, header.model, signal)
+            : null;
+        signal?.throwIfAborted();
+        const initialState = this.state(session);
+        const hasCandidates =
+            this.reminderPolicy.enabled &&
+            initialState.activeStart === null &&
+            initialState.entries.some((entry) => entry.role === "tool" && entry.status === "available");
+        using cut = hasCandidates ? await observeSessionCut(this.ctx, session, signal) : null;
         const state = this.state(session);
-        const measurement = this.measurement(session);
-        const tokens = new Map(measurement.nodes.map((node) => [node.seq as number, node.tokens]));
-        const suffixTokens = new Map<number, number>();
-        let remaining = 0;
-        for (const node of [...measurement.nodes].reverse()) {
-            suffixTokens.set(Number(node.seq), remaining);
-            remaining += node.tokens;
+        if (cut !== null && !cut.current(session)) {
+            return {
+                decision: "wait" as const,
+                reason: "stale_observation",
+                state: state.reminderState,
+                candidates: [],
+                candidateTokens: 0,
+                businessSteps: state.businessSteps,
+                thresholdTokens: null,
+            };
         }
+        const current = session.requestHeader()?.config;
+        const threshold =
+            info !== null &&
+            header?.provider && header.model &&
+            current?.provider === header.provider &&
+            current.model === header.model &&
+            current.maxTokens === header.maxTokens
+                ? this.modelPressureBudget(info.context?.contextWindow, header.provider, header.model)?.threshold ?? null
+                : null;
+        const measurement = this.measurement(session);
+        const replacements = cut === null
+            ? []
+            : this.releaseCandidates(
+                  session, state, cut, this.rebuildEvidence(session, cut).rebuildStartSeq, "available_tools",
+              );
+        const releases = new Map(replacements.map((candidate) => [candidate.seq, candidate]));
         const candidates = state.entries.flatMap((entry) => {
-            if (
-                entry.role !== "tool" ||
-                entry.status !== "available" ||
-                !canReleaseInline(state, entry)
-            )
+            if (entry.role !== "tool" || entry.status !== "available" || entry.currentSeq === null)
                 return [];
-            return [
-                {
-                    id: entry.id,
-                    tool: entry.tool,
-                    preview: entry.preview,
-                    tokens: Math.max(0, Math.floor(tokens.get(entry.currentSeq!) ?? 0)),
-                    ageSteps: Math.max(0, state.businessSteps - entry.admittedAtBusinessStep),
-                    suffixTokens: suffixTokens.get(entry.currentSeq!) ?? measurement.totalTokens,
-                    seq: entry.currentSeq!,
-                },
-            ];
+            const release = releases.get(entry.currentSeq);
+            if (release === undefined) return [];
+            return [{
+                id: entry.id,
+                tool: entry.tool,
+                preview: entry.preview,
+                tokens: release.savingTokens,
+                ageSteps: Math.max(0, state.businessSteps - entry.admittedAtBusinessStep),
+                lostCacheHitTokens: releaseCacheImpact(release).lostHits,
+                seq: release.seq,
+            }];
         });
         const coveredIds = new Set(state.lastSummary?.ids ?? []);
         const summarySeq = state.entries.some(
@@ -1194,23 +1244,19 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                 totalTokens: nativeAdmission.inputTokens,
             };
         }
-        const cache = this.cacheEvidence(session, cut);
-        let stablePrefixTokens = headerOverheadTokens;
-        for (const node of measurement.nodes) {
-            if (measurement.usageSeq === null || node.seq >= measurement.usageSeq) break;
-            stablePrefixTokens += node.tokens;
-        }
-        const cachedSummaryTokens =
-            nativeAdmission !== null &&
-            cache !== null &&
-            cache.routeSignature === cache.usageRouteSignature
-                ? Math.min(cache.cacheReadTokens, stablePrefixTokens, currentInputTokens)
-                : 0;
+        const cacheHits = this.cacheHitEstimates(session, cut, opportunity.rebuildStartSeq);
+        const firstChangedIndex = measurement.nodes.findIndex((node) => node.seq === selection?.start);
+        const cacheableSuffixTokens =
+            cacheHits === undefined || firstChangedIndex < 0
+                ? undefined
+                : measurement.nodes.slice(firstChangedIndex).reduce(
+                      (total, node) => total + (cacheHits.get(node.seq) ?? 0),
+                      0,
+                  );
         const filterInputTokens = summaryInput?.totalTokens ?? 0;
-        const usage =
-            measurement.baseline.kind === "usage" ? measurement.baseline.usage : undefined;
+        const usage = this.cacheEvidence(session, cut);
         const cacheState =
-            usage?.cacheReadTokens === undefined
+            cacheHits === undefined || usage?.cacheReadTokens === undefined
                 ? "unknown"
                 : usage.cacheReadTokens === 0
                   ? "uncached"
@@ -1248,7 +1294,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                 safetyTokens: budget.safety,
                 growthTokens: this.observedGrowth(session),
                 summaryMaxTokens: nativeAdmission?.maxTokens ?? this.foldPolicy.summaryMaxTokens,
-                summaryCacheShare: cachedSummaryTokens / Math.max(1, filterInputTokens),
+                ...(cacheableSuffixTokens === undefined ? {} : { cacheableSuffixTokens }),
             },
             this.routeCosts(session),
         );

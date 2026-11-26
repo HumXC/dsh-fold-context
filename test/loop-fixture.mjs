@@ -116,7 +116,7 @@ export async function loopFixture(root, options = {}) {
             }
             yield {
                 type: "usage",
-                usage: { inputTokens: 100, outputTokens: 8, cacheReadTokens: 20 },
+                usage: response?.usage ?? options.usage ?? { inputTokens: 100, outputTokens: 8, cacheReadTokens: 20 },
             };
             yield {
                 type: "finish",

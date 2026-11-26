@@ -35,11 +35,6 @@ if (mode === "write") {
     const f = await loopFixture(root, {
         auto: false,
         compaction: { targetTokens: 64, cacheReadRatio: 1 },
-        // Keep this cold-process archival scenario independent of production cost thresholds.
-        scheduling: {
-            summaryInputRatio: 0.01,
-            summaryOutputRatio: 0.01,
-        },
         tools: { probe_read: () => original },
         responses: [
             call("probe_read"),

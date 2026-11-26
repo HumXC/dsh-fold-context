@@ -51,7 +51,6 @@ for (const [caseName, initialEffort, userChoice, failHelper] of [
                     ],
                 },
                 compaction: { targetTokens: 2048, cacheReadRatio: 1 },
-                scheduling: { summaryInputRatio: 0.01, summaryOutputRatio: 0.01 },
                 tools: { probe: () => "Original investigated evidence. ".repeat(900) },
                 responses: [
                     call("probe"),

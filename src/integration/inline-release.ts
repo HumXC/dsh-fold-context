@@ -23,12 +23,18 @@ interface Replacement {
     content: ContentBlock[];
     releasedIds: string[];
 }
-function planReplacements(session: Session, state: LedgerState, cut: SessionCut): Replacement[] {
+function planReplacements(
+    session: Session,
+    state: LedgerState,
+    cut: SessionCut,
+    mode: "queued" | "available_tools" = "queued",
+): Replacement[] {
     const groups = new Map<number, Entry[]>();
     for (const entry of state.entries) {
         if (
-            entry.status !== "queued" ||
-            entry.releaseMode !== "inline" ||
+            (mode === "queued"
+                ? entry.status !== "queued" || entry.releaseMode !== "inline"
+                : entry.status !== "available" || entry.role !== "tool") ||
             !canReleaseInline(state, entry)
         )
             continue;
@@ -108,9 +114,10 @@ export function estimateInlineReleases(
     session: Session,
     state: LedgerState,
     cut: SessionCut,
+    mode: "queued" | "available_tools" = "queued",
 ): InlineReleaseEstimate {
     if (!cut.current(session)) throw new Error("fold-context: release observation changed");
-    const plans = state.activeStart === null ? planReplacements(session, state, cut) : [];
+    const plans = state.activeStart === null ? planReplacements(session, state, cut, mode) : [];
     const replacements = plans.map(({ event, content, releasedIds }) => {
         const original = event.type === "tool/result" ? event.data.message : event.data;
         const beforeTokens = ctx.tokenMeter.estimateMessage(original);

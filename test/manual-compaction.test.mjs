@@ -17,6 +17,7 @@ test(
         let handle;
         const f = await loopFixture(root, {
             compaction: { auto: false, cacheReadRatio: 0 },
+            usage: { inputTokens: 100, outputTokens: 8 },
             // Keep previously submitted evidence queued at normal request boundaries.
             scheduling: { releasePreference: 0 },
             tools: { read_archive: () => "ORIGINAL_QUEUED_EVIDENCE ".repeat(5) },

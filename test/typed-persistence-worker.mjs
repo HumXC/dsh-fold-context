@@ -27,11 +27,6 @@ try {
     if (mode === "write") {
         world = await loopFixture(root, {
             compaction: { targetTokens: 2048, cacheReadRatio: 1 },
-            // Exercise archival projection and replay with a small, eligible checkpoint.
-            scheduling: {
-                summaryInputRatio: 0.01,
-                summaryOutputRatio: 0.01,
-            },
             responses: [
                 {
                     blocks: [

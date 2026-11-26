@@ -17,7 +17,6 @@ test("allocation notices stay outside summaries while literal ID-like business t
     let checked = false;
     world = await loopFixture(root, {
         compaction: { targetTokens: 64, cacheReadRatio: 1 },
-        scheduling: { summaryInputRatio: 0.01, summaryOutputRatio: 0.01 },
         tools: { probe_read: () => business },
         responses: [
             call("probe_read"),

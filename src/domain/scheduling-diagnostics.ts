@@ -151,7 +151,7 @@ export function describeScheduling(input: DiagnosticInput, _policy: Readonly<Sch
                           plan.cacheState === "unknown" ? "assumed_cached" : "primary_usage",
                       cacheReadRatio: plan.effectiveCacheReadRatio,
                       independentRebuildTokens: plan.independentRebuildTokens,
-                      summaryCost: plan.summaryCost,
+                      ...plan.inputCost,
                       incrementalRebuildPenalty: plan.initialRebuildPenalty,
                       currentUnitCost: plan.currentUnitCost,
                       bestUnitCost: plan.bestUnitCost,

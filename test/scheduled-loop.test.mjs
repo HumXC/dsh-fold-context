@@ -9,10 +9,6 @@ import { fixture } from "./fixture.mjs";
 import { assertTestRoot, call, loopFixture } from "./loop-fixture.mjs";
 
 const signal = () => new AbortController().signal;
-const affordable = {
-    summaryInputRatio: 0.01,
-    summaryOutputRatio: 0.01,
-};
 
 async function candidate(
     t,
@@ -20,7 +16,7 @@ async function candidate(
 ) {
     const f = await fixture({
         ...options,
-        scheduling: { ...affordable, ...scheduling },
+        scheduling,
         compaction: { targetTokens: 4096, cacheReadRatio: 1, ...compaction },
     });
     t.after(f.close);
@@ -91,10 +87,9 @@ test("cheap-cache checkpoint requests wait for a later economic window and prese
     );
 });
 
-test("expensive summaries below the target remain queued", async (t) => {
+test("a low cache price can defer a checkpoint below the target", async (t) => {
     const f = await candidate(t, {
         compaction: { targetTokens: 100000, cacheReadRatio: 0.1 },
-        scheduling: { summaryInputRatio: 1000 },
     });
     assert.equal((await f.engine.schedulingStatus(f.agent)).reason, "cost_deferred");
     assert.equal(await f.engine.compactIfNeeded(f.agent, "pressure", signal()), null);
@@ -163,7 +158,6 @@ test("pressure and overflow bypass adverse summary economics", async (t) => {
     const pressure = await candidate(t, {
         request: false,
         compaction: { auto: true, targetTokens: 2048, cacheReadRatio: 0 },
-        scheduling: { summaryInputRatio: 1000 },
     });
     pressure.llm.resolveModelInfo = async () => ({
         context: { contextWindow: 4096 },
@@ -178,7 +172,6 @@ test("pressure and overflow bypass adverse summary economics", async (t) => {
     const overflow = await candidate(t, {
         request: false,
         compaction: { cacheReadRatio: 0 },
-        scheduling: { summaryInputRatio: 1000 },
     });
     assert.ok(await overflow.engine.compactIfNeeded(overflow.agent, "context-overflow", signal()));
     assert.equal(overflow.calls.length, 1);
@@ -200,7 +193,6 @@ test("direct user compactNow bypasses checkpoint economics without a queued mode
     const f = await candidate(t, {
         request: false,
         compaction: { targetTokens: 100000, cacheReadRatio: 0 },
-        scheduling: { summaryInputRatio: 1000 },
     });
     f.session.append("turn/end", { turn: 1, reason: { kind: "completed" } });
     assert.equal(f.engine.hasSummaryRequest(f.session), false);
@@ -428,7 +420,7 @@ test("real isolated AgentLoop queues an economic request without making a summar
     const root = await mkdtemp(join(tmpdir(), "fold-context-test-"));
     const f = await loopFixture(root, {
         compaction: { targetTokens: 12000, cacheReadRatio: 0 },
-        scheduling: affordable,
+        usage: { inputTokens: 0, outputTokens: 8, cacheReadTokens: 8000 },
         responses: [
             { blocks: [{ type: "text", text: "Recorded historical evidence." }] },
             call("context_compact", { reason: "Wait for the next economical checkpoint" }),

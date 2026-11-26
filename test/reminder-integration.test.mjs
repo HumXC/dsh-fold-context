@@ -5,13 +5,21 @@ import {
     createAssistantMessage,
     createToolResultMessage,
     createUserMessage,
+    markAgentLoopRequest,
 } from "@deepseek-ai/dsh-llm";
 import { ALLOCATION_SOURCE } from "../lib/domain/numbering.js";
+import { inlineReleaseContent } from "../lib/domain/protocol.js";
 import { fixture } from "./fixture.mjs";
 
 const signal = () => new AbortController().signal;
 const stateOf = (f) => f.engine.state(f.session);
-const preview = (f) => f.engine.releaseReminder(f.agent, signal());
+const preview = (f) => f.withSessionQuery(f.session, () => f.engine.releaseReminder(f.agent, signal()));
+const netToolTokens = (f, seq, id) => {
+    const visible = f.meter.measure(f.session).nodes.find((node) => node.seq === seq);
+    const original = f.session.eventAt(seq).data.message;
+    const placeholder = { ...original, content: inlineReleaseContent(id) };
+    return visible.tokens - f.meter.estimateMessage(placeholder);
+};
 const body = (label = "Consumed evidence") => `${label} `.repeat(10000);
 const textOf = (message) => message.content.map((block) => block.text ?? "").join("");
 const nextStep = (f) =>
@@ -64,6 +72,54 @@ function businessStep(f) {
 function businessSteps(f, count) {
     for (let index = 0; index < count; index += 1) businessStep(f);
 }
+
+test("reminder uses the same net savings and cache impact as its release plan", async (t) => {
+    const f = await fixture({
+        compaction: { auto: false, targetTokens: 100000, cacheReadRatio: 0.1 },
+        scheduling: { releasePreference: 0 },
+    });
+    t.after(f.close);
+    f.session.append("turn/start", { turn: 1 });
+    f.appendUser("Investigate the archive.");
+    const result = f.toolRound("read_archive", "Evidence. ".repeat(1000));
+    const id = f.idFor(result);
+    f.appendUser("Keep this working context. ".repeat(1500));
+    businessSteps(f, 4);
+    const promptTokens = f.meter.measure(f.session).totalTokens;
+    f.ctx.waterfall("llm/stream", markAgentLoopRequest({
+        ...f.session.requestHeader().config,
+        sessionId: f.session.id,
+        messages: f.session.deriveMessages(),
+    }), () => (async function* () {})());
+    const step = nextStep(f);
+    f.session.append("step/start", { turn: 1, step });
+    f.session.append("assistant/message", {
+        turn: 1, step, stream: [],
+        message: createAssistantMessage({
+            source: { provider: "test", model: "fixture" },
+            content: [{ type: "text", text: "Measured the cold input." }],
+        }),
+        usage: { inputTokens: promptTokens, outputTokens: 1, cacheReadTokens: 0 },
+    }, { surfaceOp: "append" });
+    f.session.append("step/end", { turn: 1, step });
+    f.advanceSteps(step);
+    const revision = f.session.seq;
+    const reminder = await preview(f);
+    assert.equal(f.session.seq, revision);
+    assert.equal(entryFor(f, id).status, "available");
+    assert.equal(reminder.reason, "benefit");
+    const [candidate] = reminder.candidates;
+    assert.equal(candidate.id, id);
+    assert.equal(candidate.lostCacheHitTokens, 0);
+    assert.ok(candidate.tokens < f.meter.estimateMessage(result.data.message));
+
+    const marked = await f.invoke("context_release", { ids: [Number(id)], reason: "Consumed." });
+    assert.equal(marked.isError, false);
+    const { releaseBatch } = await f.engine.schedulingStatus(f.agent);
+    assert.equal(releaseBatch.reason, "economical_release");
+    assert.equal(releaseBatch.evaluated.inputCost.netInputTokensRemoved, candidate.tokens);
+    assert.equal(releaseBatch.evaluated.inputCost.lostCacheHitTokens, candidate.lostCacheHitTokens);
+});
 
 function transcriptToolStep(f, tools, text) {
     const calls = tools.map((name, index) => ({
@@ -213,7 +269,7 @@ test("candidate age counts completed business steps, not unfinished work", async
     assert.equal(plan.candidates[0].ageSteps, 2);
     assert.equal(
         plan.candidateTokens,
-        f.meter.measure(f.session).nodes.find((node) => node.seq === event.seq).tokens,
+        netToolTokens(f, event.seq, id),
     );
 });
 
@@ -295,7 +351,17 @@ test("durable reminder state replays in a fresh registry without periodic nags",
     );
     const cold = { ...fresh, session: replay, agent: { ...fresh.agent, session: replay } };
     assert.deepEqual(stateOf(cold), expected);
-    assert.deepEqual(await preview(cold), await preview(f));
+    const { candidates: restoredCandidates, ...restoredPlan } = await preview(cold);
+    const { candidates: liveCandidates, ...livePlan } = await preview(f);
+    assert.deepEqual(restoredPlan, livePlan);
+    // A fresh registry lacks the live evidence that later tool results were never submitted.
+    const liveById = new Map(liveCandidates.map((candidate) => [candidate.id, candidate]));
+    assert.equal(restoredCandidates.length, liveCandidates.length);
+    for (const { lostCacheHitTokens, ...candidate } of restoredCandidates) {
+        const { lostCacheHitTokens: liveHits, ...live } = liveById.get(candidate.id);
+        assert.deepEqual(candidate, live);
+        assert.ok(lostCacheHitTokens > liveHits);
+    }
     businessSteps(cold, 30);
     assert.equal((await preview(cold)).reason, "unchanged");
     assert.equal(stateOf(cold).reminderState.ignoredCount, 1);
@@ -458,10 +524,10 @@ test("candidate estimates use pruned visible body, not archived original", async
     assert.equal(before.decision, "remind");
     assert.equal(f.ctx.toolResultPruner.pruneSession(f.session).pruned.length, 1);
     const entry = entryFor(f, f.idFor(event));
-    const visible = f.meter.measure(f.session).nodes.find((node) => node.seq === entry.currentSeq);
+    const net = netToolTokens(f, entry.currentSeq, entry.id);
     const after = await preview(f);
-    assert.equal(after.candidates[0].tokens, visible.tokens);
-    assert.equal(after.candidateTokens, visible.tokens);
+    assert.equal(after.candidates[0].tokens, net);
+    assert.equal(after.candidateTokens, net);
     assert.ok(after.candidateTokens < before.candidateTokens);
     assert.equal(f.session.eventAt(event.seq).data.message.content[0].text, original);
     assert.equal(entry.status, "available");
@@ -510,13 +576,9 @@ test("notices contain bounded numeric IDs, with previews confined to status", as
         assert.ok(Array.from(candidate.preview).length <= 100);
         assert.ok(candidate.preview.includes(marker));
     }
-    const seqs = new Set(events.map((event) => event.seq));
     assert.equal(
         plan.candidateTokens,
-        f.meter
-            .measure(f.session)
-            .nodes.filter((node) => seqs.has(node.seq))
-            .reduce((sum, node) => sum + node.tokens, 0),
+        events.reduce((sum, event) => sum + netToolTokens(f, event.seq, f.idFor(event)), 0),
     );
     const text = textOf(noticeOf(await propose(f)));
     assert.equal(text.includes(marker), false);

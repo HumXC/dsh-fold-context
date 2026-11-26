@@ -181,6 +181,12 @@ test("preference monotonically expands the eligible suffix batch", () => {
         const expected = releasePreference < 34 ? [] : releasePreference < 67 ? [20] : [20, 10];
         assert.deepEqual(plan.selectedSeqs, expected, `preference ${releasePreference}`);
         assert.equal(plan.deferredCount, 2 - expected.length);
+        assert.deepEqual(plan.evaluated.inputCost, {
+            netInputTokensRemoved: 200,
+            lostCacheHitTokens: 1200,
+            firstRequestSaving: -400,
+            warmRequestSaving: 100,
+        });
     }
 });
 

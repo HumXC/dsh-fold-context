@@ -2,6 +2,7 @@ import z from "@deepseek-ai/schemastery";
 import { parseTokenCount } from "./domain/token-count.js";
 import {
     POLICY_GROUPS,
+    mergeModelPolicies,
     normalizePolicyOverrides,
     type PolicyField,
     type PolicyOverrides,
@@ -118,8 +119,13 @@ export function mergePolicy(
     common: PolicyOverrides | undefined,
     preset: PolicyOverrides,
 ): PolicyOverrides {
+    const modelPolicies = mergeModelPolicies(common?.compaction.modelPolicies, preset.compaction.modelPolicies);
     return structuredClone({
-        compaction: { ...common?.compaction, ...preset.compaction },
+        compaction: {
+            ...common?.compaction,
+            ...preset.compaction,
+            ...(modelPolicies === undefined ? {} : { modelPolicies }),
+        },
         summary: { ...common?.summary, ...preset.summary },
         scheduling: { ...common?.scheduling, ...preset.scheduling },
         reminders: { ...common?.reminders, ...preset.reminders },

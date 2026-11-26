@@ -36,10 +36,6 @@ test(
         let handle, plan, beforeBusiness;
         const f = await setup(t, {
             compaction: { targetTokens: 2048, cacheReadRatio: 1 },
-            scheduling: {
-                summaryInputRatio: 0.01,
-                summaryOutputRatio: 0.01,
-            },
             tools: {
                 probe: () => "Original investigated evidence. ".repeat(900),
                 helper_probe: () => "Verified current detail.",

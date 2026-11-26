@@ -55,7 +55,7 @@ const descriptor = (rows = [], revision = 7, ns = "fold-context-backend") => ({
     autoGenerate: false,
 });
 
-function load(remote = {}, { served = true } = {}) {
+function load(remote = {}, { served = true, localStorage } = {}) {
     let plugin,
         hookState,
         effect,
@@ -84,6 +84,7 @@ function load(remote = {}, { served = true } = {}) {
     runInNewContext(source, {
         crypto: globalThis.crypto,
         window: {
+            localStorage,
             __ModuleLoader__: {
                 load: (module) => {
                     plugin = module.factory((name) => {
@@ -204,7 +205,7 @@ function fixture(rows = [], options = {}) {
             },
         },
     };
-    const client = load(remote);
+    const client = load(remote, { localStorage: options.localStorage });
     const controller = new client.plugin.SummarySettingsController(remote);
     return {
         client,
@@ -962,9 +963,9 @@ test("all policy controls render inherited, editable and localized without group
             (node) =>
                 ["input", "select"].includes(node.type) && node.props.id?.includes("-policy-"),
         );
-        assert.equal(controls.length, 10);
-        assert.equal(new Set(controls.map((node) => node.props.id)).size, 10);
-        assert.equal(new Set(controls.map((node) => node.props["aria-label"])).size, 10);
+        assert.equal(controls.length, 7);
+        assert.equal(new Set(controls.map((node) => node.props.id)).size, 7);
+        assert.equal(new Set(controls.map((node) => node.props["aria-label"])).size, 7);
         for (const control of controls) {
             assert.ok(
                 all.some(
@@ -1031,7 +1032,7 @@ test("release preference slider localizes endpoints, saves integer overrides and
     assert.equal(slider().props.max, 100);
     assert.equal(slider().props.step, 1);
     assert.equal(slider().props.value, 50);
-    assert.match(slider().props["aria-valuetext"], /Default preview: 50$/);
+    assert.match(slider().props["aria-valuetext"], /^50 · Default preview$/);
     assert.equal(f.controller.getSnapshot().dirty, false);
     for (const locale of ["en", "zh"]) {
         f.client.setLanguage(locale);
@@ -1042,7 +1043,7 @@ test("release preference slider localizes endpoints, saves integer overrides and
     f.client.setLanguage("en");
     for (const value of ["0", "50", "100"]) {
         slider().props.onChange({ target: { value } });
-        assert.equal(slider().props["aria-valuetext"], value);
+        assert.ok(slider().props["aria-valuetext"].startsWith(`${value} · `));
         assert.equal(await f.controller.save(), true);
         assert.equal(f.calls.at(-1).ops[0].value.scheduling.releasePreference, Number(value));
     }
@@ -1072,13 +1073,13 @@ test("boolean, enum and numeric overrides round-trip and clearing restores field
         nodes(f.client.render(f.controller)).find((node) => node.props.id === id);
     control("settings-policy-compaction-auto").props.onChange({ target: { value: "false" } });
     control("settings-policy-summary-images").props.onChange({ target: { value: "references" } });
-    control("settings-policy-compaction-cacheReadRatio").props.onChange({ target: { value: "0" } });
+    assert.equal(control("settings-policy-compaction-cacheReadRatio"), undefined);
     f.controller.changePolicy("scheduling", "releasePreference", "0");
     f.controller.changePolicy("reminders", "enabled", false);
     assert.equal(control("settings-policy-compaction-auto").props.value, "false");
     assert.equal(await f.controller.save(), true);
     assert.deepEqual(f.calls[0].ops[0].value, {
-        compaction: { auto: false, cacheReadRatio: 0 },
+        compaction: { auto: false },
         scheduling: { releasePreference: 0 },
         summary: { images: "references" },
         reminders: { enabled: false },
@@ -1094,7 +1095,6 @@ test("boolean, enum and numeric overrides round-trip and clearing restores field
     assert.match(visibleText(f.client.render(f.controller)), /next safe decision boundary/);
     for (const [group, key] of [
         ["compaction", "auto"],
-        ["compaction", "cacheReadRatio"],
         ["summary", "images"],
         ["scheduling", "releasePreference"],
         ["reminders", "enabled"],
@@ -1142,67 +1142,47 @@ test("policy validation retains invalid drafts and blocks saves", async () => {
     assert.equal(f.controller.canSave(), true);
 });
 
-test("per-model policies preserve unavailable routes, restrict fields and retain row identity", async () => {
-    const policies = policyDefaults();
-    policies.compaction.modelPolicies = [{ provider: "offline", model: "old", cacheReadRatio: 0 }];
-    const f = fixture([], { policies });
-    await f.controller.start();
-    assert.match(visibleText(f.client.render(f.controller)), /offline.*unavailable/i);
-    const originalKey = f.controller.getSnapshot().policyRowKeys[0];
-    f.controller.addPolicyModel();
-    assert.equal(f.controller.canSave(), false);
-    f.controller.changePolicyModel(1, "provider", "openai");
-    f.controller.changePolicyModel(1, "model", "gpt");
-    f.controller.changePolicyModel(1, "targetTokens", "170000");
-    f.controller.changePolicyModel(1, "cacheReadRatio", "");
-    f.controller.changePolicyModel(1, "auto", false);
-    assert.equal(
-        Object.hasOwn(f.controller.getSnapshot().policyDraft.compaction.modelPolicies[1], "auto"),
-        false,
-    );
-    f.controller.movePolicyModel(1, -1);
-    assert.equal(f.controller.getSnapshot().policyRowKeys[1], originalKey);
-    const modelControls = nodes(f.client.render(f.controller)).filter(
-        (node) =>
-            ["input", "select"].includes(node.type) && node.props.id?.startsWith("settings-model-"),
-    );
-    assert.equal(
-        modelControls.length,
-        8,
-        "each route has provider/model and only the two per-model fields",
-    );
-    assert.equal(await f.controller.save(), true);
-    assert.deepEqual(f.calls[0].ops[0].value.compaction.modelPolicies, [
-        { provider: "openai", model: "gpt", targetTokens: 170000 },
+test("window edits preserve mixed-route and unavailable cache prices", async () => {
+    const prices = [
         { provider: "offline", model: "old", cacheReadRatio: 0 },
-    ]);
-    f.controller.removePolicyModel(0);
-    f.controller.changePolicyModel(0, "provider", "deepseek");
-    assert.equal(f.controller.getSnapshot().policyDraft.compaction.modelPolicies[0].model, "");
-});
-
-test("empty model lists explicitly override presets and list reset restores inheritance only", async () => {
-    const policies = policyDefaults();
-    policies.compaction = {
-        targetTokens: 170000,
-        modelPolicies: [{ provider: "offline", model: "old" }],
-    };
-    const f = fixture([], { policies });
+        { provider: "openai", model: "gpt", cacheReadRatio: 0.2 },
+    ];
+    const f = fixture([], { policies: { compaction: {
+        auto: false, cacheReadRatio: 0.4,
+        modelPolicies: [{ ...prices[0], targetTokens: 30000 }, prices[1]],
+    } } });
     await f.controller.start();
-    f.controller.removePolicyModel(0);
-    assert.match(
-        visibleText(f.client.render(f.controller)),
-        /empty list selects no model policies/,
-    );
+    const view = () => f.client.render(f.controller);
+    const byId = (id) => nodes(view()).find((node) => node.props.id === id);
+    assert.equal(byId("settings-model-0-provider").props.disabled, true);
+    assert.equal(byId("settings-model-0-model").props.disabled, true);
+    assert.equal(byId("settings-model-0-cacheReadRatio"), undefined);
+    f.controller.changePolicyModel(0, "provider", "deepseek");
+    f.controller.changePolicyModel(0, "cacheReadRatio", 1);
+    button(view(), "Session model policy 1 · Remove window override").props.onClick();
+    assert.equal(byId("settings-model-0-targetTokens"), undefined);
+    assert.deepEqual(copy(f.controller.getSnapshot().policyDraft.compaction.modelPolicies), prices);
+    const picker = nodes(view()).find((node) => node.type === "select" &&
+        nodes(node).some((child) => child.type === "option" && visibleText(child) === "offline / old"));
+    picker.props.onChange({ target: { value: "0" } });
+    byId("settings-model-0-targetTokens").props.onChange({ target: { value: "40000" } });
+    f.controller.addPolicyModel();
+    f.controller.changePolicyModel(2, "provider", "deepseek");
+    f.controller.changePolicyModel(2, "model", "flash");
+    f.controller.changePolicyModel(2, "targetTokens", "170000");
+    f.controller.resetPolicy("compaction");
     assert.equal(await f.controller.save(), true);
-    assert.deepEqual(f.calls[0].ops[0].value.compaction, {
-        targetTokens: 170000,
-        modelPolicies: [],
+    assert.deepEqual(f.calls.at(-1).ops[0].value.compaction, {
+        cacheReadRatio: 0.4, modelPolicies: prices,
     });
-    button(f.client.render(f.controller), "Use default model policies").props.onClick();
-    assert.deepEqual(copy(f.controller.getSnapshot().policyRowKeys), []);
+    assert.equal(f.controller.navigate("cache-prices"), true);
+    assert.match(visibleText(view()), /Routes outside the catalog/);
+    const offline = nodes(view()).find((node) => node.props["aria-label"] ===
+        "offline · old · Cache-hit / cache-miss price ratio");
+    assert.equal(offline.props.defaultValue, 0);
+    button(view(), "offline · old · Use fallback ratio").props.onClick();
     assert.equal(await f.controller.save(), true);
-    assert.deepEqual(f.calls[1].ops[0].value.compaction, { targetTokens: 170000 });
+    assert.deepEqual(f.calls.at(-1).ops[0].value.compaction.modelPolicies, [prices[1]]);
 });
 
 test("duplicate per-model routes block save until corrected", async () => {
@@ -1363,7 +1343,8 @@ test("preset settings display explicit values, fall back to common fields and sa
     choose("alpha");
     await settle();
     assert.match(visibleText(tree()), /Effective value: 150000 · Agent preset/);
-    assert.match(visibleText(tree()), /Effective value: 39 · Agent preset/);
+    assert.match(visibleText(tree()), /39 Agent preset/);
+    assert.match(visibleText(tree()), /up to about 0\.64 uncached tokens/);
     assert.match(visibleText(tree()), /Effective value: 8192 · Plugin default/);
     assert.ok(button(tree(), "Save to Alpha"));
     f.controller.changePolicy("compaction", "targetTokens", "");
@@ -1460,13 +1441,14 @@ for (const source of ["preset", "generic"]) {
         f.controller.selectPreset("alpha");
         await settle();
         f.controller.addPolicyModel();
-        f.controller.changePolicyModel(1, "provider", "openai");
-        f.controller.changePolicyModel(1, "model", "gpt");
-        f.controller.changePolicyModel(1, "cacheReadRatio", "0.2");
+        const index = source === "preset" ? 1 : 0;
+        f.controller.changePolicyModel(index, "provider", "openai");
+        f.controller.changePolicyModel(index, "model", "gpt");
+        f.controller.changePolicyModel(index, "targetTokens", "17000");
         assert.equal(await f.controller.save(), true);
         assert.deepEqual(f.presetPolicies.alpha.compaction.modelPolicies, [
-            inherited,
-            { provider: "openai", model: "gpt", cacheReadRatio: 0.2 },
+            ...(source === "preset" ? [inherited] : []),
+            { provider: "openai", model: "gpt", targetTokens: 17000 },
         ]);
         assert.deepEqual(f.getEntry().value.policy, policies);
     });
@@ -1524,14 +1506,10 @@ test("runtime policies can retry a failed catalog without discarding an unfinish
     assert.equal(await f.controller.save(), true);
 });
 
-test("a preset can copy or clear all 128 inherited model rules", async () => {
-    const inherited = Array.from({ length: 128 }, (_, index) => ({
-        provider: "deepseek",
-        model: `model-${index}`,
-        cacheReadRatio: 0.1,
-    }));
+test("a preset explicitly skips and restores common windows and prices together", async () => {
+    const common = [{ provider: "deepseek", model: "flash", targetTokens: 17000, cacheReadRatio: 0.2 }];
     const f = fixture([], {
-        policies: { compaction: { modelPolicies: inherited } },
+        policies: { compaction: { modelPolicies: common } },
         presetPolicies: { alpha: {} },
         presets: [{ id: "alpha" }],
     });
@@ -1539,17 +1517,23 @@ test("a preset can copy or clear all 128 inherited model rules", async () => {
     f.controller.selectPreset("alpha");
     await settle();
     const view = () => f.client.render(f.controller);
-    assert.equal(button(view(), "Add model policy").props.disabled, true);
-    button(view(), "Copy inherited model policies").props.onClick();
-    assert.deepEqual(copy(f.controller.state.policyDraft.compaction.modelPolicies), inherited);
-    f.controller.changePolicyModel(0, "cacheReadRatio", "0.5");
-    assert.equal(await f.controller.save(), true);
-    assert.equal(f.presetPolicies.alpha.compaction.modelPolicies[0].cacheReadRatio, 0.5);
-    f.controller.inheritPolicyModels();
-    button(view(), "Use an empty model policy list").props.onClick();
+    button(view(), "Skip common model overrides (window and price)").props.onClick();
     assert.equal(await f.controller.save(), true);
     assert.deepEqual(f.presetPolicies.alpha.compaction.modelPolicies, []);
-    assert.deepEqual(f.getEntry().value.policy.compaction.modelPolicies, inherited);
+    assert.equal(f.controller.navigate("cache-prices"), true);
+    const ratio = () => nodes(view()).find((node) => node.props["aria-label"] ===
+        "DeepSeek · Flash · Cache-hit / cache-miss price ratio");
+    assert.equal(ratio().props.defaultValue, "");
+    assert.equal(ratio().props.placeholder, "0.1");
+    assert.equal(ratio().props.disabled, false);
+    assert.equal(f.controller.navigate("home"), true);
+    f.controller.resetPolicy("compaction");
+    assert.equal(f.controller.getSnapshot().dirty, false);
+    button(view(), "Restore common model overrides (window and price)").props.onClick();
+    assert.equal(await f.controller.save(), true);
+    assert.equal(f.presetPolicies.alpha.compaction.modelPolicies, undefined);
+    assert.match(visibleText(view()), /deepseek \/ flash · 17000/);
+    assert.deepEqual(f.getEntry().value.policy.compaction.modelPolicies, common);
 });
 
 test("YAML-protected presets display effective values and keep summary models editable", async () => {
@@ -1616,4 +1600,130 @@ test("Fold can copy the built-in prompt and replace a missing preset selection",
     assert.equal(await f.controller.save(), true);
     assert.equal(promptId, prompt.id);
     assert.doesNotMatch(visibleText(view()), /Missing prompt/);
+});
+
+test("cache prices persist model overrides through the Host policy", async () => {
+    const directory = copy(catalog);
+    directory.groups[1].models.push({ id: "flash", name: "Flash" });
+    const f = fixture([], { catalog: directory });
+    await f.controller.start();
+    assert.equal(f.controller.navigate("cache-prices"), true);
+    const view = () => f.client.render(f.controller);
+    const ratio = (provider) => nodes(view()).find((node) => node.type === "input" &&
+        node.props["aria-label"] === `${provider} · Flash · Cache-hit / cache-miss price ratio`);
+    assert.equal(ratio("DeepSeek").props.defaultValue, "");
+    assert.equal(ratio("DeepSeek").props.placeholder, "0.1");
+    assert.equal(ratio("OpenAI").props.placeholder, "0.1");
+    assert.equal(button(view(), "Save").props.disabled, true);
+    ratio("DeepSeek").props.onBlur({ currentTarget: { value: "0", valueAsNumber: 0 } });
+    const invalid = { valueAsNumber: 1.2, value: "1.2" };
+    ratio("OpenAI").props.onBlur({ currentTarget: invalid });
+    assert.equal(invalid.value, "");
+    assert.deepEqual(f.calls, []);
+    assert.equal(await f.controller.save(), true);
+    assert.deepEqual(f.calls.at(-1).ops[0].value.compaction.modelPolicies, [
+        { provider: "deepseek", model: "flash", cacheReadRatio: 0 },
+    ]);
+    await f.controller.reload();
+    assert.equal(ratio("DeepSeek").props.defaultValue, 0);
+    assert.equal(ratio("OpenAI").props.defaultValue, "");
+    button(view(), "DeepSeek · Flash · Use fallback ratio").props.onClick();
+    assert.equal(ratio("DeepSeek").props.defaultValue, "");
+    assert.equal(ratio("DeepSeek").props.placeholder, "0.1");
+    assert.equal(await f.controller.save(), true);
+    assert.equal(f.calls.at(-1).ops[0].value.compaction.modelPolicies, undefined);
+});
+
+test("a preset cache edit and reset touch only the selected route and field", async () => {
+    const common = [
+        { provider: "deepseek", model: "flash", cacheReadRatio: 0.2, targetTokens: 17000 },
+        { provider: "openai", model: "gpt", cacheReadRatio: 0.3 },
+    ];
+    const f = fixture([], {
+        policies: { compaction: { modelPolicies: common } },
+        presetPolicies: { alpha: {} },
+        presets: [{ id: "alpha" }],
+    });
+    await f.controller.start();
+    f.controller.selectPreset("alpha");
+    await settle();
+    assert.equal(f.controller.navigate("cache-prices"), true);
+    const view = () => f.client.render(f.controller);
+    const ratio = (label) => nodes(view()).find((node) => node.type === "input" &&
+        node.props["aria-label"] === `${label} · Cache-hit / cache-miss price ratio`);
+    const reset = () => button(view(), "DeepSeek · Flash · Use fallback ratio");
+    assert.equal(ratio("DeepSeek · Flash").props.defaultValue, "");
+    assert.equal(ratio("DeepSeek · Flash").props.placeholder, "0.2");
+    assert.equal(reset().props.disabled, true);
+    ratio("DeepSeek · Flash").props.onBlur({ currentTarget: { value: "0.20", valueAsNumber: 0.2 } });
+    assert.equal(f.controller.canSave(), true);
+    assert.equal(await f.controller.save(), true);
+    assert.deepEqual(f.presetPolicies.alpha.compaction.modelPolicies, [
+        { provider: "deepseek", model: "flash", cacheReadRatio: 0.2 },
+    ]);
+    const updated = copy(f.getEntry());
+    updated.revision += 1;
+    updated.value.policy.compaction.modelPolicies[0].cacheReadRatio = 0.4;
+    updated.value.policy.compaction.modelPolicies[1].cacheReadRatio = 0.6;
+    f.setEntry(updated);
+    await f.controller.loadSettings();
+    assert.equal(ratio("OpenAI · GPT").props.placeholder, "0.6");
+    assert.equal(ratio("DeepSeek · Flash").props.defaultValue, 0.2);
+    ratio("DeepSeek · Flash").props.onBlur({ currentTarget: { value: "", valueAsNumber: NaN } });
+    assert.equal(ratio("DeepSeek · Flash").props.defaultValue, "");
+    assert.equal(ratio("DeepSeek · Flash").props.placeholder, "0.4");
+    assert.equal(await f.controller.save(), true);
+    assert.equal(f.presetPolicies.alpha.compaction.modelPolicies, undefined);
+});
+
+for (const page of ["home", "cache-prices"]) {
+    test(`an empty preset can add its first model override on ${page}`, async () => {
+        const common = [{ provider: "deepseek", model: "flash", targetTokens: 17000, cacheReadRatio: 0.2 }];
+        const f = fixture([], {
+            policies: { compaction: { modelPolicies: common } },
+            presetPolicies: { alpha: { compaction: { modelPolicies: [] } } },
+            presets: [{ id: "alpha" }],
+        });
+        await f.controller.start();
+        f.controller.selectPreset("alpha");
+        await settle();
+        assert.equal(f.controller.navigate(page), true);
+        let override;
+        if (page === "home") {
+            const add = button(f.client.render(f.controller), "Add model policy");
+            assert.equal(add.props.disabled, false);
+            add.props.onClick();
+            f.controller.changePolicyModel(0, "provider", "openai");
+            f.controller.changePolicyModel(0, "model", "gpt");
+            f.controller.changePolicyModel(0, "targetTokens", "20000");
+            override = { targetTokens: 20000 };
+        } else {
+            const ratio = nodes(f.client.render(f.controller)).find((node) =>
+                node.props["aria-label"] === "OpenAI · GPT · Cache-hit / cache-miss price ratio");
+            assert.equal(ratio.props.disabled, false);
+            ratio.props.onBlur({ currentTarget: { value: "0.5", valueAsNumber: 0.5 } });
+            override = { cacheReadRatio: 0.5 };
+        }
+        assert.equal(await f.controller.save(), true);
+        assert.equal(f.presetCalls.length, 1);
+        assert.deepEqual(f.presetPolicies.alpha.compaction.modelPolicies, [
+            { provider: "openai", model: "gpt", ...override },
+        ]);
+        assert.deepEqual(f.getEntry().value.policy.compaction.modelPolicies, common);
+        if (page === "cache-prices") assert.equal(f.controller.navigate("home"), true);
+        assert.match(visibleText(f.client.render(f.controller)), /deepseek \/ flash · 17000/);
+    });
+}
+
+test("an empty common model list is omitted on save without producing a dirty draft", async () => {
+    const f = fixture([], { policies: { compaction: { modelPolicies: [] } } });
+    await f.controller.start();
+    f.controller.resetPolicy("compaction");
+    assert.equal(f.controller.getSnapshot().dirty, false);
+    f.controller.addPolicyModel();
+    f.controller.removePolicyModel(0);
+    assert.equal(f.controller.getSnapshot().dirty, false);
+    f.controller.changePolicy("compaction", "targetTokens", "20000");
+    assert.equal(await f.controller.save(), true);
+    assert.deepEqual(f.getEntry().value.policy.compaction, { targetTokens: 20000 });
 });

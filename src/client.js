@@ -458,7 +458,10 @@ window.__ModuleLoader__.load({
         function summarySettingsPolicies(value) {
             if (!object(value) || !Object.hasOwn(value, "policy") || !object(value.policy))
                 throw settingsProblem("summarySettingsResponse");
-            return normalizePolicyOverrides(value.policy);
+            const policy = normalizePolicyOverrides(value.policy);
+            // An empty list only has meaning in a preset, where it blocks inheritance.
+            if (policy.compaction.modelPolicies?.length === 0) delete policy.compaction.modelPolicies;
+            return policy;
         }
         function summarySettingsRows(value) {
             if (!Array.isArray(value) || value.length > 32)
@@ -615,7 +618,7 @@ window.__ModuleLoader__.load({
             }
             navigate(page) {
                 if (
-                    !["home", "models", "prompts"].includes(page) ||
+                    !["home", "models", "prompts", "cache-prices"].includes(page) ||
                     this.state.saving ||
                     this.state.dirty
                 )
@@ -625,6 +628,31 @@ window.__ModuleLoader__.load({
                 if (page === "prompts") void this.loadPromptCatalog();
                 else if (leavingPrompts) void this.loadSettings();
                 return true;
+            }
+            setCachePriceRatio(provider, model, ratio) {
+                if (this.state.page !== "cache-prices" || !this.canEdit()) return;
+                if (ratio !== undefined && !validCachePriceRatio(ratio)) return;
+                const local = this.state.policyDraft.compaction.modelPolicies;
+                const rows = [...(local ?? [])];
+                const keys = [...this.state.policyRowKeys];
+                const index = rows.findIndex((row) => row.provider === provider && row.model === model);
+                if (index < 0) {
+                    if (ratio === undefined || rows.length >= 128) return;
+                    rows.push({ provider, model, cacheReadRatio: ratio });
+                    keys.push(++this.keySequence);
+                } else if (rows[index].cacheReadRatio === ratio) {
+                    return;
+                } else if (ratio !== undefined) {
+                    rows[index] = { ...rows[index], cacheReadRatio: ratio };
+                } else {
+                    const { cacheReadRatio: _ratio, ...remaining } = rows[index];
+                    if (Object.keys(remaining).length === 2) {
+                        rows.splice(index, 1);
+                        keys.splice(index, 1);
+                    } else rows[index] = remaining;
+                }
+                if (!rows.length) this.inheritPolicyModels();
+                else this.editPolicyModels(rows, keys);
             }
             publish(patch) {
                 if (!this.active) return;
@@ -683,7 +711,7 @@ window.__ModuleLoader__.load({
                     if (
                         !discard &&
                         (state.page === "prompts" ||
-                            (state.page === "home" && state.selectedPreset && state.dirty))
+                            (state.page !== "models" && state.selectedPreset && state.dirty))
                     ) {
                         this.publish({
                             settingsStatus: "ready",
@@ -790,7 +818,7 @@ window.__ModuleLoader__.load({
                         return;
                     }
                     const presetYamlReadOnly = result.yamlReadOnly === true;
-                    if (this.state.page === "home" && this.state.dirty) {
+                    if (this.state.page !== "models" && this.state.page !== "prompts" && this.state.dirty) {
                         this.publish({
                             baseStatus: "ready",
                             presetYamlReadOnly,
@@ -952,7 +980,7 @@ window.__ModuleLoader__.load({
                     this.active &&
                     this.state.settingsStatus === "ready" &&
                     this.state.writable &&
-                    (this.state.page !== "home" ||
+                    (this.state.page === "models" ||
                         !this.state.selectedPreset ||
                         (this.presetReadable() && !this.state.presetYamlReadOnly)) &&
                     !this.state.saving &&
@@ -965,7 +993,7 @@ window.__ModuleLoader__.load({
             selectPreset(id) {
                 const { state } = this;
                 if (
-                    state.page !== "home" ||
+                    !["home", "cache-prices"].includes(state.page) ||
                     state.dirty ||
                     state.saving ||
                     !state.genericPolicy ||
@@ -1081,7 +1109,7 @@ window.__ModuleLoader__.load({
                 this.edit(this.state.rows.map((old, i) => (i === index ? row : old)));
             }
             editPolicies(policyDraft, policyRowKeys = this.state.policyRowKeys) {
-                if (!this.canEdit() || this.state.page !== "home") return;
+                if (!this.canEdit() || !["home", "cache-prices"].includes(this.state.page)) return;
                 this.publish({
                     policyDraft,
                     policyRowKeys,
@@ -1107,16 +1135,25 @@ window.__ModuleLoader__.load({
                 });
             }
             resetPolicy(group) {
+                if (this.state.page !== "home" || !this.canEdit()) return;
                 const entry = this.state.policyDraft?.[group];
                 if (!entry) return;
-                const defaults = normalizePolicyOverrides({})[group];
-                this.editPolicies(
-                    {
-                        ...this.state.policyDraft,
-                        [group]: defaults,
-                    },
-                    group === "compaction" ? [] : this.state.policyRowKeys,
-                );
+                if (group !== "compaction") {
+                    this.editPolicies({ ...this.state.policyDraft, [group]: {} });
+                    return;
+                }
+                const policy = {};
+                if (entry.cacheReadRatio !== undefined) policy.cacheReadRatio = entry.cacheReadRatio;
+                const rows = [];
+                const keys = [];
+                for (const [index, row] of (entry.modelPolicies ?? []).entries()) {
+                    if (row.cacheReadRatio === undefined) continue;
+                    rows.push({ provider: row.provider, model: row.model, cacheReadRatio: row.cacheReadRatio });
+                    keys.push(this.state.policyRowKeys[index]);
+                }
+                if (rows.length || (this.state.selectedPreset && entry.modelPolicies?.length === 0))
+                    policy.modelPolicies = rows;
+                this.editPolicies({ ...this.state.policyDraft, compaction: policy }, keys);
             }
             policyError() {
                 if (!this.state.policyDraft) return null;
@@ -1144,19 +1181,16 @@ window.__ModuleLoader__.load({
                 const { modelPolicies: _models, ...inherited } = entry;
                 this.editPolicies({ ...this.state.policyDraft, compaction: inherited }, []);
             }
-            overridePolicyModels(copyInherited) {
+            setEmptyPolicyModels(empty) {
                 if (!this.canEdit() || this.state.page !== "home") return;
-                if (this.state.policyDraft.compaction.modelPolicies !== undefined) return;
-                const rows = copyInherited ? inheritedPolicyModels(this.state).rows : [];
-                this.editPolicyModels(
-                    rows,
-                    rows.map(() => ++this.keySequence),
-                );
+                const rows = this.state.policyDraft.compaction.modelPolicies;
+                if (empty && rows === undefined && inheritedPolicyModels(this.state).rows.length)
+                    this.editPolicyModels([], []);
+                else if (!empty && rows?.length === 0) this.inheritPolicyModels();
             }
             addPolicyModel() {
                 if (this.state.page !== "home" || !this.canEdit()) return;
-                const localRows = this.state.policyDraft.compaction.modelPolicies;
-                const rows = localRows ?? inheritedPolicyModels(this.state).rows;
+                const rows = this.state.policyDraft.compaction.modelPolicies ?? [];
                 if (
                     rows.length >= 128 ||
                     this.state.catalogStatus !== "ready" ||
@@ -1165,58 +1199,55 @@ window.__ModuleLoader__.load({
                     return;
                 this.editPolicyModels(
                     [...rows, { provider: "", model: "" }],
-                    [
-                        ...(localRows
-                            ? this.state.policyRowKeys
-                            : rows.map(() => ++this.keySequence)),
-                        ++this.keySequence,
-                    ],
+                    [...this.state.policyRowKeys, ++this.keySequence],
                 );
             }
-            removePolicyModel(index) {
-                const rows = this.state.policyDraft?.compaction.modelPolicies;
-                if (rows)
-                    this.editPolicyModels(
-                        rows.filter((_row, i) => i !== index),
-                        this.state.policyRowKeys.filter((_key, i) => i !== index),
-                    );
+            addWindowToPriceRoute(index) {
+                if (this.state.page !== "home" || !this.canEdit()) return;
+                const rows = this.state.policyDraft.compaction.modelPolicies;
+                const row = rows?.[index];
+                if (row?.cacheReadRatio === undefined || Object.hasOwn(row, "targetTokens")) return;
+                this.editPolicyModels(rows.map((old, i) => (i === index ? { ...old, targetTokens: "" } : old)));
             }
-            movePolicyModel(index, offset) {
-                const rows = [...(this.state.policyDraft?.compaction.modelPolicies ?? [])];
-                const keys = [...this.state.policyRowKeys];
-                const target = index + offset;
-                if (
-                    ![-1, 1].includes(offset) ||
-                    index < 0 ||
-                    index >= rows.length ||
-                    target < 0 ||
-                    target >= rows.length
-                )
+            removePolicyModel(index) {
+                if (this.state.page !== "home" || !this.canEdit()) return;
+                const rows = this.state.policyDraft?.compaction.modelPolicies;
+                const row = rows?.[index];
+                if (!row) return;
+                if (row.cacheReadRatio !== undefined) {
+                    const { targetTokens: _target, ...price } = row;
+                    this.editPolicyModels(rows.map((old, i) => (i === index ? price : old)));
                     return;
-                [rows[index], rows[target]] = [rows[target], rows[index]];
-                [keys[index], keys[target]] = [keys[target], keys[index]];
-                this.editPolicyModels(rows, keys);
+                }
+                const remaining = rows.filter((_row, i) => i !== index);
+                if (!remaining.length) this.inheritPolicyModels();
+                else this.editPolicyModels(remaining, this.state.policyRowKeys.filter((_key, i) => i !== index));
             }
             changePolicyModel(index, key, value) {
+                if (this.state.page !== "home" || !this.canEdit()) return;
                 const rows = this.state.policyDraft?.compaction.modelPolicies;
-                if (
-                    !rows?.[index] ||
-                    ![
-                        "provider",
-                        "model",
-                        ...POLICY_GROUPS.find((group) => group.key === "compaction")
-                            .fields.filter((field) => field.perModel)
-                            .map((field) => field.key),
-                    ].includes(key)
-                )
-                    return;
-                const row = { ...rows[index], [key]: value };
-                if (key === "provider" && row.provider !== rows[index].provider) row.model = "";
+                const previous = rows?.[index];
+                if (!previous || !["provider", "model", "targetTokens"].includes(key)) return;
+                if (key !== "targetTokens" && previous.cacheReadRatio !== undefined) return;
+                const row = { ...previous, [key]: value };
+                if (key === "provider" && row.provider !== previous.provider) row.model = "";
+                if (key === "model" && row.provider && row.model) {
+                    const priceIndex = rows.findIndex((other, i) => i !== index &&
+                        other.provider === row.provider && other.model === row.model &&
+                        other.cacheReadRatio !== undefined && !Object.hasOwn(other, "targetTokens"));
+                    if (priceIndex >= 0) {
+                        const updated = [...rows];
+                        updated[priceIndex] = { ...rows[priceIndex], targetTokens: row.targetTokens ?? "" };
+                        updated.splice(index, 1);
+                        this.editPolicyModels(updated, this.state.policyRowKeys.filter((_key, i) => i !== index));
+                        return;
+                    }
+                }
                 this.editPolicyModels(rows.map((old, i) => (i === index ? row : old)));
             }
             canSave() {
                 if (!this.canEdit() || !this.state.dirty) return false;
-                if (this.state.page === "home") return this.policyError() === null;
+                if (["home", "cache-prices"].includes(this.state.page)) return this.policyError() === null;
                 if (this.state.page === "prompts")
                     return this.state.promptRows.every(
                         ({ name, body }) =>
@@ -1259,7 +1290,7 @@ window.__ModuleLoader__.load({
                     promptRows,
                     promptRevision,
                 } = this.state;
-                const policy = page === "home" ? policyDraftPayload(policyDraft) : null;
+                const policy = ["home", "cache-prices"].includes(page) ? policyDraftPayload(policyDraft) : null;
                 const operations = [
                     page === "models"
                         ? { op: "set", path: ["summaryModels"], value: rows }
@@ -1294,7 +1325,7 @@ window.__ModuleLoader__.load({
                         });
                         return true;
                     }
-                    if (page === "home" && selectedPreset) {
+                    if (policy !== null && selectedPreset) {
                         settingsValue(
                             await this.remote.foldContextSettings.savePresetPolicy(
                                 selectedPreset,
@@ -1371,9 +1402,11 @@ window.__ModuleLoader__.load({
 .fc-settings-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.fc-settings-row-actions{justify-content:flex-end;margin-top:12px}.fc-settings-priority{display:flex;gap:8px;align-items:center;margin-top:12px}.fc-settings-priority input{margin:0;accent-color:var(--dsw-alias-brand-primary)}.fc-settings-help{font-size:12px;color:var(--dsw-alias-label-secondary);margin-top:5px!important}.fc-settings-error{color:var(--dsw-alias-state-error-primary)}.fc-settings-warning{color:var(--dsw-alias-state-warn-primary)}@media(max-width:560px){.fc-settings-fields{grid-template-columns:minmax(0,1fr)}}`;
         function renderSummarySettings(controller, state, t, id) {
             const editable = controller.canEdit();
+            const cachePrices = state.page === "cache-prices";
+            const showSettingsStatus = state.page !== "prompts";
             const showPromptStatus = state.page === "prompts" ||
                 (state.page === "home" && !!state.selectedPreset);
-            const retrySettings = state.page !== "prompts" && state.settingsStatus === "error";
+            const retrySettings = showSettingsStatus && state.settingsStatus === "error";
             const retryPrompts = showPromptStatus && state.promptStatus === "error";
             const errorText = (error) =>
                 [error?.key ? t(error.key) : "", text(error?.message)].filter(Boolean).join(": ");
@@ -1392,12 +1425,13 @@ window.__ModuleLoader__.load({
                 {
                     className: "fc-settings",
                     "aria-label": t("policySettingsTitle"),
-                    "aria-busy": state.saving || state.settingsStatus === "loading",
+                    "aria-busy": state.saving || state.settingsStatus === "loading" ||
+                        (cachePrices && state.catalogStatus === "loading"),
                 },
                 h(
                     "style",
                     null,
-                    `${summarySettingsCss}\n${policySettingsCss}\n${promptSettingsCss}`,
+                    `${summarySettingsCss}\n${policySettingsCss}\n${promptSettingsCss}\n${cachePricesCss}`,
                 ),
                 h(
                     "div",
@@ -1409,17 +1443,17 @@ window.__ModuleLoader__.load({
                     state.page === "models"
                         ? h("p", { className: "fc-settings-note" }, t("summarySettingsEmpty"))
                         : null,
-                    state.page !== "prompts" && state.settingsStatus === "loading"
+                    showSettingsStatus && state.settingsStatus === "loading"
                         ? message("summarySettingsLoading")
                         : null,
-                    state.page !== "prompts" && state.settingsError
+                    showSettingsStatus && state.settingsError
                         ? message(
                               "summarySettingsLoadFailed",
                               "alert",
                               errorText(state.settingsError),
                           )
                         : null,
-                    state.page !== "prompts" && state.settingsStatus === "ready" && !state.writable
+                    showSettingsStatus && state.settingsStatus === "ready" && !state.writable
                         ? message("summarySettingsReadOnly")
                         : null,
                     state.page !== "prompts" && state.catalogStatus === "loading"
@@ -1778,6 +1812,7 @@ window.__ModuleLoader__.load({
                           )
                         : null,
                     state.page === "prompts" ? renderPromptTab(controller, state, t, id) : null,
+                    cachePrices ? renderCachePrices(controller, state, t, id) : null,
                     state.page === "prompts" && state.promptStatus === "loading"
                         ? message("summarySettingsLoading")
                         : null,
@@ -1808,7 +1843,7 @@ window.__ModuleLoader__.load({
                         : null,
                     state.saved
                         ? message(
-                              state.selectedPreset && state.page === "home"
+                              state.selectedPreset && (state.page === "home" || cachePrices)
                                   ? "settingsPresetSaved"
                                   : state.page === "prompts"
                                     ? "promptSaved"
@@ -1831,7 +1866,7 @@ window.__ModuleLoader__.load({
                           )
                         : null,
                     state.page !== "prompts" &&
-                        (state.page === "models" || state.catalogStatus === "error")
+                        (state.page === "models" || cachePrices || state.catalogStatus === "error")
                         ? h(
                               "button",
                               {
@@ -1874,7 +1909,7 @@ window.__ModuleLoader__.load({
                             disabled: !controller.canSave(),
                             onClick: () => controller.save(),
                         },
-                        state.page === "home" && !state.saving && state.selectedPreset
+                        (state.page === "home" || cachePrices) && !state.saving && state.selectedPreset
                             ? t("settingsSaveTo").replace(
                                   "{preset}",
                                   controller.preset()?.name || state.selectedPreset,

@@ -37,6 +37,7 @@ for (const terminal of ["committed", "failed", "cancelled"]) {
                         cacheReadRatio: 0,
                     },
                     scheduling: { releasePreference: costBlocked ? 0 : 100 },
+                    ...(costBlocked ? { usage: { inputTokens: 0, outputTokens: 8, cacheReadTokens: 16000 } } : {}),
                     summaryModels: [{ provider: "test", model: "mock", useSessionAgent: true }],
                     failSummary: terminal === "failed",
                     tools: { tail_probe: () => evidence },

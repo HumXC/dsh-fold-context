@@ -41,10 +41,17 @@ Object.assign(zh, {
     settingsPresetSaved: "预设已保存。现有会话继续使用其绑定的预设版本。",
     settingsUnset: "未配置",
 });
-function effectivePolicyField(state, group, key, draft, perModel) {
+function effectivePolicyField(state, group, key, draft, perModel, route) {
     const present = (v) => v !== undefined && !(typeof v === "string" && !v.trim());
     const overrideSource = state.selectedPreset ? "settingsBaseline" : "settingsGeneric";
     if (present(draft)) return { value: draft, source: overrideSource };
+    if (route && state.policyDraft.compaction.modelPolicies?.length !== 0) {
+        const inherited = inheritedPolicyModels(state).rows.find(
+            (row) => row.provider === route.provider && row.model === route.model,
+        );
+        const value = inherited?.[key];
+        if (present(value)) return { value, source: "settingsGeneric" };
+    }
     const localField = state.policyDraft[group]?.[key];
     if (perModel && present(localField)) return { value: localField, source: overrideSource };
     if (state.selectedPreset) {
@@ -88,8 +95,9 @@ function renderSettingsNavigation(controller, state, t, id) {
             go("home", "policyTitle"),
             go("models", "settingsSharedModels"),
             go("prompts", "promptTab"),
+            go("cache-prices", "cachePricesTab"),
         ),
-        state.page !== "home"
+        !["home", "cache-prices"].includes(state.page)
             ? null
             : h(
                   "div",

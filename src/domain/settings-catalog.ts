@@ -30,6 +30,21 @@ export interface PolicyValues {
 }
 /** Each omitted field inherits the preset; no group switches or legacy wrappers. */
 export type PolicyOverrides = { [K in keyof PolicyValues]: Partial<PolicyValues[K]> };
+
+type ModelPolicies = NonNullable<FoldCompactionConfig["modelPolicies"]>;
+
+/** An explicit empty list clears common model overrides; nonempty lists override by route and field. */
+export function mergeModelPolicies(common?: ModelPolicies, preset?: ModelPolicies): ModelPolicies | undefined {
+    if (preset === undefined) return common;
+    if (preset.length === 0 || common === undefined) return preset;
+    const routeKey = ({ provider, model }: ModelPolicies[number]) => JSON.stringify([provider, model]);
+    const rows = new Map(common.map((row) => [routeKey(row), row]));
+    for (const row of preset) {
+        const key = routeKey(row);
+        rows.set(key, { ...rows.get(key), ...row });
+    }
+    return [...rows.values()];
+}
 const words = (zh: string, en: string): Words => ({ zh, en });
 const field = (
     key: string,
@@ -70,7 +85,7 @@ export const POLICY_GROUPS: PolicyGroup[] = [
                 "targetTokens",
                 "tokens",
                 null,
-                "最佳窗口（token）",
+                "目标窗口（token）",
                 "Target window (tokens)",
                 "留空自动推导；高于安全边界时按实际容量限制。",
                 "Leave automatic; constrained by the actual safety boundary.",
@@ -82,8 +97,8 @@ export const POLICY_GROUPS: PolicyGroup[] = [
                 0.1,
                 "缓存成本比",
                 "Cache read cost ratio",
-                "未缓存输入为 1；缓存越便宜，摘要越倾向于合批延后。",
-                "Uncached input costs 1; cheaper cache favors deferred batching.",
+                "缓存命中输入价除以未命中输入价。释放和压缩均使用会话模型的生效费率。",
+                "Cache-hit input price divided by the cache-miss input price. Release and compression use the effective session model ratio.",
                 { min: 0, max: 1, perModel: true },
             ),
             field(
@@ -100,10 +115,10 @@ export const POLICY_GROUPS: PolicyGroup[] = [
     },
     {
         key: "scheduling",
-        label: words("释放偏好与摘要成本", "Release preference and summary costs"),
+        label: words("释放偏好", "Release preference"),
         help: words(
-            "释放由真实缓存成本比和释放偏好决定。摘要成本比仅用于摘要经济性判断。",
-            "Releases use the actual cache read cost ratio and release preference. Summary cost ratios only affect summary economics.",
+            "决定为腾出上下文可接受的首轮额外输入成本。",
+            "Controls how much additional first-request input cost is acceptable when releasing context.",
         ),
         fields: [
             field(
@@ -112,29 +127,9 @@ export const POLICY_GROUPS: PolicyGroup[] = [
                 50,
                 "释放偏好",
                 "Release preference",
-                "0 优先节省缓存重建成本，100 优先释放上下文。插件默认值为 50。",
-                "0 prioritizes cache rebuild cost; 100 prioritizes freeing context. The plugin default is 50.",
+                "常规压力下，0 要求首轮至少打平，默认 50 允许每净释放一个 token 多付一个未命中 token 的成本，100 优先释放。",
+                "At normal pressure, 0 requires breaking even on the first request, 50 allows one extra uncached input unit per net token removed, and 100 prioritizes release.",
                 { min: 0, max: 100, control: "range" },
-            ),
-            field(
-                "summaryInputRatio",
-                "number",
-                1,
-                "摘要输入成本比",
-                "Summary input cost ratio",
-                "相对于主会话未缓存输入的成本。",
-                "Relative to primary uncached input.",
-                { min: 0, max: Number.MAX_SAFE_INTEGER },
-            ),
-            field(
-                "summaryOutputRatio",
-                "number",
-                1,
-                "摘要输出成本比",
-                "Summary output cost ratio",
-                "相对于主会话未缓存输入的成本。",
-                "Relative to primary uncached input.",
-                { min: 0, max: Number.MAX_SAFE_INTEGER },
             ),
         ],
     },

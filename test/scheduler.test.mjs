@@ -178,12 +178,18 @@ test("normalized costs preserve the unchanged prefix and credit only independent
     assert.equal(hot.retainedSurfaceTokens, 3000);
     assert.equal(hot.rebuiltSuffixTokens, 4200);
     assert.equal(hot.initialRebuildPenalty, 3780);
-    assert.equal(hot.summaryCost, 7200);
+    assert.deepEqual(hot.inputCost, {
+        netInputTokensRemoved: 6800,
+        lostCacheHitTokens: 11000,
+        firstRequestSaving: -3100,
+        warmRequestSaving: 680,
+    });
     const miss = planScheduledCompaction(candidate({ cacheState: "uncached" }));
     assert.equal(miss.initialRebuildPenalty, hot.initialRebuildPenalty);
     const paid = planScheduledCompaction(candidate({ independentRebuildTokens: 4200 }));
     assert.equal(paid.initialRebuildPenalty, 0);
-    assert.equal(paid.summaryCost, hot.summaryCost);
+    assert.equal(paid.inputCost.warmRequestSaving, hot.inputCost.warmRequestSaving);
+    assert.equal(paid.inputCost.firstRequestSaving, paid.inputCost.warmRequestSaving);
     const fixed = planScheduledCompaction(candidate({ totalTokens: 52000, prefixTokens: 41000 }));
     assert.equal(
         fixed.rebuiltSuffixTokens,
@@ -191,11 +197,11 @@ test("normalized costs preserve the unchanged prefix and credit only independent
         "stable prefix is never charged as rebuilt",
     );
 });
-test("summary input cache is accounted separately from future primary cache reads", () => {
-    const independent = planScheduledCompaction(candidate());
-    const shared = planScheduledCompaction(candidate({ summaryCacheShare: 1 }));
-    assert.equal(shared.summaryCost, 1800);
-    assert.ok(shared.summaryCost < independent.summaryCost);
+test("an explicitly cold suffix keeps the full first-request savings", () => {
+    const cold = planScheduledCompaction(candidate({ cacheableSuffixTokens: 0 }));
+    assert.equal(cold.inputCost.firstRequestSaving, 6800);
+    assert.equal(cold.inputCost.warmRequestSaving, 680);
+    assert.equal(cold.initialRebuildPenalty, 0);
 });
 test("window pressure overrides economics without any model force mode", () => {
     for (const cacheReadRatio of [0, 0.01, 0.1, 0.5, 1]) {
@@ -234,6 +240,23 @@ test("explicit request is an intent, not an economic override", () => {
     assert.equal(freeCache.reason, "cost_deferred");
     assert.equal(planScheduledCompaction(candidate({ auto: false })).reason, "disabled");
     assert.equal(planScheduledCompaction(candidate({ markedIds: [] })).reason, "no_request");
+});
+
+test("negative first-request savings and zero warm savings defer up to window pressure", () => {
+    const request = candidate({
+        trigger: "model_request", totalTokens: 10000, targetTokens: 20000, safetyTokens: 30000,
+        selectedTokens: 5000, summarySourceTokens: 5000, prefixTokens: 0, growthTokens: 100,
+        cacheableSuffixTokens: 4100,
+    });
+    const freeCache = { cacheReadRatio: 0 };
+    const plan = planScheduledCompaction(request, freeCache);
+    assert.equal(plan.inputCost.firstRequestSaving, -100);
+    assert.equal(plan.inputCost.warmRequestSaving, 0);
+    assert.equal(plan.decision, "wait");
+    assert.equal(plan.reason, "cost_deferred");
+    const pressure = planScheduledCompaction({ ...request, targetTokens: 10000, safetyTokens: 10050 }, freeCache);
+    assert.equal(pressure.reason, "safety_pressure");
+    assert.equal(pressure.decision, "execute");
 });
 test("zero or negative predicted savings cannot manufacture eligibility", () => {
     const plan = planScheduledCompaction(candidate({ summarySourceTokens: 8000, summaryRatio: 1 }));

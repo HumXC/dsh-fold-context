@@ -164,10 +164,12 @@ test("native replacements reject stale revision permission without side effects"
     assert.equal(entry(f).status, "queued");
 });
 
-function primaryCacheObservation(f) {
+function primaryCacheObservation(f, mode = "read") {
     observePrimaryRequest(f);
     const route = f.session.requestHeader().config;
     f.session.append("step/start", { turn: 1, step: 99 });
+    const promptTokens = f.meter.measure(f.session).totalTokens;
+    const cacheReadTokens = mode === "read" ? promptTokens : mode === "mixed" ? Math.floor(promptTokens / 2) : 0;
     const observation = f.session.append(
         "assistant/message",
         {
@@ -181,9 +183,10 @@ function primaryCacheObservation(f) {
                 ],
             }),
             usage: {
-                inputTokens: f.meter.measure(f.session).totalTokens,
+                inputTokens: 0,
                 outputTokens: 1,
-                cacheReadTokens: 1000,
+                cacheReadTokens,
+                ...(mode === "read" ? {} : { cacheWriteTokens: promptTokens - cacheReadTokens }),
             },
         },
         { surfaceOp: "append" },
@@ -191,6 +194,21 @@ function primaryCacheObservation(f) {
     f.session.append("step/end", { turn: 1, step: 99 });
     return observation;
 }
+
+test("prior cache writes preserve the same queued release as equivalent cache hits", async (t) => {
+    const plans = [];
+    for (const mode of ["read", "write", "mixed"]) {
+        const f = await queued(t, { compaction: { cacheReadRatio: 0.1 } });
+        primaryCacheObservation(f, mode);
+        const { releaseBatch } = await f.engine.schedulingStatus(f.agent);
+        assert.equal(releaseBatch.reason, "cache_cost");
+        assert.ok(releaseBatch.evaluated.inputCost.firstRequestSaving < 0);
+        plans.push(releaseBatch.evaluated.inputCost);
+        await f.engine.compactIfNeeded(f.agent, "pressure", signal());
+        assert.equal(entry(f).status, "queued");
+    }
+    assert.deepEqual(plans, [plans[0], plans[0], plans[0]]);
+});
 
 test("elapsed time after a primary cache hit does not authorize a deferred batch", async (t) => {
     const f = await queued(t);

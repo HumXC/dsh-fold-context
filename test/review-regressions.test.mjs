@@ -83,8 +83,8 @@ test("native preference cannot discount independent fallback for missing driver,
             assert.equal(f.session.requestHeader(), header);
             assert.equal(f.engine.hasSessionSummaryWork(f.session), false);
             assert.equal(f.calls.length, 0);
-            if (expected === undefined) expected = status.plan.summaryCost;
-            assert.equal(status.plan.summaryCost, expected);
+            if (expected === undefined) expected = status.plan.inputCost;
+            assert.deepEqual(status.plan.inputCost, expected);
             await f.engine.compactSelectedRange(
                 status.selection.start,
                 status.selection.end,
@@ -113,10 +113,8 @@ test("admitted session summary prices the complete tail and uncached instruction
         );
         assert.ok(status.summaryInput.framingTokens > 0);
         assert.ok(status.summaryInput.totalTokens > status.plan.selectedTokens);
-        assert.ok(
-            status.plan.summaryCost <
-                status.summaryInput.totalTokens + status.plan.predictedSummaryTokens,
-        );
+        assert.equal(status.plan.inputCost.netInputTokensRemoved, status.plan.netSavingTokens);
+        assert.ok(status.plan.inputCost.lostCacheHitTokens > 0);
         assert.equal(f.session.seq, seq);
         assert.equal(f.session.requestHeader(), header);
         assert.equal(f.engine.hasSessionSummaryWork(f.session), false);

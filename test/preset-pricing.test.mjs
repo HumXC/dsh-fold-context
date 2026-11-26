@@ -273,7 +273,7 @@ test("declared preset fields win over current backend values for every safe oper
     const profileSettings = {
         policy: {
             compaction: { auto: true, cacheReadRatio: 0.4, summaryMaxTokens: 1024 },
-            scheduling: { releasePreference: 46, summaryInputRatio: 0.5, summaryOutputRatio: 3 },
+            scheduling: { releasePreference: 46 },
         },
     };
     const f = await fixture({
@@ -288,12 +288,9 @@ test("declared preset fields win over current backend values for every safe oper
     assert.equal(policy.releasePreference, 0);
     assert.equal(releaseBatch.releasePreference, 0);
     assert.equal(policy.cacheReadRatio, 0);
-    assert.equal(policy.summaryInputRatio, 0.5);
-    assert.equal(policy.summaryOutputRatio, 3);
-    profileSettings.policy.scheduling = { releasePreference: 100, summaryOutputRatio: 2 };
+    profileSettings.policy.scheduling = { releasePreference: 100 };
     await f.engine.compactIfNeeded(f.agent, "pressure", new AbortController().signal);
     ({ policy } = await f.engine.schedulingStatus(f.agent));
     assert.equal(policy.releasePreference, 0);
-    assert.equal(policy.summaryOutputRatio, 2);
-    assert.equal(policy.summaryInputRatio, 1);
+    assert.equal(policy.cacheReadRatio, 0);
 });

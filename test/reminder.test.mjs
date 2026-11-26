@@ -131,8 +131,8 @@ test("small unchanged backlog never becomes urgent just because time passes", ()
     assert.equal(later.state.lastReminderStep, null);
 });
 test("benefit and suffix position prefer recent cheap releases, without authorizing them", () => {
-    const recent = candidate({ id: "recent", tokens: 4000, suffixTokens: 20 });
-    const old = candidate({ id: "old", tokens: 6000, suffixTokens: 100000 });
+    const recent = candidate({ id: "recent", tokens: 4000, lostCacheHitTokens: 4020 });
+    const old = candidate({ id: "old", tokens: 6000, lostCacheHitTokens: 106000 });
     const plan = planReleaseReminder(input({ candidates: [old, recent] }));
     assert.equal(plan.reason, "benefit");
     assert.equal(plan.candidates[0].id, "recent");
@@ -296,7 +296,7 @@ test("invalid clocks, estimates, pressure and duplicate identities fail explicit
     for (const cacheReadRatio of [-1, 2, NaN])
         assert.throws(() => planReleaseReminder(input({ cacheReadRatio })), RangeError);
     assert.throws(
-        () => planReleaseReminder(input({ candidates: [candidate({ suffixTokens: -1 })] })),
+        () => planReleaseReminder(input({ candidates: [candidate({ lostCacheHitTokens: -1 })] })),
         RangeError,
     );
     assert.throws(

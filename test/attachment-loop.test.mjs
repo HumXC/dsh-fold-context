@@ -189,11 +189,6 @@ test("a released tool body and its child image remain archived after a covering 
         attachments: true,
         inputModalities: ["text", "image"],
         compaction: { targetTokens: 64, cacheReadRatio: 1 },
-        // This scenario verifies archival coverage rather than production economics.
-        scheduling: {
-            summaryInputRatio: 0.01,
-            summaryOutputRatio: 0.01,
-        },
         responses: [
             call("picture"),
             (_request, current) => {

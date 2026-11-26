@@ -22,8 +22,6 @@ test("normalized cycle costs replace configured request horizons", () => {
     assert.deepEqual(Object.keys(policy).sort(), [
         "cacheReadRatio",
         "releasePreference",
-        "summaryInputRatio",
-        "summaryOutputRatio",
     ]);
     const plan = planScheduledCompaction(candidate());
     assert.ok(Number.isFinite(plan.currentUnitCost));
@@ -40,7 +38,7 @@ test("more expensive cache never pushes the bounded execution deadline later", (
         assert.ok(plan.latestStartTokens <= lastDeadline);
         lastDeadline = plan.latestStartTokens;
         assert.equal(plan.effectiveCacheReadRatio, cacheReadRatio);
-        assert.equal(plan.initialRebuildPenalty, plan.rebuiltSuffixTokens * (1 - cacheReadRatio));
+        assert.ok(Math.abs(plan.initialRebuildPenalty - plan.rebuiltSuffixTokens * (1 - cacheReadRatio)) < 1e-9);
     }
 });
 
@@ -50,10 +48,7 @@ test("pressure urgency grows monotonically and safety overrides adverse costs", 
     for (const totalTokens of [17000, 18000, 20000, 22000, 23500, 24000]) {
         const plan = planScheduledCompaction(
             candidate({ totalTokens, selectedTokens: totalTokens - 4000 }),
-            {
-                cacheReadRatio: 0,
-                summaryInputRatio: 1000,
-            },
+            { cacheReadRatio: 0 },
         );
         assert.ok(plan.urgency >= urgency);
         urgency = plan.urgency;
@@ -64,36 +59,30 @@ test("pressure urgency grows monotonically and safety overrides adverse costs", 
     assert.equal(executed, true);
 });
 
-test("a longer instruction increases input cost without expanding the checkpoint replacement", () => {
+test("summary request framing does not change session input savings", () => {
     const base = candidate({ selectedTokens: 209, summarySourceTokens: 209, forceSafety: "pressure" });
     const short = planScheduledCompaction({ ...base, filterInputTokens: 632 });
     const long = planScheduledCompaction({ ...base, filterInputTokens: 2610 });
     assert.equal(short.predictedSummaryTokens, 42);
-    assert.equal(long.predictedSummaryTokens, short.predictedSummaryTokens);
-    assert.equal(long.netSavingTokens, short.netSavingTokens);
+    assert.equal(long.filterInputTokens, 2610);
     assert.equal(long.reason, "safety_pressure");
-    assert.equal(long.summaryCost - short.summaryCost, 2610 - 632);
+    assert.deepEqual(long.inputCost, short.inputCost);
+    assert.equal(long.currentUnitCost, short.currentUnitCost);
 });
 
-test("stable request envelope is preserved and actual summary cache share discounts input only", () => {
-    const base = candidate({ totalTokens: 15000, headerOverheadTokens: 3000 });
-    const independent = planScheduledCompaction(base, {
-        cacheReadRatio: 0.1,
-        summaryOutputRatio: 2,
+test("partial hits only charge for the changed cached prefix and release preference does not alter compression", () => {
+    const base = candidate({ totalTokens: 15000, headerOverheadTokens: 3000, cacheableSuffixTokens: 5000 });
+    const plan = planScheduledCompaction(base, { cacheReadRatio: 0.1 });
+    assert.equal(plan.rebuiltSuffixTokens, 4200);
+    assert.deepEqual(plan.inputCost, {
+        netInputTokensRemoved: 6800,
+        lostCacheHitTokens: 5000,
+        firstRequestSaving: 2300,
+        warmRequestSaving: 680,
     });
-    const shared = planScheduledCompaction(
-        { ...base, summaryCacheShare: 1 },
-        { cacheReadRatio: 0.1, summaryOutputRatio: 2 },
-    );
-    assert.equal(independent.rebuiltSuffixTokens, 4200);
-    assert.equal(independent.initialRebuildPenalty, 3780);
-    assert.equal(independent.summaryCost, 6000 + 1200 * 2);
-    assert.ok(Math.abs(shared.summaryCost - (600 + 1200 * 2)) < 1e-9);
-    assert.equal(shared.initialRebuildPenalty, independent.initialRebuildPenalty);
     assert.deepEqual(
         planScheduledCompaction(base, { releasePreference: 0 }),
         planScheduledCompaction(base, { releasePreference: 100 }),
-        "release preference does not change summary costs",
     );
 });
 
@@ -152,10 +141,10 @@ test("cheap cache below the target preserves queued intent without changing the 
 });
 
 for (const trigger of ["pressure", "context-overflow"]) {
-    test(`${trigger} recovery bypasses zero cache savings and large summary costs`, async (t) => {
+    test(`${trigger} recovery bypasses a zero warm-cache saving`, async (t) => {
         const f = await history(
             t,
-            { summaryInputRatio: 1000 },
+            {},
             { cacheReadRatio: 0, auto: trigger === "pressure", targetTokens: 2048 },
         );
         f.llm.resolveModelInfo = async () => ({ context: { contextWindow: 4096 } });
