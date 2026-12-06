@@ -12,12 +12,15 @@ import {
     normalizeId,
     hasReleasableBody,
     ID_PATTERN,
+    appendOne,
 } from "./protocol.js";
 import {
     foldNumbering,
     initialNumbering,
     numberingSchema,
     replaceNumberedSurface,
+    slotById,
+    slotBySourceSeq,
 } from "./numbering.js";
 import { selectedExclusions } from "./exclusion.js";
 import { projectionReceipt } from "./summary-projection.js";
@@ -164,6 +167,21 @@ function readResultIntent(event: Extract<SessionEvent, { type: "tool/result" }>,
     const parsed = intentSchema.safeParse(intentReceipt(event.data.meta));
     return parsed.success && parsed.data.version === 8 ? parsed.data : null;
 }
+const ptcReasonArgsSchema = z.object({ reason: z.string().trim().min(1).max(1000) });
+const pruneTargetSchema = z.object({
+    shadowedSeqs: z.tuple([z.number().int().nonnegative()]),
+    [RELEASE_TARGET_KEY]: z.object({
+        version: z.literal(RELEASE_REPORT_VERSION),
+        sourceSeq: z.number().int().nonnegative(),
+        ids: z.array(z.string().regex(ID_PATTERN)).min(1),
+        blocks: z.array(
+            z.object({
+                id: z.string().regex(ID_PATTERN),
+                index: z.number().int().nonnegative(),
+            }),
+        ),
+    }),
+});
 function readPtcIntent(event: Extract<SessionEvent, { type: "tool/ptc-dispatch" }>) {
     if (event.data.name !== RELEASE_TOOL && event.data.name !== COMPACT_TOOL) return null;
     if (event.data.isError !== false) return null;
@@ -172,9 +190,7 @@ function readPtcIntent(event: Extract<SessionEvent, { type: "tool/ptc-dispatch" 
     // native developer record; the lossy dispatch body must never apply them again.
     const block = event.data.content[0];
     if (event.data.content.length !== 1 || block?.type !== "text") return null;
-    const args = z
-        .object({ reason: z.string().trim().min(1).max(1000) })
-        .safeParse(event.data.arguments);
+    const args = ptcReasonArgsSchema.safeParse(event.data.arguments);
     if (!args.success) return null;
     let receipt: unknown;
     try {
@@ -186,38 +202,39 @@ function readPtcIntent(event: Extract<SessionEvent, { type: "tool/ptc-dispatch" 
     const parsed = intentSchema.safeParse({ ...receipt, reason: args.data.reason });
     return parsed.success && parsed.data.version === 8 ? parsed.data : null;
 }
-function withAttachmentEntries(state: LedgerState): LedgerState {
-    const known = new Set(state.entries.map((entry) => entry.id));
-    const owners = new Map(state.numbering.slots.map((slot) => [slot.id, slot]));
-    const attachments = state.numbering.attachments
-        .filter((item) => !known.has(item.id))
-        .map((item) => {
-            const owner = owners.get(item.ownerId);
-            if (owner?.messageId == null)
-                throw new Error("fold-context: attachment owner is missing");
-            return {
-                id: item.id,
-                role: item.kind,
-                ownerId: item.ownerId,
-                blockIndex: item.blockIndex,
-                sourceSeq: item.sourceSeq,
-                currentSeq: item.currentSeq,
-                messageId: owner.messageId,
-                callId: owner.callId,
-                tool: owner.tool,
-                preview: `${item.block.attachment.name ?? item.kind} (${item.block.attachment.bytes} bytes)`,
-                status: item.currentSeq === null ? ("summarized" as const) : ("available" as const),
-                queuedAt: null,
-                queuedAtBusinessStep: null,
-                releasedBlockIndex: null,
-                releaseMode: "summary" as const,
-                admittedAtBusinessStep: state.businessSteps + (state.pendingBusinessStep ? 1 : 0),
-                reason: null,
-            };
-        });
-    return attachments.length === 0
-        ? state
-        : { ...state, entries: [...state.entries, ...attachments] };
+function withAttachmentEntries(state: LedgerState, startIndex: number): LedgerState {
+    const all = state.numbering.attachments;
+    if (all.length <= startIndex) return state;
+    const admittedAtBusinessStep = state.businessSteps + (state.pendingBusinessStep ? 1 : 0);
+    const prevLen = state.entries.length;
+    const addedCount = all.length - startIndex;
+    const entries = new Array<LedgerState["entries"][number]>(prevLen + addedCount);
+    for (let i = 0; i < prevLen; i++) entries[i] = state.entries[i]!;
+    for (let i = startIndex; i < all.length; i++) {
+        const item = all[i]!;
+        const owner = slotById(state.numbering, item.ownerId);
+        if (owner?.messageId == null) throw new Error("fold-context: attachment owner is missing");
+        entries[prevLen + (i - startIndex)] = {
+            id: item.id,
+            role: item.kind,
+            ownerId: item.ownerId,
+            blockIndex: item.blockIndex,
+            sourceSeq: item.sourceSeq,
+            currentSeq: item.currentSeq,
+            messageId: owner.messageId,
+            callId: owner.callId,
+            tool: owner.tool,
+            preview: `${item.block.attachment.name ?? item.kind} (${item.block.attachment.bytes} bytes)`,
+            status: item.currentSeq === null ? ("summarized" as const) : ("available" as const),
+            queuedAt: null,
+            queuedAtBusinessStep: null,
+            releasedBlockIndex: null,
+            releaseMode: "summary" as const,
+            admittedAtBusinessStep,
+            reason: null,
+        };
+    }
+    return { ...state, entries };
 }
 export const ledgerProjection: ProjectionDefinition<"contextCompression", LedgerState> = {
     key: "contextCompression",
@@ -244,64 +261,97 @@ export const ledgerProjection: ProjectionDefinition<"contextCompression", Ledger
     apply(state, event) {
         // Only completed business steps advance reminder age/cooldown. Pure context
         // management calls (including explanatory text) cannot age their own backlog.
+        let sessionSummaryId = state.sessionSummaryId;
+        let currentStep = state.currentStep;
+        let businessSteps = state.businessSteps;
+        let pendingBusinessStep = state.pendingBusinessStep;
+        let reminderState = state.reminderState;
         if (
             event.type === "user/message" &&
             event.data.source.kind === "fold-context-session-summary"
         ) {
             const control = event.data.source.control;
-            if (control.phase === "request")
-                state = { ...state, sessionSummaryId: control.plan.checkpointId };
+            if (control.phase === "request") sessionSummaryId = control.plan.checkpointId;
             else if (
                 (control.phase === "cancelled" || control.phase === "failed") &&
-                control.checkpointId === state.sessionSummaryId
+                control.checkpointId === sessionSummaryId
             )
-                state = { ...state, sessionSummaryId: null };
+                sessionSummaryId = null;
         }
-        if (event.type === "turn/end") state = { ...state, sessionSummaryId: null };
-        if (event.type === "step/start")
-            state = {
-                ...state,
-                currentStep: { turn: event.data.turn, step: event.data.step },
-                pendingBusinessStep: false,
-            };
-        if (
+        if (event.type === "turn/end") sessionSummaryId = null;
+        if (event.type === "step/start") {
+            currentStep = { turn: event.data.turn, step: event.data.step };
+            pendingBusinessStep = false;
+        } else if (
             event.type === "step/end" ||
             event.type === "turn/end" ||
             event.type === "session/end-seed"
-        )
-            state = { ...state, currentStep: null };
+        ) {
+            currentStep = null;
+        }
         if (
             event.type === "assistant/message" &&
             event.surfaceOp === "append" &&
-            state.sessionSummaryId === null
+            sessionSummaryId === null &&
+            !pendingBusinessStep
         ) {
-            const calls = event.data.message.content.filter((block) => block.type === "tool-call");
-            const business =
-                calls.length > 0
-                    ? calls.some((call) => !CONTROL_TOOLS.has(call.name))
-                    : event.data.message.content.some(
-                          (block) => block.type === "text" && block.text.trim().length > 0,
-                      );
-            state = { ...state, pendingBusinessStep: state.pendingBusinessStep || business };
+            const content = event.data.message.content;
+            let hasCalls = false;
+            let hasBusinessCall = false;
+            let hasNonEmptyText = false;
+            for (let i = 0; i < content.length; i++) {
+                const block = content[i]!;
+                if (block.type === "tool-call") {
+                    hasCalls = true;
+                    if (!CONTROL_TOOLS.has(block.name)) {
+                        hasBusinessCall = true;
+                        break;
+                    }
+                } else if (
+                    block.type === "text" &&
+                    !hasNonEmptyText &&
+                    block.text.trim().length > 0
+                ) {
+                    hasNonEmptyText = true;
+                }
+            }
+            if (hasCalls ? hasBusinessCall : hasNonEmptyText) pendingBusinessStep = true;
         }
-        if (event.type === "step/end")
-            state = {
-                ...state,
-                businessSteps: state.businessSteps + (state.pendingBusinessStep ? 1 : 0),
-                pendingBusinessStep: false,
-            };
-        const reminderSource =
+        if (event.type === "step/end") {
+            if (pendingBusinessStep) businessSteps += 1;
+            pendingBusinessStep = false;
+        }
+        if (
             event.type === "user/message" &&
             event.surfaceOp === "append" &&
-            event.data.source.kind === ALLOCATION_SOURCE
-                ? event.data.source
-                : null;
-        if (reminderSource !== null) {
-            const parsed = reminderStateSchema.safeParse(reminderSource.releaseReminderState);
-            if (parsed.success) state = { ...state, reminderState: parsed.data };
+            event.data.source.kind === ALLOCATION_SOURCE &&
+            event.data.source.releaseReminderState !== undefined
+        ) {
+            const parsed = reminderStateSchema.safeParse(event.data.source.releaseReminderState);
+            if (parsed.success) reminderState = parsed.data;
         }
+        const prevAttachmentCount = state.numbering.attachments.length;
         const numbering = foldNumbering(state.numbering, event);
-        if (numbering !== state.numbering) state = withAttachmentEntries({ ...state, numbering });
+        if (
+            sessionSummaryId !== state.sessionSummaryId ||
+            currentStep !== state.currentStep ||
+            businessSteps !== state.businessSteps ||
+            pendingBusinessStep !== state.pendingBusinessStep ||
+            reminderState !== state.reminderState ||
+            numbering !== state.numbering
+        ) {
+            state = {
+                ...state,
+                sessionSummaryId,
+                currentStep,
+                businessSteps,
+                pendingBusinessStep,
+                reminderState,
+                numbering,
+            };
+            if (numbering.attachments.length > prevAttachmentCount)
+                state = withAttachmentEntries(state, prevAttachmentCount);
+        }
         if (event.type === "session/end-seed" && state.activeStart !== null) {
             const abandonedStart = state.activeStart;
             return {
@@ -321,28 +371,14 @@ export const ledgerProjection: ProjectionDefinition<"contextCompression", Ledger
             };
         }
         if (event.type === "compaction/prune") {
-            const parsed = z
-                .object({
-                    shadowedSeqs: z.tuple([z.number().int().nonnegative()]),
-                    [RELEASE_TARGET_KEY]: z.object({
-                        version: z.literal(RELEASE_REPORT_VERSION),
-                        sourceSeq: z.number().int().nonnegative(),
-                        ids: z.array(z.string().regex(ID_PATTERN)).min(1),
-                        blocks: z.array(
-                            z.object({
-                                id: z.string().regex(ID_PATTERN),
-                                index: z.number().int().nonnegative(),
-                            }),
-                        ),
-                    }),
-                })
-                .safeParse(event.data);
+            const parsed = pruneTargetSchema.safeParse(event.data);
             const target =
                 parsed.success &&
                 parsed.data.shadowedSeqs[0] === parsed.data[RELEASE_TARGET_KEY].sourceSeq
                     ? parsed.data[RELEASE_TARGET_KEY]
                     : null;
             const blocks = new Map(target?.blocks.map((block) => [block.id, block.index] as const));
+            const targetIds = target === null ? null : new Set(target.ids);
             return {
                 ...state,
                 pendingInlineRelease:
@@ -350,10 +386,10 @@ export const ledgerProjection: ProjectionDefinition<"contextCompression", Ledger
                         ? null
                         : { pruneSeq: event.seq, sourceSeq: target.sourceSeq, ids: target.ids },
                 entries:
-                    target === null
+                    targetIds === null
                         ? state.entries
                         : state.entries.map((entry) =>
-                              target.ids.includes(entry.id)
+                              targetIds.has(entry.id)
                                   ? { ...entry, releasedBlockIndex: blocks.get(entry.id) ?? null }
                                   : entry,
                           ),
@@ -432,29 +468,87 @@ export const ledgerProjection: ProjectionDefinition<"contextCompression", Ledger
         }
         if (event.surfaceOp === undefined) return state;
         const op = event.surfaceOp;
-        let removed: number[] = [];
-        let surface: number[];
-        if (op === "append") surface = [...state.surface, event.seq];
-        else {
-            const start = state.surface.indexOf(op.startSeq),
-                end = state.surface.indexOf(op.endSeq);
-            if (start < 0 || end < start)
-                throw new Error("fold-context: replacement span missing during replay");
-            removed = state.surface.slice(start, end + 1);
-            surface = [
-                ...state.surface.slice(0, start),
-                event.seq,
-                ...state.surface.slice(end + 1),
-            ];
+        const message =
+            event.type === "user/message"
+                ? event.data
+                : event.type === "assistant/message" || event.type === "tool/result"
+                  ? event.data.message
+                  : null;
+        if (op === "append") {
+            const surface = appendOne(state.surface, event.seq);
+            let entries = state.entries;
+            const binding =
+                message === null ? undefined : slotBySourceSeq(state.numbering, event.seq);
+            if (
+                message !== null &&
+                binding !== undefined &&
+                !CONTROL_TOOLS.has(binding.tool ?? "") &&
+                hasReleasableBody(message)
+            ) {
+                entries = appendOne(entries, {
+                    id: binding.id,
+                    ownerId: null,
+                    blockIndex: null,
+                    role: binding.role,
+                    sourceSeq: event.seq,
+                    currentSeq: event.seq,
+                    messageId: message.id,
+                    callId: binding.callId,
+                    tool: binding.tool,
+                    preview: previewContent(message.content),
+                    status: "available",
+                    releaseMode: "summary",
+                    admittedAtBusinessStep:
+                        state.businessSteps + (state.pendingBusinessStep ? 1 : 0),
+                    queuedAt: null,
+                    queuedAtBusinessStep: null,
+                    releasedBlockIndex: null,
+                    reason: null,
+                });
+            }
+            let next: LedgerState = {
+                ...state,
+                surface,
+                entries,
+                pendingInlineRelease: null,
+            };
+            if (message !== null && event.type === "tool/result") {
+                const intent = readResultIntent(event, binding?.tool ?? "unknown");
+                if (intent !== null) next = applyIntent(next, intent, event.seq);
+            }
+            if (
+                event.type === "developer/message" &&
+                event.data.message.content.length === 0 &&
+                event.data.message.source.kind === PTC_INTENT_SOURCE
+            ) {
+                const source = event.data.message.source;
+                const intent = intentSchema.safeParse(source.intent);
+                if (
+                    intent.success &&
+                    intent.data.version === 9 &&
+                    ((source.tool === RELEASE_TOOL && intent.data.kind === "release") ||
+                        (source.tool === COMPACT_TOOL && intent.data.kind === "summary"))
+                )
+                    next = applyIntent(next, intent.data, event.seq);
+            }
+            return next;
         }
+        const start = state.surface.indexOf(op.startSeq);
+        const end = state.surface.indexOf(op.endSeq);
+        if (start < 0 || end < start)
+            throw new Error("fold-context: replacement span missing during replay");
+        const removed = state.surface.slice(start, end + 1);
+        const surface = [
+            ...state.surface.slice(0, start),
+            event.seq,
+            ...state.surface.slice(end + 1),
+        ];
         const removedSet = new Set(removed);
         const affected = state.entries.filter(
             (entry) => entry.currentSeq !== null && removedSet.has(entry.currentSeq),
         );
         const checkpoint =
-            op !== "append" &&
-            event.type === "user/message" &&
-            event.data.source.kind === "compact-checkpoint";
+            event.type === "user/message" && event.data.source.kind === "compact-checkpoint";
         const pending = state.pendingSummary;
         const confirmed =
             checkpoint &&
@@ -470,12 +564,6 @@ export const ledgerProjection: ProjectionDefinition<"contextCompression", Ledger
             removed.every((seq, index) => seq === pending.shadowedSeqs[index]);
         if (confirmed) state = { ...state, sessionSummaryId: null };
         const committedExclusions = confirmed ? new Set(pending.excludedIds) : new Set<string>();
-        const message =
-            event.type === "user/message"
-                ? event.data
-                : event.type === "assistant/message" || event.type === "tool/result"
-                  ? event.data.message
-                  : null;
         const pendingRelease = state.pendingInlineRelease;
         const confirmedInline =
             !checkpoint &&
@@ -501,13 +589,18 @@ export const ledgerProjection: ProjectionDefinition<"contextCompression", Ledger
                       .map((entry) => entry.id)
                 : [],
         );
+        const beforeReplaceAttCount = state.numbering.attachments.length;
         const updatedNumbering = replaceNumberedSurface(
             state.numbering,
             event,
             removed,
             inlineReleased,
         );
-        let entries = state.entries.map((entry) => {
+        const nonAttachmentAffectedCount = affected.reduce(
+            (count, item) => count + (item.role !== "image" && item.role !== "file" ? 1 : 0),
+            0,
+        );
+        const entries = state.entries.map((entry) => {
             if (entry.currentSeq === null || !removedSet.has(entry.currentSeq)) return entry;
             if (
                 inlineReleased.has(entry.id) ||
@@ -538,8 +631,7 @@ export const ledgerProjection: ProjectionDefinition<"contextCompression", Ledger
             }
             if (
                 !checkpoint &&
-                affected.filter((item) => item.role !== "image" && item.role !== "file").length ===
-                    1 &&
+                nonAttachmentAffectedCount === 1 &&
                 message?.role === entry.role &&
                 message.id === entry.messageId
             ) {
@@ -592,61 +684,8 @@ export const ledgerProjection: ProjectionDefinition<"contextCompression", Ledger
                       )
                     : state.summaryRequests,
         };
-        next = withAttachmentEntries(next);
-        entries = next.entries;
-        if (message !== null && op === "append") {
-            const binding = state.numbering.slots.find((slot) => slot.sourceSeq === event.seq);
-            if (
-                binding !== undefined &&
-                !CONTROL_TOOLS.has(binding.tool ?? "") &&
-                hasReleasableBody(message)
-            ) {
-                entries = [
-                    ...entries,
-                    {
-                        id: binding.id,
-                        ownerId: null,
-                        blockIndex: null,
-                        role: binding.role,
-                        sourceSeq: event.seq,
-                        currentSeq: event.seq,
-                        messageId: message.id,
-                        callId: binding.callId,
-                        tool: binding.tool,
-                        preview: previewContent(message.content),
-                        status: "available",
-                        releaseMode: "summary",
-                        admittedAtBusinessStep:
-                            state.businessSteps + (state.pendingBusinessStep ? 1 : 0),
-                        queuedAt: null,
-                        queuedAtBusinessStep: null,
-                        releasedBlockIndex: null,
-                        reason: null,
-                    },
-                ];
-                next = { ...next, entries };
-            }
-            if (event.type === "tool/result") {
-                const intent = readResultIntent(event, binding?.tool ?? "unknown");
-                if (intent !== null) next = applyIntent(next, intent, event.seq);
-            }
-        }
-        if (
-            event.type === "developer/message" &&
-            event.surfaceOp === "append" &&
-            event.data.message.content.length === 0 &&
-            event.data.message.source.kind === PTC_INTENT_SOURCE
-        ) {
-            const source = event.data.message.source;
-            const intent = intentSchema.safeParse(source.intent);
-            if (
-                intent.success &&
-                intent.data.version === 9 &&
-                ((source.tool === RELEASE_TOOL && intent.data.kind === "release") ||
-                    (source.tool === COMPACT_TOOL && intent.data.kind === "summary"))
-            )
-                next = applyIntent(next, intent.data, event.seq);
-        }
+        if (updatedNumbering.attachments.length > beforeReplaceAttCount)
+            next = withAttachmentEntries(next, beforeReplaceAttCount);
         return next;
     },
 };
@@ -655,38 +694,37 @@ function applyIntent(
     intent: z.infer<typeof intentSchema>,
     seq: number,
 ): LedgerState {
-    if (intent.kind === "summary")
+    if (intent.kind === "summary") {
         return {
             ...state,
-            summaryRequests: [
-                ...state.summaryRequests,
-                {
-                    seq,
-                    status: "queued",
-                    error: null,
-                    retryable: true,
-                },
-            ],
+            summaryRequests: appendOne(state.summaryRequests, {
+                seq,
+                status: "queued",
+                error: null,
+                retryable: true,
+            }),
         };
+    }
     const marked = new Set(intent.ids.map(normalizeId));
+    let entries: LedgerState["entries"] | null = null;
+    for (let i = 0; i < state.entries.length; i++) {
+        const entry = state.entries[i]!;
+        if (marked.has(entry.id) && entry.status === "available") {
+            if (entries === null) entries = state.entries.slice();
+            entries[i] = {
+                ...entry,
+                status: "queued",
+                queuedAt: seq,
+                queuedAtBusinessStep: state.businessSteps,
+                reason: intent.reason,
+                releaseMode: "inline",
+            };
+        }
+    }
+    if (entries === null) return state;
     return {
         ...state,
-        lastReleaseProgressSeq: state.entries.some(
-            (entry) => marked.has(entry.id) && entry.status === "available",
-        )
-            ? seq
-            : state.lastReleaseProgressSeq,
-        entries: state.entries.map((entry) =>
-            marked.has(entry.id) && entry.status === "available"
-                ? {
-                      ...entry,
-                      status: "queued",
-                      queuedAt: seq,
-                      queuedAtBusinessStep: state.businessSteps,
-                      reason: intent.reason,
-                      releaseMode: "inline",
-                  }
-                : entry,
-        ),
+        lastReleaseProgressSeq: seq,
+        entries,
     };
 }

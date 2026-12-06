@@ -52,11 +52,52 @@ export function entryId(number: number): string {
     return String(number);
 }
 export function previewContent(content: Message["content"], limit = 100): string {
-    const text = content
-        .filter((block) => block.type === "text")
-        .map((block) => block.text)
-        .join(" ");
-    return Array.from(text.replace(/\s+/g, " ").trim()).slice(0, limit).join("");
+    if (limit <= 0) return "";
+    let out = "";
+    let count = 0;
+    let pendingSpace = false;
+    for (let b = 0; b < content.length && count < limit; b++) {
+        const block = content[b]!;
+        if (block.type !== "text") continue;
+        if (count > 0) pendingSpace = true;
+        const text = block.text;
+        const len = text.length;
+        for (let i = 0; i < len;) {
+            const cp = text.codePointAt(i)!;
+            const step = cp > 0xffff ? 2 : 1;
+            const isSpace =
+                cp <= 0x20
+                    ? cp === 0x20 ||
+                      cp === 0x09 ||
+                      cp === 0x0a ||
+                      cp === 0x0d ||
+                      cp === 0x0b ||
+                      cp === 0x0c
+                    : cp >= 0x80 && /\s/.test(String.fromCodePoint(cp));
+            if (isSpace) {
+                if (count > 0) pendingSpace = true;
+            } else {
+                if (pendingSpace) {
+                    out += " ";
+                    count++;
+                    pendingSpace = false;
+                    if (count >= limit) break;
+                }
+                out += step === 1 ? text[i]! : text.slice(i, i + 2);
+                count++;
+                if (count >= limit) break;
+            }
+            i += step;
+        }
+    }
+    return out;
+}
+export function appendOne<T>(items: readonly T[], item: T): T[] {
+    const len = items.length;
+    const next = new Array<T>(len + 1);
+    for (let i = 0; i < len; i++) next[i] = items[i]!;
+    next[len] = item;
+    return next;
 }
 export function hasReleasableBody(message: Message): boolean {
     return message.role === "tool" || message.content.some((block) => block.type === "text");

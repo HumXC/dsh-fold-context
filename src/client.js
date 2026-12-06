@@ -463,7 +463,8 @@ window.__ModuleLoader__.load({
                 throw settingsProblem("summarySettingsResponse");
             const policy = normalizePolicyOverrides(value.policy);
             // An empty list only has meaning in a preset, where it blocks inheritance.
-            if (policy.compaction.modelPolicies?.length === 0) delete policy.compaction.modelPolicies;
+            if (policy.compaction.modelPolicies?.length === 0)
+                delete policy.compaction.modelPolicies;
             return policy;
         }
         function summarySettingsRows(value) {
@@ -638,7 +639,9 @@ window.__ModuleLoader__.load({
                 const local = this.state.policyDraft.compaction.modelPolicies;
                 const rows = [...(local ?? [])];
                 const keys = [...this.state.policyRowKeys];
-                const index = rows.findIndex((row) => row.provider === provider && row.model === model);
+                const index = rows.findIndex(
+                    (row) => row.provider === provider && row.model === model,
+                );
                 if (index < 0) {
                     if (ratio === undefined || rows.length >= 128) return;
                     rows.push({ provider, model, cacheReadRatio: ratio });
@@ -821,7 +824,11 @@ window.__ModuleLoader__.load({
                         return;
                     }
                     const presetYamlReadOnly = result.yamlReadOnly === true;
-                    if (this.state.page !== "models" && this.state.page !== "prompts" && this.state.dirty) {
+                    if (
+                        this.state.page !== "models" &&
+                        this.state.page !== "prompts" &&
+                        this.state.dirty
+                    ) {
                         this.publish({
                             baseStatus: "ready",
                             presetYamlReadOnly,
@@ -964,7 +971,8 @@ window.__ModuleLoader__.load({
                 if (
                     this.state.unknownPromptPresets.length ||
                     this.state.promptReferences.some(({ promptId }) => promptId === id)
-                ) return;
+                )
+                    return;
                 this.setPromptRows(
                     this.state.promptRows.filter((row) => row.id !== id),
                     DEFAULT_SUMMARY_PROMPT_ID,
@@ -1146,12 +1154,17 @@ window.__ModuleLoader__.load({
                     return;
                 }
                 const policy = {};
-                if (entry.cacheReadRatio !== undefined) policy.cacheReadRatio = entry.cacheReadRatio;
+                if (entry.cacheReadRatio !== undefined)
+                    policy.cacheReadRatio = entry.cacheReadRatio;
                 const rows = [];
                 const keys = [];
                 for (const [index, row] of (entry.modelPolicies ?? []).entries()) {
                     if (row.cacheReadRatio === undefined) continue;
-                    rows.push({ provider: row.provider, model: row.model, cacheReadRatio: row.cacheReadRatio });
+                    rows.push({
+                        provider: row.provider,
+                        model: row.model,
+                        cacheReadRatio: row.cacheReadRatio,
+                    });
                     keys.push(this.state.policyRowKeys[index]);
                 }
                 if (rows.length || (this.state.selectedPreset && entry.modelPolicies?.length === 0))
@@ -1210,7 +1223,9 @@ window.__ModuleLoader__.load({
                 const rows = this.state.policyDraft.compaction.modelPolicies;
                 const row = rows?.[index];
                 if (row?.cacheReadRatio === undefined || Object.hasOwn(row, "targetTokens")) return;
-                this.editPolicyModels(rows.map((old, i) => (i === index ? { ...old, targetTokens: "" } : old)));
+                this.editPolicyModels(
+                    rows.map((old, i) => (i === index ? { ...old, targetTokens: "" } : old)),
+                );
             }
             removePolicyModel(index) {
                 if (this.state.page !== "home" || !this.canEdit()) return;
@@ -1224,7 +1239,11 @@ window.__ModuleLoader__.load({
                 }
                 const remaining = rows.filter((_row, i) => i !== index);
                 if (!remaining.length) this.inheritPolicyModels();
-                else this.editPolicyModels(remaining, this.state.policyRowKeys.filter((_key, i) => i !== index));
+                else
+                    this.editPolicyModels(
+                        remaining,
+                        this.state.policyRowKeys.filter((_key, i) => i !== index),
+                    );
             }
             changePolicyModel(index, key, value) {
                 if (this.state.page !== "home" || !this.canEdit()) return;
@@ -1235,14 +1254,25 @@ window.__ModuleLoader__.load({
                 const row = { ...previous, [key]: value };
                 if (key === "provider" && row.provider !== previous.provider) row.model = "";
                 if (key === "model" && row.provider && row.model) {
-                    const priceIndex = rows.findIndex((other, i) => i !== index &&
-                        other.provider === row.provider && other.model === row.model &&
-                        other.cacheReadRatio !== undefined && !Object.hasOwn(other, "targetTokens"));
+                    const priceIndex = rows.findIndex(
+                        (other, i) =>
+                            i !== index &&
+                            other.provider === row.provider &&
+                            other.model === row.model &&
+                            other.cacheReadRatio !== undefined &&
+                            !Object.hasOwn(other, "targetTokens"),
+                    );
                     if (priceIndex >= 0) {
                         const updated = [...rows];
-                        updated[priceIndex] = { ...rows[priceIndex], targetTokens: row.targetTokens ?? "" };
+                        updated[priceIndex] = {
+                            ...rows[priceIndex],
+                            targetTokens: row.targetTokens ?? "",
+                        };
                         updated.splice(index, 1);
-                        this.editPolicyModels(updated, this.state.policyRowKeys.filter((_key, i) => i !== index));
+                        this.editPolicyModels(
+                            updated,
+                            this.state.policyRowKeys.filter((_key, i) => i !== index),
+                        );
                         return;
                     }
                 }
@@ -1250,7 +1280,8 @@ window.__ModuleLoader__.load({
             }
             canSave() {
                 if (!this.canEdit() || !this.state.dirty) return false;
-                if (["home", "cache-prices"].includes(this.state.page)) return this.policyError() === null;
+                if (["home", "cache-prices"].includes(this.state.page))
+                    return this.policyError() === null;
                 if (this.state.page === "prompts")
                     return this.state.promptRows.every(
                         ({ name, body }) =>
@@ -1293,7 +1324,9 @@ window.__ModuleLoader__.load({
                     promptRows,
                     promptRevision,
                 } = this.state;
-                const policy = ["home", "cache-prices"].includes(page) ? policyDraftPayload(policyDraft) : null;
+                const policy = ["home", "cache-prices"].includes(page)
+                    ? policyDraftPayload(policyDraft)
+                    : null;
                 const operations = [
                     page === "models"
                         ? { op: "set", path: ["summaryModels"], value: rows }
@@ -1407,8 +1440,8 @@ window.__ModuleLoader__.load({
             const editable = controller.canEdit();
             const cachePrices = state.page === "cache-prices";
             const showSettingsStatus = state.page !== "prompts";
-            const showPromptStatus = state.page === "prompts" ||
-                (state.page === "home" && !!state.selectedPreset);
+            const showPromptStatus =
+                state.page === "prompts" || (state.page === "home" && !!state.selectedPreset);
             const retrySettings = showSettingsStatus && state.settingsStatus === "error";
             const retryPrompts = showPromptStatus && state.promptStatus === "error";
             const errorText = (error) =>
@@ -1428,7 +1461,9 @@ window.__ModuleLoader__.load({
                 {
                     className: "fc-settings",
                     "aria-label": t("policySettingsTitle"),
-                    "aria-busy": state.saving || state.settingsStatus === "loading" ||
+                    "aria-busy":
+                        state.saving ||
+                        state.settingsStatus === "loading" ||
                         (cachePrices && state.catalogStatus === "loading"),
                 },
                 h(
@@ -1886,9 +1921,10 @@ window.__ModuleLoader__.load({
                               {
                                   type: "button",
                                   disabled: state.saving,
-                                  onClick: () => retrySettings
-                                      ? controller.loadSettings()
-                                      : controller.loadPromptCatalog(),
+                                  onClick: () =>
+                                      retrySettings
+                                          ? controller.loadSettings()
+                                          : controller.loadPromptCatalog(),
                               },
                               t("summarySettingsRetry"),
                           )
@@ -1912,7 +1948,9 @@ window.__ModuleLoader__.load({
                             disabled: !controller.canSave(),
                             onClick: () => controller.save(),
                         },
-                        (state.page === "home" || cachePrices) && !state.saving && state.selectedPreset
+                        (state.page === "home" || cachePrices) &&
+                            !state.saving &&
+                            state.selectedPreset
                             ? t("settingsSaveTo").replace(
                                   "{preset}",
                                   controller.preset()?.name || state.selectedPreset,
@@ -2192,9 +2230,11 @@ window.__ModuleLoader__.load({
             kind: KIND,
             target: "chat",
             match(event) {
-                const report = reportOf(event);
-                if (report) return { id: String(report.completionSeq), role: "start" };
-                return ["tool/result", "user/message"].includes(event.type) &&
+                if (event.type === "compaction/prune") {
+                    const report = reportOf(event);
+                    return report ? { id: String(report.completionSeq), role: "start" } : null;
+                }
+                return (event.type === "tool/result" || event.type === "user/message") &&
                     object(event.surfaceOp) &&
                     event.surfaceOp.op === "replace"
                     ? { id: String(event.seq), role: "update" }
@@ -2247,6 +2287,20 @@ window.__ModuleLoader__.load({
             SummarySettingsController,
             renderSummarySettings,
             apply(ctx) {
+                let documentCssInstalled = false;
+                if (typeof document !== "undefined" && document.head) {
+                    ctx.effect(() => {
+                        const style = document.createElement("style");
+                        style.setAttribute("data-fold-context", "cards");
+                        style.textContent = css;
+                        document.head.appendChild(style);
+                        documentCssInstalled = true;
+                        return () => {
+                            documentCssInstalled = false;
+                            style.remove();
+                        };
+                    });
+                }
                 ctx.effect(() => ctx.locale.register("fold-context", { zh, en }));
                 const translate = ctx.locale.bind("fold-context");
                 function useText() {
@@ -2646,7 +2700,7 @@ window.__ModuleLoader__.load({
                             className: `fc-card${state === "start" ? " fc-live" : ""}${releaseStyle ? " fc-release-card" : ""}`,
                             "data-fold-context": title,
                         },
-                        h("style", null, css),
+                        documentCssInstalled ? null : h("style", null, css),
                         h(
                             "button",
                             {

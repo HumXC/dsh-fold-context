@@ -30,11 +30,16 @@ export function registerReleaseControlCleanup(
         if (!enabled) return config;
         signal.throwIfAborted();
         const session = agent.session;
+        if (controls.stateOf(session).groups.length === 0) return config;
+        const preLedger = engine.state(session);
+        if (preLedger.activeStart !== null || engine.hasSessionSummaryWork(session)) return config;
         using cut = await observeSessionCut(ctx, session, signal);
         signal.throwIfAborted();
         if (!enabled || !cut.current(session)) return config;
         const ledger = engine.state(session);
         if (ledger.activeStart !== null || engine.hasSessionSummaryWork(session)) return config;
+        const pendingGroups = controls.stateOf(session).groups;
+        if (pendingGroups.length === 0) return config;
         const entries = new Map(ledger.entries.map((entry) => [entry.id, entry]));
         let changed = false;
         let revision = cut.revision;
@@ -44,7 +49,7 @@ export function registerReleaseControlCleanup(
             const event = cut.events.get(seq);
             return event === undefined ? undefined : session.deriveEventMessage(event);
         };
-        for (const group of [...controls.stateOf(session).groups].reverse()) {
+        for (const group of [...pendingGroups].reverse()) {
             if (
                 !group.calls.every(
                     (call) =>

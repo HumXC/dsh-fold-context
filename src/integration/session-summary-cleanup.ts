@@ -33,6 +33,16 @@ export function registerSessionSummaryCleanup(
         if (!enabled) return config;
         signal.throwIfAborted();
         const session = agent.session;
+        const preControls = summaryControls.stateOf(session);
+        if (preControls.notices.length === 0 && preControls.groups.length === 0) return config;
+        const preSummary = engine.sessionSummaryState(session);
+        const preLedger = engine.state(session);
+        if (
+            preSummary.transaction !== null ||
+            preLedger.activeStart !== null ||
+            engine.hasSessionSummaryWork(session)
+        )
+            return config;
         using cut = await observeSessionCut(ctx, session, signal);
         signal.throwIfAborted();
         if (!enabled || !cut.current(session)) return config;
@@ -44,13 +54,14 @@ export function registerSessionSummaryCleanup(
             engine.hasSessionSummaryWork(session)
         )
             return config;
+        const controls = summaryControls.stateOf(session);
+        if (controls.notices.length === 0 && controls.groups.length === 0) return config;
         const committed = new Set(summary.committedCheckpoints);
         const appliedRequests = new Set(
             ledger.summaryRequests
                 .filter((request) => request.status === "applied")
                 .map((request) => request.seq),
         );
-        const controls = summaryControls.stateOf(session);
         let changed = false;
         let revision = cut.revision;
         const emptyNodes = new Set<number>();

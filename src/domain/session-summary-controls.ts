@@ -8,7 +8,7 @@ import {
     SUMMARY_SUBMISSION_KEY,
 } from "./session-summary.js";
 import { readSessionSummaryIdentity } from "./summary-policy.js";
-import { COMPACT_TOOL, RECEIPT_KEY } from "./protocol.js";
+import { appendOne, COMPACT_TOOL, RECEIPT_KEY } from "./protocol.js";
 
 export const SESSION_SUMMARY_CLEANUP_SOURCE = "fold-context-summary-cleanup";
 const submissionReceipt = z
@@ -106,21 +106,24 @@ export const sessionSummaryControlsProjection: ProjectionDefinition<
     init: () => ({ surface: [], owner: null, notices: [], groups: [] }),
     apply(state, event) {
         let { surface, owner, notices, groups } = state;
-        if (event.surfaceOp === "append") surface = [...surface, event.seq];
-        else if (event.surfaceOp !== undefined) {
+        if (event.surfaceOp === "append") {
+            surface = appendOne(surface, event.seq);
+        } else if (event.surfaceOp !== undefined) {
             const first = surface.indexOf(event.surfaceOp.startSeq);
             const last = surface.indexOf(event.surfaceOp.endSeq);
             if (first < 0 || last < first)
                 throw new Error("fold-context: summary control replacement span missing");
             const removed = new Set(surface.slice(first, last + 1));
-            notices = notices.filter((notice) => !removed.has(notice.seq));
-            groups = groups.filter(
-                (group) =>
-                    !removed.has(group.assistantSeq) &&
-                    group.calls.every(
-                        (call) => call.resultSeq === null || !removed.has(call.resultSeq),
-                    ),
-            );
+            if (notices.length > 0) notices = notices.filter((notice) => !removed.has(notice.seq));
+            if (groups.length > 0) {
+                groups = groups.filter(
+                    (group) =>
+                        !removed.has(group.assistantSeq) &&
+                        group.calls.every(
+                            (call) => call.resultSeq === null || !removed.has(call.resultSeq),
+                        ),
+                );
+            }
             surface = [...surface.slice(0, first), event.seq, ...surface.slice(last + 1)];
         }
         if (
@@ -136,7 +139,7 @@ export const sessionSummaryControlsProjection: ProjectionDefinition<
                 const checkpointId =
                     control.phase === "request" ? control.plan?.checkpointId : control.checkpointId;
                 if (typeof checkpointId === "string" && checkpointId.length > 0) {
-                    notices = [...notices, { seq: event.seq, checkpointId }];
+                    notices = appendOne(notices, { seq: event.seq, checkpointId });
                     if (control.phase === "request") owner = checkpointId;
                     else if (control.phase !== "reminder" && owner === checkpointId) owner = null;
                 }
@@ -144,36 +147,58 @@ export const sessionSummaryControlsProjection: ProjectionDefinition<
         }
         if (event.type === "assistant/message" && event.surfaceOp === "append") {
             const blocks = event.data.message.content;
-            const calls = blocks.flatMap((block) =>
-                block.type === "tool-call"
-                    ? [{ id: String(block.id), tool: block.name, resultSeq: null }]
-                    : [],
-            );
-            if (
-                calls.length > 0 &&
-                new Set(calls.map((call) => call.id)).size === calls.length &&
-                (owner !== null || calls.every((call) => call.tool === COMPACT_TOOL)) &&
-                blocks.every(
-                    (block) =>
-                        block.type === "reasoning" ||
-                        (block.type === "text" && block.text.trim().length === 0) ||
-                        (block.type === "tool-call" &&
-                            [SUBMIT_SUMMARY_TOOL, COMPACT_TOOL].includes(block.name)),
-                )
-            ) {
-                groups = [
-                    ...groups,
-                    {
+            let pure = blocks.length > 0;
+            let hasCalls = false;
+            let allCompact = true;
+            for (let i = 0; i < blocks.length; i++) {
+                const block = blocks[i]!;
+                if (block.type === "tool-call") {
+                    if (block.name !== SUBMIT_SUMMARY_TOOL && block.name !== COMPACT_TOOL) {
+                        pure = false;
+                        break;
+                    }
+                    hasCalls = true;
+                    if (block.name !== COMPACT_TOOL) allCompact = false;
+                } else if (block.type === "reasoning") {
+                    continue;
+                } else if (block.type === "text") {
+                    if (block.text.trim().length > 0) {
+                        pure = false;
+                        break;
+                    }
+                } else {
+                    pure = false;
+                    break;
+                }
+            }
+            if (pure && hasCalls && (owner !== null || allCompact)) {
+                const calls: { id: string; tool: string; resultSeq: number | null }[] = [];
+                const seenIds = new Set<string>();
+                let unique = true;
+                for (let i = 0; i < blocks.length; i++) {
+                    const block = blocks[i]!;
+                    if (block.type === "tool-call") {
+                        const id = String(block.id);
+                        if (seenIds.has(id)) {
+                            unique = false;
+                            break;
+                        }
+                        seenIds.add(id);
+                        calls.push({ id, tool: block.name, resultSeq: null });
+                    }
+                }
+                if (unique) {
+                    groups = appendOne(groups, {
                         checkpointId: owner,
                         assistantSeq: event.seq,
                         turn: event.data.turn,
                         step: event.data.step,
                         calls,
-                    },
-                ];
+                    });
+                }
             }
         }
-        if (event.type === "tool/result") {
+        if (event.type === "tool/result" && groups.length > 0) {
             const message = event.data.message;
             const index = groups.findIndex(
                 (group) =>
@@ -192,7 +217,7 @@ export const sessionSummaryControlsProjection: ProjectionDefinition<
                 if (!pureControlResult(event, call.tool, group.checkpointId)) {
                     groups = groups.filter((_candidate, i) => i !== index);
                 } else {
-                    groups = [...groups];
+                    groups = groups.slice();
                     groups[index] = {
                         ...group,
                         calls: group.calls.map((candidate) =>
@@ -204,7 +229,7 @@ export const sessionSummaryControlsProjection: ProjectionDefinition<
                 }
             }
         }
-        if (event.type === "compaction/summary") {
+        if (event.type === "compaction/summary" && owner !== null) {
             const first = event.data.summary[0];
             const identity = readSessionSummaryIdentity(
                 first?.type === "text" ? first.text : undefined,

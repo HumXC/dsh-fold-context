@@ -8,6 +8,78 @@ export interface SessionCut extends SummaryRangeCut, Disposable {
     current(session: Session): boolean;
 }
 
+class ContiguousEventMap implements ReadonlyMap<number, SessionEvent> {
+    private fallback: Map<number, SessionEvent> | null = null;
+
+    constructor(private readonly raw: readonly SessionEvent[]) {}
+
+    get size(): number {
+        return this.raw.length;
+    }
+
+    private materialize(): Map<number, SessionEvent> {
+        if (this.fallback === null) {
+            const map = new Map<number, SessionEvent>();
+            for (let i = 0; i < this.raw.length; i++) {
+                const event = this.raw[i]!;
+                map.set(Number(event.seq), event);
+            }
+            this.fallback = map;
+        }
+        return this.fallback;
+    }
+
+    get(seq: number): SessionEvent | undefined {
+        if (this.fallback !== null) return this.fallback.get(seq);
+        if (Number.isInteger(seq) && seq >= 0 && seq < this.raw.length) {
+            const direct = this.raw[seq];
+            if (direct !== undefined && Number(direct.seq) === seq) return direct;
+        }
+        if (this.raw.length === 0) return undefined;
+        const first = this.raw[0]!;
+        const last = this.raw[this.raw.length - 1]!;
+        if (Number(first.seq) === 0 && Number(last.seq) === this.raw.length - 1) return undefined;
+        return this.materialize().get(seq);
+    }
+
+    has(seq: number): boolean {
+        return this.get(seq) !== undefined;
+    }
+
+    forEach(
+        callbackfn: (
+            value: SessionEvent,
+            key: number,
+            map: ReadonlyMap<number, SessionEvent>,
+        ) => void,
+        thisArg?: unknown,
+    ): void {
+        for (let i = 0; i < this.raw.length; i++) {
+            const event = this.raw[i]!;
+            callbackfn.call(thisArg, event, Number(event.seq), this);
+        }
+    }
+
+    *entries(): MapIterator<[number, SessionEvent]> {
+        for (let i = 0; i < this.raw.length; i++) {
+            const event = this.raw[i]!;
+            yield [Number(event.seq), event];
+        }
+    }
+
+    *keys(): MapIterator<number> {
+        for (let i = 0; i < this.raw.length; i++) yield Number(this.raw[i]!.seq);
+    }
+
+    *values(): MapIterator<SessionEvent> {
+        for (let i = 0; i < this.raw.length; i++) yield this.raw[i]!;
+    }
+
+    [Symbol.iterator](): MapIterator<[number, SessionEvent]> {
+        return this.entries();
+    }
+}
+
 /** Hold the public observation lease until every read/commit using this cut has finished. */
 export async function observeSessionCut(
     ctx: Pick<Context, "sessionQuery">,
@@ -23,7 +95,9 @@ export async function observeSessionCut(
         signal?.throwIfAborted();
         const revision = Number(observation.cursor) + 1;
         const sessionId = observation.header.id;
-        const events = new Map(observation.events.map((event) => [Number(event.seq), event]));
+        const events: ReadonlyMap<number, SessionEvent> = new ContiguousEventMap(
+            observation.events,
+        );
         // The live surface/projections are usable only at this same immutable cut.
         const surface =
             session.id === sessionId && session.seq === revision ? [...session.surface.nodes] : [];

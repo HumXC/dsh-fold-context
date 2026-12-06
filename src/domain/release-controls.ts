@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { ContentBlock } from "@deepseek-ai/dsh-llm";
 import type { ProjectionDefinition } from "@deepseek-ai/dsh-session-projection";
-import { ID_PATTERN, normalizeId, RECEIPT_KEY, RELEASE_TOOL } from "./protocol.js";
+import { appendOne, ID_PATTERN, normalizeId, RECEIPT_KEY, RELEASE_TOOL } from "./protocol.js";
 
 export const RELEASE_CLEANUP_SOURCE = "fold-context-release-cleanup";
 const idSchema = z.string().regex(ID_PATTERN).transform(normalizeId);
@@ -63,6 +63,15 @@ const stateSchema = z
 export type ReleaseControlState = z.infer<typeof stateSchema>;
 type ReleaseControlCall = ReleaseControlState["groups"][number]["calls"][number];
 
+const metaReceiptSchema = z
+    .object({
+        [RECEIPT_KEY]: z
+            .object({ reason: z.string().min(1).max(1000) })
+            .passthrough()
+            .nullable(),
+    })
+    .passthrough();
+
 /** Only direct context_release-only assistant groups can become cleanup candidates. */
 export const releaseControlProjection: ProjectionDefinition<
     "contextReleaseControls",
@@ -76,24 +85,27 @@ export const releaseControlProjection: ProjectionDefinition<
         let groups = state.groups;
         let surface = state.surface;
         if (event.surfaceOp !== undefined) {
-            if (event.surfaceOp === "append") surface = [...surface, event.seq];
-            else {
+            if (event.surfaceOp === "append") {
+                surface = appendOne(surface, event.seq);
+            } else {
                 const start = surface.indexOf(event.surfaceOp.startSeq);
                 const end = surface.indexOf(event.surfaceOp.endSeq);
                 if (start < 0 || end < start)
                     throw new Error("fold-context: control replacement span missing");
                 const removed = new Set(surface.slice(start, end + 1));
-                groups = groups.filter(
-                    (group) =>
-                        !removed.has(group.assistantSeq) &&
-                        group.calls.every(
-                            (call) =>
-                                call.resultSeq === null ||
-                                !removed.has(call.resultSeq) ||
-                                (event.type === "tool/result" &&
-                                    event.data.message.source.callId === call.id),
-                        ),
-                );
+                if (groups.length > 0) {
+                    groups = groups.filter(
+                        (group) =>
+                            !removed.has(group.assistantSeq) &&
+                            group.calls.every(
+                                (call) =>
+                                    call.resultSeq === null ||
+                                    !removed.has(call.resultSeq) ||
+                                    (event.type === "tool/result" &&
+                                        event.data.message.source.callId === call.id),
+                            ),
+                    );
+                }
                 surface = [...surface.slice(0, start), event.seq, ...surface.slice(end + 1)];
             }
         }
@@ -108,66 +120,67 @@ export const releaseControlProjection: ProjectionDefinition<
                         ? [{ id: block.id, resultSeq: null, ids: [], resultHash: null }]
                         : [],
                 );
-                if (new Set(calls.map((call) => call.id)).size === calls.length)
-                    groups = [
-                        ...groups,
-                        {
-                            assistantSeq: event.seq,
-                            turn: event.data.turn,
-                            step: event.data.step,
-                            calls,
-                        },
-                    ];
+                if (new Set(calls.map((call) => call.id)).size === calls.length) {
+                    groups = appendOne(groups, {
+                        assistantSeq: event.seq,
+                        turn: event.data.turn,
+                        step: event.data.step,
+                        calls,
+                    });
+                }
             }
         }
-        if (event.type === "tool/result") {
-            groups = groups.flatMap((group) => {
-                if (group.turn !== event.data.turn || group.step !== event.data.step)
-                    return [group];
-                const index = group.calls.findIndex(
-                    (call) => call.id === event.data.message.source.callId,
-                );
-                if (index < 0) return [group];
-                const call = group.calls[index]!;
-                if (event.data.message.isError || event.data.message.toolCallId !== call.id)
-                    return [];
-                if (
-                    call.resultSeq !== null &&
-                    call.resultHash !== contentHash(event.data.message.content)
-                )
-                    return [];
-                const value = textValue(event.data.message.content);
-                const meta = event.data.meta;
-                if (meta !== undefined) {
-                    const parsed = z
-                        .object({
-                            [RECEIPT_KEY]: z
-                                .object({ reason: z.string().min(1).max(1000) })
-                                .passthrough()
-                                .nullable(),
-                        })
-                        .passthrough()
-                        .safeParse(meta);
-                    if (!parsed.success) return [];
-                    const receipt = parsed.data[RECEIPT_KEY];
-                    const { reason: _reason, ...publicReceipt } = receipt ?? {};
-                    const publicMeta = {
-                        ...parsed.data,
-                        [RECEIPT_KEY]: receipt === null ? null : publicReceipt,
-                    };
-                    if (!isDeepStrictEqual(publicMeta, value)) return [];
+        if (event.type === "tool/result" && groups.length > 0) {
+            const turn = event.data.turn;
+            const step = event.data.step;
+            const callId = event.data.message.source.callId;
+            let matched = false;
+            for (let g = 0; g < groups.length; g++) {
+                const group = groups[g]!;
+                if (group.turn !== turn || group.step !== step) continue;
+                if (group.calls.some((call) => call.id === callId)) {
+                    matched = true;
+                    break;
                 }
-                const ids = releaseTargets(value);
-                if (ids === null) return [];
-                const calls = [...group.calls];
-                calls[index] = {
-                    ...call,
-                    resultSeq: event.seq,
-                    ids,
-                    resultHash: contentHash(event.data.message.content),
-                };
-                return [{ ...group, calls }];
-            });
+            }
+            if (matched) {
+                groups = groups.flatMap((group) => {
+                    if (group.turn !== turn || group.step !== step) return [group];
+                    const index = group.calls.findIndex((call) => call.id === callId);
+                    if (index < 0) return [group];
+                    const call = group.calls[index]!;
+                    if (event.data.message.isError || event.data.message.toolCallId !== call.id)
+                        return [];
+                    if (
+                        call.resultSeq !== null &&
+                        call.resultHash !== contentHash(event.data.message.content)
+                    )
+                        return [];
+                    const value = textValue(event.data.message.content);
+                    const meta = event.data.meta;
+                    if (meta !== undefined) {
+                        const parsed = metaReceiptSchema.safeParse(meta);
+                        if (!parsed.success) return [];
+                        const receipt = parsed.data[RECEIPT_KEY];
+                        const { reason: _reason, ...publicReceipt } = receipt ?? {};
+                        const publicMeta = {
+                            ...parsed.data,
+                            [RECEIPT_KEY]: receipt === null ? null : publicReceipt,
+                        };
+                        if (!isDeepStrictEqual(publicMeta, value)) return [];
+                    }
+                    const ids = releaseTargets(value);
+                    if (ids === null) return [];
+                    const calls = group.calls.slice();
+                    calls[index] = {
+                        ...call,
+                        resultSeq: event.seq,
+                        ids,
+                        resultHash: contentHash(event.data.message.content),
+                    };
+                    return [{ ...group, calls }];
+                });
+            }
         }
         return groups === state.groups && surface === state.surface ? state : { groups, surface };
     },

@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { Message, TokenUsage } from "@deepseek-ai/dsh-llm";
 import type { SessionEvent } from "@deepseek-ai/dsh-session";
 import type { ProjectionDefinition } from "@deepseek-ai/dsh-session-projection";
-import { CONTROL_TOOLS } from "./protocol.js";
+import { appendOne, CONTROL_TOOLS } from "./protocol.js";
 import { summarySnapshot } from "./summary-evidence.js";
 
 const MAX_DENSITY_SCALE = 3;
@@ -83,15 +83,43 @@ function cost(node: PressureState["nodes"][number], route: Route | null): number
         ? Math.max(node.tokens, node.outputTokens)
         : node.tokens;
 }
+interface PressureTotalsCache {
+    owner: PressureState;
+    surface: number;
+    replayExtra: number;
+}
+const pressureTotalsCache = new WeakMap<PressureState, PressureTotalsCache>();
+
 function totals(state: PressureState) {
+    const cached = pressureTotalsCache.get(state);
+    if (cached !== undefined && cached.owner === state) {
+        return { surface: safe(cached.surface), replayExtra: safe(cached.replayExtra) };
+    }
     let surface = 0;
     let replayExtra = 0;
-    for (const node of state.nodes) {
+    for (let i = 0; i < state.nodes.length; i++) {
+        const node = state.nodes[i]!;
         const priced = cost(node, state.route);
         surface += priced;
         replayExtra += priced - node.tokens;
     }
+    pressureTotalsCache.set(state, { owner: state, surface, replayExtra });
     return { surface: safe(surface), replayExtra: safe(replayExtra) };
+}
+function carryTotals(
+    prev: PressureState,
+    next: PressureState,
+    deltaSurface = 0,
+    deltaReplayExtra = 0,
+): void {
+    const cached = pressureTotalsCache.get(prev);
+    if (cached !== undefined && cached.owner === prev) {
+        pressureTotalsCache.delete(prev);
+        cached.owner = next;
+        cached.surface += deltaSurface;
+        cached.replayExtra += deltaReplayExtra;
+        pressureTotalsCache.set(next, cached);
+    }
 }
 function isControlOnlyAssistant(message: Message | null): boolean {
     if (message?.role !== "assistant") return false;
@@ -236,7 +264,8 @@ export function createPressureProjection(
                     ? Math.ceil(JSON.stringify(tools).length / 4) + 4
                     : 0;
                 const changedRoute = !sameRoute(route, state.route);
-                return {
+                if (!changedRoute && toolsTokens === state.toolsTokens) return state;
+                const next: PressureState = {
                     ...state,
                     route,
                     toolsTokens,
@@ -248,6 +277,8 @@ export function createPressureProjection(
                             ? { ...state.effect, status: "route_changed" }
                             : state.effect,
                 };
+                if (!changedRoute) carryTotals(state, next);
+                return next;
             }
             let next = state;
             const usage = usageOf(event);
@@ -330,6 +361,7 @@ export function createPressureProjection(
                             controlOnly: isControlOnlyAssistant(message),
                         };
                     }
+                    const prev = next;
                     next = {
                         ...next,
                         effect,
@@ -344,10 +376,11 @@ export function createPressureProjection(
                             toolsTokens: state.toolsTokens,
                         },
                     };
+                    carryTotals(prev, next);
                 }
             }
             if (event.type === "compaction/summary") {
-                return {
+                const summaryNext: PressureState = {
                     ...next,
                     effect: {
                         seq: event.seq,
@@ -364,6 +397,8 @@ export function createPressureProjection(
                         status: "awaiting_replacement",
                     },
                 };
+                carryTotals(next, summaryNext);
+                return summaryNext;
             }
             if (event.surfaceOp === undefined) return next;
             const message = messageOf(event);
@@ -397,19 +432,27 @@ export function createPressureProjection(
             };
             let nodes: PressureState["nodes"];
             let growthAnchor = next.growthAnchor;
-            if (event.surfaceOp === "append") nodes = [...next.nodes, node];
-            else {
-                const operation = event.surfaceOp;
-                const first = next.nodes.findIndex((item) => item.seq === operation.startSeq);
-                const last = next.nodes.findIndex((item) => item.seq === operation.endSeq);
+            const op = event.surfaceOp;
+            const isAppend = op === "append";
+            if (op === "append") {
+                nodes = appendOne(next.nodes, node);
+            } else {
+                const first = next.nodes.findIndex((item) => item.seq === op.startSeq);
+                const last = next.nodes.findIndex((item) => item.seq === op.endSeq);
                 if (first < 0 || last < first)
                     throw new Error("fold-context pressure: replacement span missing from surface");
                 nodes = [...next.nodes.slice(0, first), node, ...next.nodes.slice(last + 1)];
                 if (growthAnchor !== null) growthAnchor = { ...growthAnchor, replaced: true };
             }
+            const beforeNodes = next;
             next = { ...next, nodes, snapshots, growthAnchor };
+            if (isAppend) {
+                const priced = cost(node, next.route);
+                carryTotals(beforeNodes, next, priced, priced - node.tokens);
+            }
             if (event.type === "assistant/message") {
                 // Match the SDK's settled-message anchor; an attempt updates only prompt calibration.
+                const prev = next;
                 next = {
                     ...next,
                     nativeAnchor:
@@ -417,6 +460,7 @@ export function createPressureProjection(
                             ? { route: next.route, replayExtra: totals(next).replayExtra }
                             : null,
                 };
+                carryTotals(prev, next);
             }
             if (
                 next.effect?.status === "awaiting_replacement" &&
@@ -425,6 +469,7 @@ export function createPressureProjection(
                 (message.source as { compactionId?: string }).compactionId ===
                     next.effect.compactionId
             ) {
+                const prev = next;
                 next = {
                     ...next,
                     effect: {
@@ -435,6 +480,7 @@ export function createPressureProjection(
                         status: "awaiting_usage",
                     },
                 };
+                carryTotals(prev, next);
             }
             return next;
         },

@@ -8,7 +8,7 @@ import { readSessionSummaryIdentity } from "./summary-policy.js";
 import { MAX_SUMMARY_PROMPT_BODY } from "./summary-prompts.js";
 
 export const SESSION_SUMMARY_SOURCE = "fold-context-session-summary";
-import { SUBMIT_SUMMARY_TOOL } from "./protocol.js";
+import { appendOne, SUBMIT_SUMMARY_TOOL } from "./protocol.js";
 export { SUBMIT_SUMMARY_TOOL } from "./protocol.js";
 export const SUMMARY_SUBMISSION_KEY = "dshSessionSummary";
 export const MAX_SUMMARY_CHARACTERS = 131072;
@@ -149,17 +149,16 @@ function receipt(event: SessionEvent): unknown {
         return null;
     }
 }
+const acceptedSubmissionSchema = z.object({
+    accepted: z.literal(true),
+    checkpointId: z.string(),
+    [SUMMARY_SUBMISSION_KEY]: z.object({ version: z.literal(1), hash: z.string() }),
+});
 function acceptedSubmission(
     event: SessionEvent,
     args: z.infer<typeof submissionArgumentsSchema>,
 ): boolean {
-    const parsed = z
-        .object({
-            accepted: z.literal(true),
-            checkpointId: z.string(),
-            [SUMMARY_SUBMISSION_KEY]: z.object({ version: z.literal(1), hash: z.string() }),
-        })
-        .safeParse(receipt(event));
+    const parsed = acceptedSubmissionSchema.safeParse(receipt(event));
     return (
         parsed.success &&
         parsed.data.checkpointId === args.checkpointId &&
@@ -192,6 +191,18 @@ export const sessionSummaryProjection: ProjectionDefinition<
     stateSchema,
     init: initialSessionSummaryState,
     apply(state, event) {
+        let removed: number[] = [];
+        let surface = state.surface;
+        if (event.surfaceOp === "append") {
+            surface = appendOne(surface, event.seq);
+        } else if (event.surfaceOp !== undefined) {
+            const first = surface.indexOf(event.surfaceOp.startSeq);
+            const last = surface.indexOf(event.surfaceOp.endSeq);
+            if (first < 0 || last < first)
+                throw new Error("fold-context: summary plan surface span missing during replay");
+            removed = surface.slice(first, last + 1);
+            surface = [...surface.slice(0, first), event.seq, ...surface.slice(last + 1)];
+        }
         state = {
             ...state,
             cursor: event.seq,
@@ -202,25 +213,8 @@ export const sessionSummaryProjection: ProjectionDefinition<
                       ? false
                       : state.openTurn,
             lastHeaderSeq: event.type === "request/header" ? event.seq : state.lastHeaderSeq,
+            surface,
         };
-        let removed: number[] = [];
-        if (event.surfaceOp === "append")
-            state = { ...state, surface: [...state.surface, event.seq] };
-        else if (event.surfaceOp !== undefined) {
-            const first = state.surface.indexOf(event.surfaceOp.startSeq);
-            const last = state.surface.indexOf(event.surfaceOp.endSeq);
-            if (first < 0 || last < first)
-                throw new Error("fold-context: summary plan surface span missing during replay");
-            removed = state.surface.slice(first, last + 1);
-            state = {
-                ...state,
-                surface: [
-                    ...state.surface.slice(0, first),
-                    event.seq,
-                    ...state.surface.slice(last + 1),
-                ],
-            };
-        }
         if (event.type === "compaction/start")
             return {
                 ...state,
@@ -334,21 +328,26 @@ export const sessionSummaryProjection: ProjectionDefinition<
             return state;
         }
         if (event.type === "tool/result" || event.type === "tool/ptc-dispatch") {
-            const args =
-                event.type === "tool/result"
-                    ? state.calls[event.data.message.source.callId]
-                    : event.data.name === SUBMIT_SUMMARY_TOOL
-                      ? submissionArgumentsSchema.safeParse(event.data.arguments).data
-                      : undefined;
-            const calls = { ...state.calls };
-            if (event.type === "tool/result") delete calls[event.data.message.source.callId];
+            const isResult = event.type === "tool/result";
+            const callId = isResult ? event.data.message.source.callId : undefined;
+            const hasTrackedCall = callId !== undefined && Object.hasOwn(state.calls, callId);
+            const args = isResult
+                ? hasTrackedCall
+                    ? state.calls[callId]
+                    : undefined
+                : event.data.name === SUBMIT_SUMMARY_TOOL
+                  ? submissionArgumentsSchema.safeParse(event.data.arguments).data
+                  : undefined;
+            if (!hasTrackedCall && !args) return state;
+            const calls = hasTrackedCall ? { ...state.calls } : state.calls;
+            if (hasTrackedCall && callId !== undefined) delete calls[callId];
             if (
                 !args ||
                 state.active?.phase !== "requested" ||
                 args.checkpointId !== state.active.plan.checkpointId ||
                 !acceptedSubmission(event, args)
             )
-                return { ...state, calls };
+                return calls === state.calls ? state : { ...state, calls };
             return {
                 ...state,
                 calls,

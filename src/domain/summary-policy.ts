@@ -13,9 +13,19 @@ export interface ProjectionPolicy {
     execution?: "session" | "independent";
 }
 export function characterCount(text: string): number {
-    let count = 0;
-    for (const _character of text) count++;
-    return count;
+    const len = text.length;
+    let surrogates = 0;
+    for (let i = 0; i < len - 1; i++) {
+        const code = text.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+            const next = text.charCodeAt(i + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                surrogates++;
+                i++;
+            }
+        }
+    }
+    return len - surrogates;
 }
 const projectionPrefix = "[fold-context-projection:";
 const legacyProjectionPrefix = `${projectionPrefix}2 `;
