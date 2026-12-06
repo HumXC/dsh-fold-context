@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { defineTool } from "@deepseek-ai/dsh-tools";
+import { ToolExecutionPipeline } from "@deepseek-ai/dsh-tools/pipeline";
 import { loopFixture, call } from "./loop-fixture.mjs";
 import { temporaryRoot, png } from "./attachment-fixture.mjs";
 
@@ -125,6 +126,7 @@ test("real AgentLoop releases only selected attachment occurrences before recove
             },
         ],
     });
+    const pipeline = new ToolExecutionPipeline(world.ctx);
     world.ctx.tools.register(
         defineTool({
             name: "nested_file",
@@ -135,14 +137,21 @@ test("real AgentLoop releases only selected attachment occurrences before recove
                 render: (_args, value) => [{ type: "text", text: JSON.stringify(value) }],
             },
             execute: async (_args, exec) => {
-                const outcome = await world.ctx.tools.execute({
+                const prepared = await pipeline.prepare({
                     name: "context_expand",
                     arguments: { id: Number(ids[1]) },
                     callId: `${exec.callId}:child`,
+                    rootCallId: exec.rootCallId,
                     agent: exec.agent,
                     parent: exec.token,
+                    toolSet: exec.toolSet,
                     signal: exec.signal,
                 });
+                const dispatch =
+                    prepared.kind === "dispatch"
+                        ? await pipeline.dispatch(prepared.exec)
+                        : prepared;
+                const outcome = await pipeline.complete(prepared.exec, dispatch);
                 assert.equal(outcome.isError, false);
                 for (const context of outcome.additionalContexts ?? []) exec.deferContext(context);
                 return JSON.parse(outcome.content.find((block) => block.type === "text").text);

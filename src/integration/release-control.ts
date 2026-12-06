@@ -1,6 +1,7 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { createDeveloperMessage, type ContextFormed } from "@deepseek-ai/dsh-llm";
-import { SessionSeq, type Session } from "@deepseek-ai/dsh-session";
+import { SessionSeq } from "@deepseek-ai/dsh-session";
+import type { ProjectionHandle } from "@deepseek-ai/dsh-session-projection";
 import type { ContextCompressionEngine } from "./engine.js";
 import { observeSessionCut } from "./session-cut.js";
 import { RELEASE_CLEANUP_SOURCE, type ReleaseControlState } from "../domain/release-controls.js";
@@ -14,14 +15,12 @@ declare module "@deepseek-ai/dsh-llm" {
     }
 }
 
-function controls(ctx: Context, session: Session): ReleaseControlState {
-    const state = ctx.sessionProjections.stateOf(session, "contextReleaseControls");
-    if (state === undefined) throw new Error("fold-context: release control projection is missing");
-    return state;
-}
-
 /** Native empty developer records are durable but derive to no model message. */
-export function registerReleaseControlCleanup(ctx: Context, engine: ContextCompressionEngine) {
+export function registerReleaseControlCleanup(
+    ctx: Context,
+    engine: ContextCompressionEngine,
+    controls: ProjectionHandle<ReleaseControlState>,
+) {
     let enabled = true;
     ctx.effect(() => () => {
         enabled = false;
@@ -45,7 +44,7 @@ export function registerReleaseControlCleanup(ctx: Context, engine: ContextCompr
             const event = cut.events.get(seq);
             return event === undefined ? undefined : session.deriveEventMessage(event);
         };
-        for (const group of [...controls(ctx, session).groups].reverse()) {
+        for (const group of [...controls.stateOf(session).groups].reverse()) {
             if (
                 !group.calls.every(
                     (call) =>
@@ -75,13 +74,16 @@ export function registerReleaseControlCleanup(ctx: Context, engine: ContextCompr
             if (!enabled || signal.aborted || session.seq !== revision) break;
             const start = seqs[0]!;
             const end = seqs.at(-1)!;
+            const shadowedTokenCount = seqs.reduce((sum, seq) => {
+                const message = messageAt(seq);
+                return sum + (message ? ctx.tokenMeter.estimateMessage(message) : 0);
+            }, 0);
+            if (!engine.canPruneControlSafely(session, cut, Number(start), shadowedTokenCount))
+                continue;
             session.append("compaction/prune", {
                 shadowedRange: { start, end },
                 shadowedSeqs: seqs,
-                shadowedTokenCount: seqs.reduce((sum, seq) => {
-                    const message = messageAt(seq);
-                    return sum + (message ? ctx.tokenMeter.estimateMessage(message) : 0);
-                }, 0),
+                shadowedTokenCount,
             });
             const replacement = session.append(
                 "developer/message",

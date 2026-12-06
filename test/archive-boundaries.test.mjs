@@ -115,7 +115,7 @@ test("archive observation leases are released after a post-read cancellation", a
         controller.abort(new Error("isolated read cancelled"));
         return lease;
     };
-    const outcome = await f.ctx.tools.execute({
+    const outcome = await f.execute({
         name: "context_search",
         arguments: { query: "evidence" },
         agent: f.agent,

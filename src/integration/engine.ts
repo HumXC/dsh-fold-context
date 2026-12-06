@@ -2,11 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Context } from "@deepseek-ai/cordis";
 import type { Agent } from "@deepseek-ai/dsh-agent";
 import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
-import {
-    nativeCompactionConfig,
-    resolveFoldCompactionConfig,
-    type FoldCompactionConfig,
-} from "../config.js";
+import { nativeCompactionConfig, resolveFoldCompactionConfig } from "../config.js";
 import {
     summaryCandidates,
     sameSummaryRoute,
@@ -33,19 +29,42 @@ import {
 } from "@deepseek-ai/dsh-llm";
 import { estimateMessage } from "@deepseek-ai/dsh-token-meter/estimate";
 import { SessionSeq, type Session } from "@deepseek-ai/dsh-session";
+import type { ProjectionHandle } from "@deepseek-ai/dsh-session-projection";
 import { observeSessionCut, type SessionCut } from "./session-cut.js";
 import { registerReleaseFreshness, type ReleaseFreshness } from "./release-freshness.js";
 import { SessionSummaryCoordinator, hasSessionDriver } from "./session-summary.js";
 import { validateSummaryRange } from "../domain/summary-range.js";
-import { MAX_SUMMARY_STEPS, type SessionSummaryPlan } from "../domain/session-summary.js";
+import {
+    MAX_SUMMARY_STEPS,
+    sessionSummaryProjection,
+    type SessionSummaryPlan,
+    type SessionSummaryState,
+} from "../domain/session-summary.js";
 import { sessionSummaryStamp } from "../domain/summary-policy.js";
 import { ledgerProjection, type LedgerState } from "../domain/ledger.js";
-import { commitInlineReleases, estimateInlineReleases } from "./inline-release.js";
-import { releaseControlProjection, RELEASE_CLEANUP_SOURCE } from "../domain/release-controls.js";
-import { SESSION_SUMMARY_CLEANUP_SOURCE } from "../domain/session-summary-controls.js";
+import {
+    commitInlineReleases,
+    estimateAvailableAttachmentReleases,
+    estimateInlineReleases,
+    priceRouteMessage,
+} from "./inline-release.js";
+import {
+    releaseControlProjection,
+    RELEASE_CLEANUP_SOURCE,
+    type ReleaseControlState,
+} from "../domain/release-controls.js";
+import {
+    SESSION_SUMMARY_CLEANUP_SOURCE,
+    sessionSummaryControlsProjection,
+    type SessionSummaryControls,
+} from "../domain/session-summary-controls.js";
 import { registerReleaseControlCleanup } from "./release-control.js";
 import { hasSummaryBusinessEvidence, isSummaryControlNotice } from "../domain/summary-evidence.js";
-import { createPressureProjection, planningPressure } from "../domain/pressure.js";
+import {
+    createPressureProjection,
+    planningPressure,
+    type PressureState,
+} from "../domain/pressure.js";
 import { RELEASE_TARGET_KEY } from "../domain/release-report.js";
 import { planPressureBudget } from "../domain/pressure-budget.js";
 import {
@@ -63,6 +82,7 @@ import type { ReleasePolicy } from "../domain/planner.js";
 import type { PolicyOverrides } from "../domain/settings-catalog.js";
 import { selectedExclusions } from "../domain/exclusion.js";
 import { projectSummaryInput } from "../domain/summary-projection.js";
+import { estimateSessionInputChange } from "../domain/session-input-cost.js";
 import {
     planReleaseBatch,
     releaseCacheImpact,
@@ -133,6 +153,22 @@ function resolveEnginePolicy(
     };
 }
 
+interface EngineOptions {
+    policy: PolicyOverrides;
+    releasePolicy: Readonly<ReleasePolicy>;
+    readSummaryModels: () => SummaryModel[];
+    readPolicies: () => PolicyOverrides;
+    readSummaryPrompt: () => string;
+}
+
+interface EngineProjections {
+    ledger: ProjectionHandle<LedgerState>;
+    releaseControls: ProjectionHandle<ReleaseControlState>;
+    pressure: ProjectionHandle<PressureState>;
+    summary: ProjectionHandle<SessionSummaryState>;
+    summaryControls: ProjectionHandle<SessionSummaryControls>;
+}
+
 export class ContextCompressionEngine extends BasicCompactionEngine {
     readonly releasePolicy: Readonly<ReleasePolicy>;
     private readonly releaseFreshness: ReleaseFreshness;
@@ -166,32 +202,45 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         Session,
         { plan: SessionSummaryPlan; summary: string | null }
     >();
-    constructor(
+    static async create(ctx: Context, options: EngineOptions): Promise<ContextCompressionEngine> {
+        const [ledger, releaseControls, pressure, summary, summaryControls] = await Promise.all([
+            ctx.sessionProjections.register(ledgerProjection),
+            ctx.sessionProjections.register(releaseControlProjection),
+            ctx.sessionProjections.register(createPressureProjection(estimateMessage)),
+            ctx.sessionProjections.register(sessionSummaryProjection),
+            ctx.sessionProjections.register(sessionSummaryControlsProjection),
+        ]);
+        return new ContextCompressionEngine(ctx, options, {
+            ledger,
+            releaseControls,
+            pressure,
+            summary,
+            summaryControls,
+        });
+    }
+
+    private constructor(
         ctx: Context,
-        compaction: FoldCompactionConfig,
-        releasePolicy: Readonly<ReleasePolicy>,
-        summary: Partial<SummaryPolicy> = {},
-        scheduling: Partial<SchedulingPolicy> = {},
-        reminders: Partial<ReminderPolicy> = {},
-        private readonly readSummaryModels: () => SummaryModel[] = () => [],
-        private readonly readPolicies?: () => PolicyOverrides,
-        private readonly readSummaryPrompt: () => string = () => DEFAULT_SUMMARY_PROMPT,
+        private readonly options: EngineOptions,
+        private readonly projections: EngineProjections,
     ) {
-        ctx.sessionProjections.register(ledgerProjection);
-        ctx.sessionProjections.register(releaseControlProjection);
-        ctx.sessionProjections.register(createPressureProjection(estimateMessage));
-        const policy = resolveEnginePolicy({ compaction, summary, scheduling, reminders });
+        const policy = resolveEnginePolicy(options.policy);
         // The base owns overflow retry handling, including when ordinary automation is disabled.
         super(ctx, nativeCompactionConfig(policy.fold.summaryMaxTokens));
-        this.releasePolicy = releasePolicy;
+        this.releasePolicy = options.releasePolicy;
         this.releaseFreshness = registerReleaseFreshness(ctx);
         this.policyState = {
             ...policy,
-            models: structuredClone(this.readSummaryModels()),
-            promptBody: this.readSummaryPrompt(),
+            models: structuredClone(options.readSummaryModels()),
+            promptBody: options.readSummaryPrompt(),
         };
-        registerReleaseControlCleanup(ctx, this);
-        this.sessionSummaries = new SessionSummaryCoordinator(ctx, this);
+        registerReleaseControlCleanup(ctx, this, projections.releaseControls);
+        this.sessionSummaries = new SessionSummaryCoordinator(
+            ctx,
+            this,
+            projections.summary,
+            projections.summaryControls,
+        );
     }
     private withPolicy<T>(session: Session, operation: () => T, refresh = true): T {
         if (this.policyScope.getStore()?.session === session) return operation();
@@ -200,25 +249,27 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             this.state(session).activeStart !== null || this.hasSessionSummaryWork(session);
         let snapshot = pinned ?? this.policyState;
         if (!pinned || (refresh && !active)) {
-            const policy = this.readPolicies?.();
             snapshot = {
-                ...(policy ? resolveEnginePolicy(structuredClone(policy)) : snapshot),
-                models: structuredClone(this.readSummaryModels()),
-                promptBody: this.readSummaryPrompt(),
+                ...resolveEnginePolicy(structuredClone(this.options.readPolicies())),
+                models: structuredClone(this.options.readSummaryModels()),
+                promptBody: this.options.readSummaryPrompt(),
             };
             this.sessionPolicies.set(session, snapshot);
             this.policyState = snapshot;
         }
         return this.policyScope.run({ session, snapshot }, operation);
     }
+    withSessionPolicy<T>(session: Session, operation: () => T): T {
+        return this.withPolicy(session, operation, false);
+    }
     override compactRegion(...args: Parameters<BasicCompactionEngine["compactRegion"]>) {
         return this.withPolicy(args[2].session, () => super.compactRegion(...args));
     }
-    state(session: Session) {
-        const state = this.ctx.sessionProjections.stateOf(session, "contextCompression");
-        if (state === undefined)
-            throw new Error("fold-context: ledger projection is not registered");
-        return state;
+    state(session: Session): LedgerState {
+        return this.projections.ledger.stateOf(session);
+    }
+    sessionSummaryState(session: Session): SessionSummaryState {
+        return this.projections.summary.stateOf(session);
     }
     hasSummaryRequest(session: Session): boolean {
         const state = this.state(session);
@@ -230,7 +281,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         );
     }
     sessionSummaryStatus(session: Session) {
-        const active = this.sessionSummaries.state(session).active;
+        const active = this.sessionSummaryState(session).active;
         if (!active) return null;
         return {
             checkpointId: active.plan.checkpointId,
@@ -302,6 +353,8 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         signal: AbortSignal,
     ) {
         if (await this.sessionSummaries.prepare(agent, { start, end }, signal)) return null;
+        const candidates = summaryCandidates(this.policySnapshot.models, conversationRoute(agent));
+        if (!candidates.some((item) => !item.onlyWhenSessionMatches)) return null;
         return super.compactRegion(start, end, agent, signal);
     }
     commitSessionSummary(
@@ -376,7 +429,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                     Math.max(1, Math.ceil(budget.threshold / 64))) >=
                 budget.safety
         )
-            return this.compactPressure(agent, signal, requested, budget);
+            return this.compactForFoldPressure(agent, signal, requested, budget);
         // Capture independent work BEFORE this batch. Its own replacements cannot
         // prove that the rebuild was already paid when reconsidering a summary.
         using cut = await observeSessionCut(this.ctx, agent.session, signal);
@@ -427,18 +480,33 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             return null;
         const source = event.data.message.source;
         if (source.kind !== "model") return null;
+        const { inputTokens, cacheReadTokens, cacheWriteTokens } = event.data.usage;
+        // Explicit-write providers (e.g. Anthropic) report cacheWriteTokens, so only
+        // cacheReadTokens + cacheWriteTokens warm the next prefix. Implicit-caching
+        // providers (e.g. DeepSeek, OpenAI, Gemini) omit cacheWriteTokens while
+        // automatically caching the sent inputTokens for the next request.
+        const cachedPrefixTokens =
+            cacheReadTokens === undefined && cacheWriteTokens === undefined
+                ? undefined
+                : cacheWriteTokens !== undefined
+                  ? (cacheReadTokens ?? 0) + cacheWriteTokens
+                  : cacheReadTokens! + inputTokens;
         return {
             routeSignature: JSON.stringify([routed.provider, routed.model]),
             usageRouteSignature: JSON.stringify([source.provider, source.model]),
-            cacheReadTokens: event.data.usage.cacheReadTokens,
-            // The counters are disjoint. Both contribute to the next request's warm prefix.
-            cachedPrefixTokens:
-                event.data.usage.cacheReadTokens === undefined &&
-                event.data.usage.cacheWriteTokens === undefined
-                    ? undefined
-                    : (event.data.usage.cacheReadTokens ?? 0) +
-                      (event.data.usage.cacheWriteTokens ?? 0),
+            cacheReadTokens,
+            cachedPrefixTokens,
         };
+    }
+    private isOwnRewrite(cut: SessionCut, seq: number): boolean {
+        const event = cut.events.get(seq);
+        const preceding = cut.events.get(seq - 1);
+        return (
+            (preceding?.type === "compaction/prune" && RELEASE_TARGET_KEY in preceding.data) ||
+            (event?.type === "developer/message" &&
+                (event.data.message.source.kind === RELEASE_CLEANUP_SOURCE ||
+                    event.data.message.source.kind === SESSION_SUMMARY_CLEANUP_SOURCE))
+        );
     }
     private cacheHitEstimates(session: Session, cut: SessionCut, rebuildStartSeq: number | null) {
         const cache = this.cacheEvidence(session, cut);
@@ -449,29 +517,70 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             cache.cachedPrefixTokens === undefined ||
             cache.routeSignature !== cache.usageRouteSignature ||
             usageSeq === null
-        ) return undefined;
-        // An older usage sample cannot price newly submitted (or restored) tool results.
+        )
+            return undefined;
+        // An older usage sample cannot price newly submitted (or restored) tool results,
+        // and our own releases/cleanups must never fabricate zero-hit rebuild credit.
         if (
             measurement.nodes.some(
                 ({ seq }) =>
                     seq > usageSeq &&
-                    cut.events.get(seq)?.type === "tool/result" &&
-                    !this.releaseFreshness.isFresh(session, seq),
+                    (this.isOwnRewrite(cut, seq) ||
+                        (cut.events.get(seq)?.type === "tool/result" &&
+                            !this.releaseFreshness.isFresh(session, seq))),
             )
-        ) return undefined;
+        )
+            return undefined;
         const headerTokens = measurement.totalTokens - measurement.surfaceTokens;
         let available = Math.max(0, cache.cachedPrefixTokens - headerTokens);
         const cutoff = measurement.nodes.findIndex((node) => node.seq === rebuildStartSeq);
         const hits = new Map<number, number>();
         for (const [index, node] of measurement.nodes.entries()) {
-            if (node.seq >= usageSeq || (cutoff >= 0 && index >= cutoff) || available <= 0)
-                break;
+            if (node.seq >= usageSeq || (cutoff >= 0 && index >= cutoff) || available <= 0) break;
             if (this.releaseFreshness.isFresh(session, node.seq)) break;
             const hit = Math.min(node.tokens, available);
             hits.set(node.seq, hit);
             available -= hit;
         }
         return hits;
+    }
+    canPruneControlSafely(
+        session: Session,
+        cut: SessionCut,
+        firstSeq: number,
+        removedTokens: number,
+    ): boolean {
+        return this.withPolicy(
+            session,
+            () => {
+                const measurement = this.measurement(session);
+                const usageSeq = measurement.usageSeq;
+                if (usageSeq === null || firstSeq >= usageSeq) return true;
+                const startIndex = cut.surface.indexOf(SessionSeq(firstSeq));
+                if (startIndex < 0) return false;
+                if (cut.surface.slice(0, startIndex).some((seq) => Number(seq) > usageSeq))
+                    return true;
+                const r = this.routeCosts(session).cacheReadRatio;
+                if (r >= 1) return true;
+                const cacheHits = this.cacheHitEstimates(session, cut, null);
+                const nodeStart = measurement.nodes.findIndex((node) => node.seq === firstSeq);
+                if (nodeStart < 0) return true;
+                let lostHits = 0;
+                for (let index = nodeStart; index < measurement.nodes.length; index++) {
+                    const node = measurement.nodes[index]!;
+                    if (cacheHits === undefined) {
+                        if (!this.releaseFreshness.isFresh(session, node.seq))
+                            lostHits += node.tokens;
+                    } else {
+                        lostHits += cacheHits.get(node.seq) ?? 0;
+                    }
+                }
+                return (
+                    estimateSessionInputChange(removedTokens, lostHits, r).firstRequestSaving >= 0
+                );
+            },
+            false,
+        );
     }
     private rebuildEvidence(session: Session, cut: SessionCut) {
         const measured = this.measurement(session);
@@ -487,16 +596,8 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         ) {
             for (const node of measured.nodes) {
                 const event = cut.events.get(node.seq);
-                const preceding = cut.events.get(node.seq - 1);
-                const ownRelease =
-                    preceding?.type === "compaction/prune" && RELEASE_TARGET_KEY in preceding.data;
-                const ownCleanup =
-                    event?.type === "developer/message" &&
-                    (event.data.message.source.kind === RELEASE_CLEANUP_SOURCE ||
-                        event.data.message.source.kind === SESSION_SUMMARY_CLEANUP_SOURCE);
                 if (
-                    !ownRelease &&
-                    !ownCleanup &&
+                    !this.isOwnRewrite(cut, node.seq) &&
                     node.seq > measured.usageSeq &&
                     event?.surfaceOp !== undefined &&
                     event.surfaceOp !== "append"
@@ -545,24 +646,33 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                 cacheSuffix += node.tokens;
             else if (cacheHits !== undefined) cacheSuffix += cacheHits.get(node.seq) ?? 0;
         }
+        const scale = measurement.densityScale;
         return estimate.replacements.flatMap((item) => {
             const index = positions.get(item.seq);
             if (index === undefined) return [];
             const before = measurement.nodes[index]!.tokens;
-            return [{
-                seq: item.seq,
-                savingTokens: Math.max(0, Math.min(before, item.beforeTokens - item.afterTokens)),
-                replacementTokens: Math.max(0, before + item.afterTokens - item.beforeTokens),
-                suffixTokens: suffixes[index]!,
-                cacheSuffixTokens: cacheSuffixes[index]!,
-                ...(cacheHits === undefined
-                    ? {}
-                    : { cacheableOriginalTokens: cacheHits.get(item.seq) ?? 0 }),
-                fresh: this.releaseFreshness.isFresh(session, item.seq),
-                rebuildPaid:
-                    rebuildFrom >= 0 &&
-                    (surfacePositions.get(item.seq) ?? -1) >= rebuildFrom,
-            }];
+            const rawDelta = item.beforeTokens - item.afterTokens;
+            const savingTokens =
+                rawDelta > 0 ? Math.max(0, Math.min(before, Math.round(rawDelta * scale))) : 0;
+            const replacementTokens =
+                rawDelta >= 0
+                    ? Math.max(0, before - savingTokens)
+                    : Math.max(0, before + Math.round(-rawDelta * scale));
+            return [
+                {
+                    seq: item.seq,
+                    savingTokens,
+                    replacementTokens,
+                    suffixTokens: suffixes[index]!,
+                    cacheSuffixTokens: cacheSuffixes[index]!,
+                    ...(cacheHits === undefined
+                        ? {}
+                        : { cacheableOriginalTokens: cacheHits.get(item.seq) ?? 0 }),
+                    fresh: this.releaseFreshness.isFresh(session, item.seq),
+                    rebuildPaid:
+                        rebuildFrom >= 0 && (surfacePositions.get(item.seq) ?? -1) >= rebuildFrom,
+                },
+            ];
         });
     }
     private releasePlan(
@@ -596,19 +706,19 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         };
     }
     private observedGrowth(session: Session): number | undefined {
-        const effect = this.pressureState(session).effect;
+        const pressure = this.pressureState(session);
         const route = session.requestHeader()?.config;
         if (
-            !effect ||
-            effect.route?.provider !== route?.provider ||
-            effect.route?.model !== route?.model
+            pressure.route === null ||
+            pressure.route.provider !== route?.provider ||
+            pressure.route.model !== route?.model
         )
             return undefined;
-        const steps = this.committedStepsAfter(this.state(session), effect.seq);
-        const baseline = effect.observedPromptTokens ?? effect.afterTokens;
-        if (steps < 2 || baseline === null) return undefined;
-        const growth = this.measurement(session).totalTokens - baseline;
-        return growth > 0 ? Math.max(1, Math.ceil(growth / steps)) : undefined;
+        if (pressure.growthSamples.length >= 2) {
+            const total = pressure.growthSamples.reduce((sum, sample) => sum + sample, 0);
+            return Math.max(1, Math.ceil(total / pressure.growthSamples.length));
+        }
+        return undefined;
     }
     private async releaseBatch(
         agent: Agent,
@@ -630,7 +740,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             cut,
         );
         if (released > 0) {
-            await this.ctx.parallel("session/flush", session);
+            await this.ctx.sessions.flush(session);
             signal.throwIfAborted();
         }
         return released;
@@ -664,11 +774,8 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             );
         });
     }
-    private pressureState(session: Session) {
-        const state = this.ctx.sessionProjections.stateOf(session, "contextCompressionPressure");
-        if (state === undefined)
-            throw new Error("fold-context: pressure projection is not registered");
-        return state;
+    pressureState(session: Session): PressureState {
+        return this.projections.pressure.stateOf(session);
     }
     pressureStatus(session: Session) {
         const state = this.pressureState(session);
@@ -678,7 +785,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         );
         return { ...pressure, retentionPenalty: state.retentionPenalty, effect: state.effect };
     }
-    private measurement(session: Session) {
+    measurement(session: Session) {
         const native = this.ctx.tokenMeter.measure(session);
         return { ...native, ...planningPressure(this.pressureState(session), native) };
     }
@@ -714,14 +821,16 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
     private retentionTokens(session: Session, retain: number, threshold: number) {
         const state = this.pressureState(session);
         const effect = state.effect;
+        const lowestSinceCompaction =
+            effect?.minObservedPromptTokens ?? effect?.observedPromptTokens ?? null;
         const missedTarget =
-            effect?.observedPromptTokens !== null &&
-            effect?.observedPromptTokens !== undefined &&
-            effect.observedPromptTokens >= threshold &&
-            effect.route?.provider === state.route?.provider &&
-            effect.route?.model === state.route?.model;
+            lowestSinceCompaction !== null &&
+            lowestSinceCompaction >= threshold &&
+            effect?.route?.provider === state.route?.provider &&
+            effect?.route?.model === state.route?.model;
         // A provider-confirmed budget miss uses the widest balanced prefix on the next pass.
         // Repeating a fixed half-tail can otherwise strand the same expensive replay forever.
+        // Once primary pressure drops below threshold, the miss is resolved and normal retention resumes.
         return missedTarget ? 0 : Math.floor(retain / 2 ** state.retentionPenalty);
     }
     private protectedTailStart(session: Session, cut: SessionCut) {
@@ -778,7 +887,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                 toolPairingBalancedBefore(session, SessionSeq(seq)),
         });
     }
-    private async compactPressure(
+    private async compactForFoldPressure(
         agent: Agent,
         signal: AbortSignal,
         requested: boolean,
@@ -786,7 +895,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
     ) {
         using initialCut = await observeSessionCut(this.ctx, agent.session, signal);
         if (!initialCut.current(agent.session)) return null;
-        const opportunity = this.rebuildEvidence(agent.session, initialCut);
+        let opportunity = this.rebuildEvidence(agent.session, initialCut);
         let measured = this.measurement(agent.session);
         if ((await this.releaseBatch(agent, signal, "pressure")) > 0) {
             const refreshed = await this.pressureBudget(agent, signal);
@@ -796,8 +905,14 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         measured = this.measurement(agent.session);
         const pruner = this.ctx.get("toolResultPruner");
         if (pruner !== undefined) {
+            const beforePruneSeq = agent.session.seq;
             pruner.pruneSession(agent.session);
             measured = this.measurement(agent.session);
+            if (agent.session.seq !== beforePruneSeq) {
+                using postPruneCut = await observeSessionCut(this.ctx, agent.session, signal);
+                if (postPruneCut.current(agent.session))
+                    opportunity = this.rebuildEvidence(agent.session, postPruneCut);
+            }
         }
         const safetyPressure = () =>
             measured.totalTokens +
@@ -805,7 +920,10 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                     Math.max(1, Math.ceil(budget.threshold / 64))) >=
             budget.safety;
         if (!safetyPressure()) {
-            if (measured.totalTokens < budget.threshold || (!requested && !this.autoEnabled))
+            if (
+                (!requested && measured.totalTokens < budget.threshold) ||
+                (!requested && !this.autoEnabled)
+            )
                 return null;
             const scheduled = await this.inspectSchedule(agent, signal, opportunity);
             signal.throwIfAborted();
@@ -950,15 +1068,22 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         signal?.throwIfAborted();
         const session = agent.session;
         const header = session.requestHeader()?.config;
-        const info = this.reminderPolicy.enabled && header?.provider && header.model
-            ? await this.pressureModelInfo(header.provider, header.model, signal)
-            : null;
+        const info =
+            this.reminderPolicy.enabled && header?.provider && header.model
+                ? await this.pressureModelInfo(header.provider, header.model, signal)
+                : null;
         signal?.throwIfAborted();
         const initialState = this.state(session);
+        const compactionBusy =
+            initialState.activeStart !== null || this.hasSessionSummaryWork(session);
         const hasCandidates =
             this.reminderPolicy.enabled &&
-            initialState.activeStart === null &&
-            initialState.entries.some((entry) => entry.role === "tool" && entry.status === "available");
+            !compactionBusy &&
+            initialState.entries.some(
+                (entry) =>
+                    entry.status === "available" &&
+                    (entry.role === "tool" || entry.role === "image" || entry.role === "file"),
+            );
         using cut = hasCandidates ? await observeSessionCut(this.ctx, session, signal) : null;
         const state = this.state(session);
         if (cut !== null && !cut.current(session)) {
@@ -975,38 +1100,139 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         const current = session.requestHeader()?.config;
         const threshold =
             info !== null &&
-            header?.provider && header.model &&
+            header?.provider &&
+            header.model &&
             current?.provider === header.provider &&
             current.model === header.model &&
             current.maxTokens === header.maxTokens
-                ? this.modelPressureBudget(info.context?.contextWindow, header.provider, header.model)?.threshold ?? null
+                ? (this.modelPressureBudget(
+                      info.context?.contextWindow,
+                      header.provider,
+                      header.model,
+                  )?.threshold ?? null)
                 : null;
         const measurement = this.measurement(session);
-        const replacements = cut === null
-            ? []
-            : this.releaseCandidates(
-                  session, state, cut, this.rebuildEvidence(session, cut).rebuildStartSeq, "available_tools",
-              );
+        const rebuildStartSeq =
+            cut === null ? null : this.rebuildEvidence(session, cut).rebuildStartSeq;
+        const replacements =
+            cut === null
+                ? []
+                : this.releaseCandidates(session, state, cut, rebuildStartSeq, "available_tools");
         const releases = new Map(replacements.map((candidate) => [candidate.seq, candidate]));
+        const attachmentReleases =
+            cut === null
+                ? new Map()
+                : estimateAvailableAttachmentReleases(this.ctx, session, state, cut);
+        let attachmentCacheLookup:
+            | {
+                  positions: Map<number, number>;
+                  suffixes: number[];
+                  cacheSuffixes: number[];
+                  cacheHits: Map<number, number> | undefined;
+                  surfacePositions: Map<number, number>;
+                  rebuildFrom: number;
+              }
+            | undefined;
+        if (cut !== null && attachmentReleases.size > 0) {
+            const rebuildFrom = rebuildStartSeq == null ? -1 : cut.surface.indexOf(rebuildStartSeq);
+            const surfacePositions = new Map(cut.surface.map((seq, index) => [seq, index]));
+            const positions = new Map(
+                measurement.nodes.map((node, index) => [Number(node.seq), index]),
+            );
+            const suffixes = new Array<number>(measurement.nodes.length);
+            const cacheSuffixes = new Array<number>(measurement.nodes.length);
+            const cacheHits = this.cacheHitEstimates(session, cut, rebuildStartSeq);
+            let suffix = 0;
+            let cacheSuffix = 0;
+            for (let index = measurement.nodes.length - 1; index >= 0; index--) {
+                const node = measurement.nodes[index]!;
+                suffixes[index] = suffix;
+                cacheSuffixes[index] = cacheSuffix;
+                suffix += node.tokens;
+                const surfaceIndex = surfacePositions.get(Number(node.seq)) ?? -1;
+                if (
+                    cacheHits === undefined &&
+                    (rebuildFrom < 0 || surfaceIndex < rebuildFrom) &&
+                    !this.releaseFreshness.isFresh(session, Number(node.seq))
+                )
+                    cacheSuffix += node.tokens;
+                else if (cacheHits !== undefined) cacheSuffix += cacheHits.get(node.seq) ?? 0;
+            }
+            attachmentCacheLookup = {
+                positions,
+                suffixes,
+                cacheSuffixes,
+                cacheHits,
+                surfacePositions,
+                rebuildFrom,
+            };
+        }
+        const scale = measurement.densityScale;
         const candidates = state.entries.flatMap((entry) => {
-            if (entry.role !== "tool" || entry.status !== "available" || entry.currentSeq === null)
-                return [];
-            const release = releases.get(entry.currentSeq);
-            if (release === undefined) return [];
-            return [{
-                id: entry.id,
-                tool: entry.tool,
-                preview: entry.preview,
-                tokens: release.savingTokens,
-                ageSteps: Math.max(0, state.businessSteps - entry.admittedAtBusinessStep),
-                lostCacheHitTokens: releaseCacheImpact(release).lostHits,
-                seq: release.seq,
-            }];
+            if (entry.status !== "available" || entry.currentSeq === null) return [];
+            if (entry.role === "tool") {
+                const release = releases.get(entry.currentSeq);
+                if (release === undefined) return [];
+                return [
+                    {
+                        id: entry.id,
+                        tool: entry.tool,
+                        preview: entry.preview,
+                        tokens: release.savingTokens,
+                        ageSteps: Math.max(0, state.businessSteps - entry.admittedAtBusinessStep),
+                        lostCacheHitTokens: releaseCacheImpact(release).lostHits,
+                        seq: release.seq,
+                    },
+                ];
+            }
+            if ((entry.role === "image" || entry.role === "file") && attachmentCacheLookup) {
+                const priced = attachmentReleases.get(entry.id);
+                if (priced === undefined) return [];
+                const index = attachmentCacheLookup.positions.get(priced.seq);
+                if (index === undefined) return [];
+                const before = measurement.nodes[index]!.tokens;
+                const rawDelta = priced.beforeTokens - priced.afterTokens;
+                const savingTokens =
+                    rawDelta > 0 ? Math.max(0, Math.min(before, Math.round(rawDelta * scale))) : 0;
+                const replacementTokens = Math.max(0, before - savingTokens);
+                const candidate: ReleaseCandidate = {
+                    seq: priced.seq,
+                    savingTokens,
+                    replacementTokens,
+                    suffixTokens: attachmentCacheLookup.suffixes[index]!,
+                    cacheSuffixTokens: attachmentCacheLookup.cacheSuffixes[index]!,
+                    ...(attachmentCacheLookup.cacheHits === undefined
+                        ? {}
+                        : {
+                              cacheableOriginalTokens:
+                                  attachmentCacheLookup.cacheHits.get(priced.seq) ?? 0,
+                          }),
+                    fresh: this.releaseFreshness.isFresh(session, priced.seq),
+                    rebuildPaid:
+                        attachmentCacheLookup.rebuildFrom >= 0 &&
+                        (attachmentCacheLookup.surfacePositions.get(priced.seq) ?? -1) >=
+                            attachmentCacheLookup.rebuildFrom,
+                };
+                return [
+                    {
+                        id: entry.id,
+                        tool: entry.tool,
+                        preview: entry.preview,
+                        tokens: savingTokens,
+                        ageSteps: Math.max(0, state.businessSteps - entry.admittedAtBusinessStep),
+                        lostCacheHitTokens: releaseCacheImpact(candidate).lostHits,
+                        seq: priced.seq,
+                    },
+                ];
+            }
+            return [];
         });
         const coveredIds = new Set(state.lastSummary?.ids ?? []);
         const summarySeq = state.entries.some(
             (entry) =>
-                entry.role === "tool" && entry.status === "summarized" && coveredIds.has(entry.id),
+                (entry.role === "tool" || entry.role === "image" || entry.role === "file") &&
+                entry.status === "summarized" &&
+                coveredIds.has(entry.id),
         )
             ? state.lastSummary!.seq
             : 0;
@@ -1019,7 +1245,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                 previous: state.reminderState,
                 progressSeq: state.lastReleaseProgressSeq,
                 summarySeq,
-                activeCompaction: state.activeStart !== null,
+                activeCompaction: state.activeStart !== null || this.hasSessionSummaryWork(session),
                 pressure:
                     threshold !== null && threshold > 0
                         ? measurement.totalTokens / threshold
@@ -1028,11 +1254,6 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             this.reminderPolicy,
         );
         return { ...plan, businessSteps: state.businessSteps, thresholdTokens: threshold };
-    }
-    private committedStepsAfter(state: LedgerState, seq: number): number {
-        return state.numbering.slots.filter(
-            (slot) => slot.role === "assistant" && slot.sourceSeq !== null && slot.sourceSeq > seq,
-        ).length;
     }
     private latestFailure(_session: Session, state: LedgerState): SchedulingSnapshot["failure"] {
         const failure = state.lastSummaryFailure;
@@ -1208,7 +1429,8 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             if (selection !== null) {
                 const projected = this.summaryProjection(input, agent, revision, images).messages;
                 const projectedTokens = projected.reduce(
-                    (total, message) => total + this.ctx.tokenMeter.estimateMessage(message),
+                    (total, message) =>
+                        total + priceRouteMessage(this.ctx, message, undefined, target),
                     0,
                 );
                 const instruction = createUserMessage({
@@ -1245,14 +1467,15 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             };
         }
         const cacheHits = this.cacheHitEstimates(session, cut, opportunity.rebuildStartSeq);
-        const firstChangedIndex = measurement.nodes.findIndex((node) => node.seq === selection?.start);
+        const firstChangedIndex = measurement.nodes.findIndex(
+            (node) => node.seq === selection?.start,
+        );
         const cacheableSuffixTokens =
             cacheHits === undefined || firstChangedIndex < 0
                 ? undefined
-                : measurement.nodes.slice(firstChangedIndex).reduce(
-                      (total, node) => total + (cacheHits.get(node.seq) ?? 0),
-                      0,
-                  );
+                : measurement.nodes
+                      .slice(firstChangedIndex)
+                      .reduce((total, node) => total + (cacheHits.get(node.seq) ?? 0), 0);
         const filterInputTokens = summaryInput?.totalTokens ?? 0;
         const usage = this.cacheEvidence(session, cut);
         const cacheState =
@@ -1264,6 +1487,14 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         const requested = this.hasSummaryRequest(session);
         const totalTokens = Math.max(measurement.totalTokens, measurement.surfaceTokens);
         const selectedTokens = selectedNodes.reduce((total, node) => total + node.tokens, 0);
+        const queuedMarked = excluded.filter((entry) => entry.status === "queued");
+        const markedSeqs = new Set(
+            queuedMarked.flatMap((entry) => (entry.currentSeq === null ? [] : [entry.currentSeq])),
+        );
+        const markedTokens = selectedNodes.reduce(
+            (total, node) => total + (markedSeqs.has(node.seq) ? node.tokens : 0),
+            0,
+        );
         const plan = planScheduledCompaction(
             {
                 trigger: requested ? "model_request" : "backlog",
@@ -1271,12 +1502,14 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                 selectedTokens,
                 prefixTokens: firstSystemSeq === undefined ? 0 : measurement.nodes[0]!.tokens,
                 filterInputTokens,
-                summarySourceTokens: summaryInput?.execution === "independent"
-                    ? Math.min(selectedTokens, Math.max(0, summaryInput.historyTokens))
-                    : selectedTokens,
-                markedIds: excluded
-                    .filter((entry) => entry.status === "queued")
-                    .map((entry) => entry.id),
+                summarySourceTokens:
+                    summaryInput?.execution === "independent"
+                        ? Math.min(selectedTokens, Math.max(0, summaryInput.historyTokens))
+                        : selectedTokens,
+                markedIds: queuedMarked.map((entry) => entry.id),
+                markedTokens,
+                summaryExecution: summaryInput?.execution ?? "independent",
+                summaryFramingTokens: summaryInput?.framingTokens ?? 0,
                 routeSignature: JSON.stringify({
                     request: {
                         provider: routed.provider,

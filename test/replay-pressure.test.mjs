@@ -13,7 +13,7 @@ import { ledgerProjection } from "../lib/domain/ledger.js";
 import { releaseControlProjection } from "../lib/domain/release-controls.js";
 
 const signal = () => new AbortController().signal;
-const stateOf = (f) => f.ctx.sessionProjections.stateOf(f.session, "contextCompressionPressure");
+const stateOf = (f) => f.engine.pressureState(f.session);
 
 test("shared projections replay and accept new events after the registering engine unloads", async (t) => {
     const f = await fixture();
@@ -23,10 +23,10 @@ test("shared projections replay and accept new events after the registering engi
     const remaining = f.ctx.plugin({
         name: "remaining-projection-consumer",
         inject: ["sessionProjections"],
-        apply(ctx) {
-            ctx.sessionProjections.register(ledgerProjection);
-            ctx.sessionProjections.register(releaseControlProjection);
-            ctx.sessionProjections.register(
+        async apply(ctx) {
+            await ctx.sessionProjections.register(ledgerProjection);
+            await ctx.sessionProjections.register(releaseControlProjection);
+            await ctx.sessionProjections.register(
                 createPressureProjection((message) => f.meter.estimateMessage(message)),
             );
         },
@@ -494,9 +494,6 @@ test("pressure state survives cached hydration and fork with an unverified compa
     const fork = f.sessions.fork(f.session);
     for (const session of [cold, fork]) {
         assert.deepEqual(f.engine.pressureStatus(session), expected);
-        assert.deepEqual(
-            f.ctx.sessionProjections.stateOf(session, "contextCompressionPressure").snapshots,
-            stateOf(f).snapshots,
-        );
+        assert.deepEqual(f.engine.pressureState(session).snapshots, stateOf(f).snapshots);
     }
 });

@@ -14,6 +14,7 @@ import {
     submissionArgumentsSchema,
     summaryHash,
 } from "../lib/domain/session-summary.js";
+import { sessionSummaryControlsProjection } from "../lib/domain/session-summary-controls.js";
 
 const MATCHING = [
     { provider: "test", model: "mock", preferWhenSessionMatches: true, useSessionAgent: true },
@@ -27,8 +28,7 @@ const BUSINESS =
 const reply = (text) => ({ blocks: [{ type: "text", text }] });
 const signal = () => new AbortController().signal;
 const eventsOf = (handle) => handle.agent.session.snapshotEvents();
-const stateOf = (f, handle) =>
-    f.ctx.sessionProjections.stateOf(handle.agent.session, "contextSessionSummary");
+const stateOf = (f, handle) => f.engine.sessionSummaryState(handle.agent.session);
 const fold = (events, initial = sessionSummaryProjection.init()) =>
     events.reduce((state, event) => sessionSummaryProjection.apply(state, event), initial);
 const json = (value) => JSON.parse(JSON.stringify(value));
@@ -71,7 +71,6 @@ async function isolated(t, options = {}) {
     });
     const open = async (extra = {}) => {
         const world = await loopFixture(root, {
-            strictSession: true,
             summaryModels: MATCHING,
             ...options,
             ...extra,
@@ -434,7 +433,7 @@ test(
         assertOneCheckpoint(eventsOf(handle), plan);
         assert.equal(stateOf(f, handle).active.summary, SUMMARY);
         assert.equal(stateOf(f, handle).active.phase, "committed");
-        const retired = await f.ctx.tools.execute({
+        const retired = await f.execute({
             name: SUBMIT_SUMMARY_TOOL,
             arguments: { checkpointId: plan.checkpointId, summary: SUMMARY },
             callId: "retired-checkpoint",
@@ -849,17 +848,13 @@ for (const variant of [
             assert.equal(checkpointEvents(eventsOf(handle)).length, 1);
             assert.deepEqual(fold(json(eventsOf(handle))), json(stateOf(f, handle)));
             await f.flush(handle);
+            const controls = await f.ctx.sessionProjections.register(
+                sessionSummaryControlsProjection,
+            );
             const fork = f.ctx.sessions.fork(handle.agent.session);
             await f.ctx.sessions.flush(fork);
-            await f.persistence.flush();
             assert.deepEqual(fork.deriveMessages(), handle.agent.session.deriveMessages());
-            assert.deepEqual(
-                f.ctx.sessionProjections.stateOf(fork, "contextSessionSummaryControls"),
-                f.ctx.sessionProjections.stateOf(
-                    handle.agent.session,
-                    "contextSessionSummaryControls",
-                ),
-            );
+            assert.deepEqual(controls.stateOf(fork), controls.stateOf(handle.agent.session));
         },
     );
 }

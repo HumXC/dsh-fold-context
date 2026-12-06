@@ -19,10 +19,7 @@ const candidate = (overrides = {}) => ({
 
 test("normalized cycle costs replace configured request horizons", () => {
     const policy = resolveSchedulingPolicy();
-    assert.deepEqual(Object.keys(policy).sort(), [
-        "cacheReadRatio",
-        "releasePreference",
-    ]);
+    assert.deepEqual(Object.keys(policy).sort(), ["cacheReadRatio", "releasePreference"]);
     const plan = planScheduledCompaction(candidate());
     assert.ok(Number.isFinite(plan.currentUnitCost));
     assert.ok(plan.bestUnitCost <= plan.currentUnitCost);
@@ -38,7 +35,10 @@ test("more expensive cache never pushes the bounded execution deadline later", (
         assert.ok(plan.latestStartTokens <= lastDeadline);
         lastDeadline = plan.latestStartTokens;
         assert.equal(plan.effectiveCacheReadRatio, cacheReadRatio);
-        assert.ok(Math.abs(plan.initialRebuildPenalty - plan.rebuiltSuffixTokens * (1 - cacheReadRatio)) < 1e-9);
+        assert.ok(
+            Math.abs(plan.initialRebuildPenalty - plan.rebuiltSuffixTokens * (1 - cacheReadRatio)) <
+                1e-9,
+        );
     }
 });
 
@@ -59,19 +59,28 @@ test("pressure urgency grows monotonically and safety overrides adverse costs", 
     assert.equal(executed, true);
 });
 
-test("summary request framing does not change session input savings", () => {
-    const base = candidate({ selectedTokens: 209, summarySourceTokens: 209, forceSafety: "pressure" });
+test("summary request framing does not change session input savings but enters cycle cost", () => {
+    const base = candidate({
+        selectedTokens: 209,
+        summarySourceTokens: 209,
+        forceSafety: "pressure",
+    });
     const short = planScheduledCompaction({ ...base, filterInputTokens: 632 });
     const long = planScheduledCompaction({ ...base, filterInputTokens: 2610 });
     assert.equal(short.predictedSummaryTokens, 42);
     assert.equal(long.filterInputTokens, 2610);
     assert.equal(long.reason, "safety_pressure");
     assert.deepEqual(long.inputCost, short.inputCost);
-    assert.equal(long.currentUnitCost, short.currentUnitCost);
+    assert.ok(long.summaryCallCost > short.summaryCallCost);
+    assert.ok(long.currentUnitCost > short.currentUnitCost);
 });
 
 test("partial hits only charge for the changed cached prefix and release preference does not alter compression", () => {
-    const base = candidate({ totalTokens: 15000, headerOverheadTokens: 3000, cacheableSuffixTokens: 5000 });
+    const base = candidate({
+        totalTokens: 15000,
+        headerOverheadTokens: 3000,
+        cacheableSuffixTokens: 5000,
+    });
     const plan = planScheduledCompaction(base, { cacheReadRatio: 0.1 });
     assert.equal(plan.rebuiltSuffixTokens, 4200);
     assert.deepEqual(plan.inputCost, {

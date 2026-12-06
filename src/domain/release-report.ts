@@ -1,4 +1,5 @@
 import type { LedgerState } from "./ledger.js";
+import { selectedExclusions } from "./exclusion.js";
 import { pendingReleaseReason } from "./release.js";
 
 /** Presentation metadata on the final prune; Client waits for its paired replacement. */
@@ -12,6 +13,14 @@ export function releaseReport(
     batchId: string,
     pendingReasons: Readonly<Record<number, string>> = {},
 ) {
+    const selectable = new Set(
+        selectedExclusions(
+            state,
+            new Set(state.surface),
+            Number.MAX_SAFE_INTEGER,
+            "transcript",
+        ).map((entry) => entry.id),
+    );
     const item = (entry: LedgerState["entries"][number], released: boolean) => ({
         id: entry.id,
         tool: entry.tool,
@@ -24,7 +33,7 @@ export function releaseReport(
             null,
         pendingReason: released
             ? null
-            : pendingReleaseReason(state, entry, new Set(), pendingReasons),
+            : pendingReleaseReason(state, entry, selectable, pendingReasons),
         sourceSeq: entry.sourceSeq,
     });
     return {

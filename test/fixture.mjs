@@ -1,11 +1,11 @@
+import { tmpdir } from "node:os";
 import { Context } from "@deepseek-ai/cordis";
 import { SessionStore } from "@deepseek-ai/dsh-session";
 import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
 import { TokenMeter } from "@deepseek-ai/dsh-token-meter";
-import { ToolRuntime } from "@deepseek-ai/dsh-tools";
+import { ToolsService } from "@deepseek-ai/dsh-tools";
+import { apply as mountNativeExecutor } from "@deepseek-ai/dsh-tool-executor-native";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
-import { InvariantRegistry } from "@deepseek-ai/dsh-invariants";
-import { apply as installCompactionInvariants } from "@deepseek-ai/dsh-compaction/invariant";
 import {
     createAssistantMessage,
     createToolResultMessage,
@@ -16,16 +16,39 @@ import { LocalSessionQuery } from "./query-fixture.mjs";
 import { installPtcStub } from "./ptc-fixture.mjs";
 import { FoldContextSettings } from "../lib/integration/settings.js";
 
+/** Execute one model tool call outside the driver's automatic step logging. */
+export async function executeTool(executor, input) {
+    const batch = await executor.execute({
+        calls: [
+            {
+                type: "tool-call",
+                id: input.callId,
+                name: input.name,
+                arguments: JSON.stringify(input.arguments),
+            },
+        ],
+        agent: input.agent,
+        signal: input.signal ?? new AbortController().signal,
+    });
+    const [call] = batch.results;
+    if (batch.results.length !== 1 || call.callId !== input.callId)
+        throw new Error("Tool fixture could not correlate result for " + input.callId);
+    return call.result;
+}
+
 /** Fresh Cordis world, RAM sessions and mock stream only: no network, storage backend, profile or Web. */
 export async function fixture(options = {}) {
     const ctx = new Context();
-    const sessions = new SessionStore(ctx);
+    await ctx.plugin(SessionStore).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
+    await ctx.plugin(LocalSessionQuery).await();
+    await ctx.plugin(TokenMeter).await();
+    const sessions = ctx.sessions;
+    const query = ctx.sessionQuery;
+    const meter = ctx.tokenMeter;
     const querySessions = new Map();
     const getSession = sessions.get.bind(sessions);
     sessions.get = (id) => querySessions.get(id) ?? getSession(id);
-    new SessionProjectionRegistry(ctx);
-    const query = new LocalSessionQuery(ctx);
-    const meter = new TokenMeter(ctx);
     const calls = [];
     const llm = {
         imageRequestPricing: () => undefined,
@@ -59,14 +82,13 @@ export async function fixture(options = {}) {
         },
     };
     ctx.provide("llm", llm);
-    new InvariantRegistry(ctx);
-    await installCompactionInvariants(ctx);
-    new SystemPrompt(ctx, {});
-    if (options.ptc !== undefined) installPtcStub(ctx, options.ptc);
-    new ToolRuntime(ctx, options.ptc === undefined ? {} : { mode: "both" });
+    await ctx.plugin(SystemPrompt).await();
+    await ctx.plugin(ToolsService).await();
+    mountNativeExecutor(ctx);
+    const ptc = options.ptc === undefined ? undefined : installPtcStub(ctx, options.ptc, tmpdir());
     if (options.pruner !== undefined) {
         const { ToolResultPruner } = await import("@deepseek-ai/dsh-compaction-tool-result-pruner");
-        new ToolResultPruner(ctx, options.pruner);
+        await ctx.plugin(ToolResultPruner, options.pruner).await();
     }
     new FoldContextSettings(
         ctx,
@@ -103,6 +125,11 @@ export async function fixture(options = {}) {
         options: { provider: "test", model: "fixture" },
         runMaintenance: (task) => task(new AbortController().signal),
     };
+    const execute = (input) =>
+        executeTool(input.name === "run_code" ? (ptc ?? ctx.tools) : ctx.tools, {
+            agent,
+            ...input,
+        });
     let flushes = 0;
     ctx.on("session/flush", () => {
         flushes += 1;
@@ -169,13 +196,7 @@ export async function fixture(options = {}) {
             name,
             arguments: JSON.stringify(args),
         });
-        const outcome = await ctx.tools.execute({
-            name,
-            arguments: args,
-            callId,
-            agent,
-            signal: new AbortController().signal,
-        });
+        const outcome = await execute({ name, arguments: args, callId });
         session.append(
             "tool/result",
             {
@@ -224,6 +245,7 @@ export async function fixture(options = {}) {
         appendUser,
         toolRound,
         invoke,
+        execute,
         idFor,
         advanceSteps: (step) => {
             steps = Math.max(steps, step);

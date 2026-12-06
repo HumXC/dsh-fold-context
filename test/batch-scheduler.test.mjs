@@ -175,10 +175,11 @@ test("preference monotonically expands the eligible suffix batch", () => {
             { seq: 20, savingTokens: 100, replacementTokens: 10, suffixTokens: 190 },
         ],
     });
-    // Newest: C=100, S=50, D=100. Both: C=500, S=100, D=200.
+    // Newest alone: marginal cost = 0.5/tok (p >= 1/3 -> 34).
+    // Adding older: marginal extra rebuild = 400, marginal saving = 50, D = 100 -> marginal cost = 3.5/tok (p >= 7/9 -> 78).
     for (let releasePreference = 0; releasePreference <= 100; releasePreference++) {
         const plan = planReleaseBatch(input, { cacheReadRatio: 0.5, releasePreference });
-        const expected = releasePreference < 34 ? [] : releasePreference < 67 ? [20] : [20, 10];
+        const expected = releasePreference < 34 ? [] : releasePreference < 78 ? [20] : [20, 10];
         assert.deepEqual(plan.selectedSeqs, expected, `preference ${releasePreference}`);
         assert.equal(plan.deferredCount, 2 - expected.length);
         assert.deepEqual(plan.evaluated.inputCost, {
@@ -188,6 +189,35 @@ test("preference monotonically expands the eligible suffix batch", () => {
             warmRequestSaving: 100,
         });
     }
+});
+
+test("a profitable recent candidate never cross-subsidizes a value-destroying older cache break", () => {
+    const input = candidate({
+        candidates: [
+            {
+                seq: 10,
+                savingTokens: 10,
+                replacementTokens: 10,
+                suffixTokens: 10980,
+                cacheableOriginalTokens: 20,
+                cacheSuffixTokens: 10980,
+            },
+            {
+                seq: 20,
+                savingTokens: 10000,
+                replacementTokens: 10,
+                suffixTokens: 0,
+                fresh: true,
+            },
+        ],
+    });
+    const plan = planReleaseBatch(input, { cacheReadRatio: 0.1, releasePreference: 0 });
+    assert.equal(plan.decision, "execute");
+    assert.deepEqual(plan.selectedSeqs, [20]);
+    assert.equal(plan.releaseTokens, 10000);
+    assert.equal(plan.rebuildTokens, 0);
+    assert.equal(plan.pendingReasons[20], "scheduled_at_boundary");
+    assert.equal(plan.pendingReasons[10], "cache_cost");
 });
 
 test("default preference includes break-even, with urgency discounting only rebuild cost", () => {
@@ -294,7 +324,12 @@ test("rebuild evidence credits only the candidates inside the invalidated suffix
         await f.invoke("context_release", { ids: [olderId, newerId], reason: "Consumed evidence" });
         const { plain, mixed, whole } = await withSessionCut(f.ctx, f.session, (cut) => ({
             plain: f.engine.releasePlan(f.session, cut),
-            mixed: f.engine.releasePlan(f.session, cut, undefined, cut.surface[cut.surface.indexOf(older.seq) + 1]),
+            mixed: f.engine.releasePlan(
+                f.session,
+                cut,
+                undefined,
+                cut.surface[cut.surface.indexOf(older.seq) + 1],
+            ),
             whole: f.engine.releasePlan(f.session, cut, undefined, Number(older.seq)),
         }));
         assert.equal(plain.decision, "wait");

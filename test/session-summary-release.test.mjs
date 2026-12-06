@@ -11,8 +11,7 @@ const reply = (text) => ({ blocks: [{ type: "text", text }] });
 const evidence = "UNSUMMARIZED_TAIL_EVIDENCE ".repeat(900);
 const business = "Preserve verified evidence and the unfinished user objective. ".repeat(400);
 const signal = () => new AbortController().signal;
-const summaryState = (world, handle) =>
-    world.ctx.sessionProjections.stateOf(handle.agent.session, "contextSessionSummary");
+const summaryState = (world, handle) => world.engine.sessionSummaryState(handle.agent.session);
 
 for (const terminal of ["committed", "failed", "cancelled"]) {
     const scenarios = [
@@ -30,14 +29,15 @@ for (const terminal of ["committed", "failed", "cancelled"]) {
                 const entry = () =>
                     world.engine.state(handle.agent.session).entries.find((item) => item.id === id);
                 const world = await loopFixture(root, {
-                    strictSession: true,
                     compaction: {
                         auto: false,
                         targetTokens: 100000,
                         cacheReadRatio: 0,
                     },
                     scheduling: { releasePreference: costBlocked ? 0 : 100 },
-                    ...(costBlocked ? { usage: { inputTokens: 0, outputTokens: 8, cacheReadTokens: 16000 } } : {}),
+                    ...(costBlocked
+                        ? { usage: { inputTokens: 0, outputTokens: 8, cacheReadTokens: 16000 } }
+                        : {}),
                     summaryModels: [{ provider: "test", model: "mock", useSessionAgent: true }],
                     failSummary: terminal === "failed",
                     tools: { tail_probe: () => evidence },

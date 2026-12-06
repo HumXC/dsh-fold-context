@@ -1,11 +1,23 @@
-/** Real dsh-tools PTC bridge with a deterministic in-process program implementation. */
-export function installPtcStub(ctx, program) {
+import { PtcExecutor } from "@deepseek-ai/dsh-tool-executor-ptc";
+
+/** Supply the real PTC executor with a deterministic, in-process program runtime. */
+export function installPtcStub(ctx, program, cwd) {
+    ctx.provide("workingDirectory", {
+        ensure: async (_agent, signal) => {
+            signal.throwIfAborted();
+            return cwd;
+        },
+    });
     ctx.provide("ptcRuntime", {
         language: "typescript",
-        resolve: (request) => ({ ...request, cwd: request.cwd ?? "/tmp", timeoutMs: null }),
+        programFormat: "function-body",
+        retainsState: false,
+        release: async () => {},
+        resolve: (request) => ({ ...request, timeoutMs: null }),
         run: async (spec) => {
             const tools = spec.bindings.find((binding) => binding.global === "tools").functions;
             return { logs: [], ...(await program(tools, spec)) };
         },
     });
+    return new PtcExecutor(ctx);
 }

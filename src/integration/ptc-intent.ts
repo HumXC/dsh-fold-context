@@ -36,8 +36,7 @@ export function registerPtcIntents(ctx: Context, engine: ContextCompressionEngin
             (exec.name !== RELEASE_TOOL && exec.name !== COMPACT_TOOL)
         )
             return;
-        // The SDK projects presentationMeta only for model-direct calls. Nested
-        // notifications still expose the complete frozen value and dispatched args.
+        // Use the final structured value and arguments before PTC journal rendering can truncate them.
         const parsed = publicValue.safeParse(result.value);
         const args = argumentsSchema.safeParse(exec.arguments);
         if (!parsed.success || !args.success) return;

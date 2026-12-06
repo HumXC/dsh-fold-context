@@ -8,7 +8,8 @@ import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
 import { AgentRegistry } from "@deepseek-ai/dsh-agent";
 import { AgentLoop } from "@deepseek-ai/dsh-agent-loop";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
-import { ToolRuntime, defineTool } from "@deepseek-ai/dsh-tools";
+import { ToolsService, defineTool } from "@deepseek-ai/dsh-tools";
+import { apply as mountNativeExecutor } from "@deepseek-ai/dsh-tool-executor-native";
 import {
     LlmRuntime,
     LlmAdapter,
@@ -16,10 +17,9 @@ import {
     isAgentLoopRequest,
 } from "@deepseek-ai/dsh-llm";
 import { TokenMeter } from "@deepseek-ai/dsh-token-meter";
-import { InvariantRegistry } from "@deepseek-ai/dsh-invariants";
-import { apply as installCompactionInvariants } from "@deepseek-ai/dsh-compaction/invariant";
-import JsonlSessionPersistence from "@deepseek-ai/dsh-session-persistence-jsonl";
-import { apply as mountCompression } from "../lib/index.js";
+import * as jsonlSessionPersistence from "@deepseek-ai/dsh-session-persistence-jsonl";
+import foldContext from "../lib/index.js";
+import { executeTool } from "./fixture.mjs";
 import backend from "../lib/backend.js";
 import { LocalAttachmentStore } from "@deepseek-ai/dsh-attachment-local";
 import { LocalFileSystem } from "@deepseek-ai/dsh-fs-local";
@@ -47,17 +47,17 @@ export async function loopFixture(root, options = {}) {
     const requests = [];
     const summaries = [];
     const responses = [...(options.responses ?? [])];
-    const sessions = new SessionStore(ctx);
-    new SessionProjectionRegistry(ctx);
-    new AgentRegistry(ctx);
-    new SystemPrompt(ctx, {});
-    if (options.ptc !== undefined) installPtcStub(ctx, options.ptc);
-    new ToolRuntime(ctx, options.ptc === undefined ? {} : { mode: "both" });
-    new InvariantRegistry(ctx);
-    if (options.strictSession)
-        await (await import("@deepseek-ai/dsh-session/invariant")).apply(ctx);
-    await installCompactionInvariants(ctx);
-    const query = new LocalSessionQuery(ctx);
+    await ctx.plugin(SessionStore).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
+    await ctx.plugin(AgentRegistry).await();
+    await ctx.plugin(SystemPrompt).await();
+    await ctx.plugin(ToolsService).await();
+    const ptc = options.ptc === undefined ? undefined : installPtcStub(ctx, options.ptc, root);
+    if (ptc === undefined || options.startWithNativeExecutor) mountNativeExecutor(ctx);
+    else ctx.tools.setExecutor(ptc);
+    await ctx.plugin(LocalSessionQuery).await();
+    const sessions = ctx.sessions;
+    const query = ctx.sessionQuery;
     if (options.attachments) {
         new LocalAttachmentStore(ctx, { dshHome: root });
         new LocalFileSystem(ctx, { cwd: root, diffBasisMaxBytes: 10 * 1024 * 1024 });
@@ -73,7 +73,8 @@ export async function loopFixture(root, options = {}) {
         originalCalls.push({ request, ordinary: isAgentLoopRequest(request) });
         return next();
     });
-    const llm = new LlmRuntime(ctx);
+    await ctx.plugin(LlmRuntime).await();
+    const llm = ctx.llm;
     let world;
     class LocalAdapter extends LlmAdapter {
         async resolveModel(provider, model, signal) {
@@ -82,7 +83,10 @@ export async function loopFixture(root, options = {}) {
                 provider,
                 id: model,
                 name: "Isolated local mock",
-                context: { contextWindow: options.contextWindow ?? 131072 },
+                context: {
+                    contextWindow:
+                        options.modelContextWindows?.[model] ?? options.contextWindow ?? 131072,
+                },
                 ...(options.inputModalities === undefined
                     ? {}
                     : { inputModalities: options.inputModalities }),
@@ -116,7 +120,8 @@ export async function loopFixture(root, options = {}) {
             }
             yield {
                 type: "usage",
-                usage: response?.usage ?? options.usage ?? { inputTokens: 100, outputTokens: 8, cacheReadTokens: 20 },
+                usage: response?.usage ??
+                    options.usage ?? { inputTokens: 100, outputTokens: 8, cacheReadTokens: 20 },
             };
             yield {
                 type: "finish",
@@ -134,11 +139,13 @@ export async function loopFixture(root, options = {}) {
         }
     }
     llm.registerAdapter(["test"], new LocalAdapter());
-    new TokenMeter(ctx);
-    const persistence = new JsonlSessionPersistence(ctx, {
-        root: join(root, "sessions"),
-        compression: "none",
-    });
+    await ctx.plugin(TokenMeter).await();
+    await ctx
+        .plugin(jsonlSessionPersistence, {
+            root: join(root, "sessions"),
+            compression: "none",
+        })
+        .await();
     const compressionConfig = {
         summaryPromptId: options.summaryPromptId,
         policy: {
@@ -155,26 +162,16 @@ export async function loopFixture(root, options = {}) {
             reminders: options.reminders ?? {},
         },
     };
-    backend.apply(
-        ctx,
-        backend.Config({
+    await ctx
+        .plugin(backend, {
             summaryPrompts: options.summaryPrompts ?? [],
             summaryModels: options.summaryModels ?? [
                 { provider: "test", model: "summary-mock", preferWhenSessionMatches: true },
             ],
-        }),
-    );
-    let compressionFiber;
-    let compressionCtx = ctx;
-    if (options.isolatedCompression) {
-        compressionFiber = ctx.plugin((featureCtx) => {
-            compressionCtx = featureCtx;
-            mountCompression(featureCtx, compressionConfig);
-        });
-        await compressionFiber.inertia;
-    } else {
-        mountCompression(ctx, compressionConfig);
-    }
+        })
+        .await();
+    const compressionFiber = ctx.plugin(foldContext, compressionConfig);
+    await compressionFiber.await();
     for (const [name, execute] of Object.entries(options.tools ?? {}))
         ctx.tools.register(
             defineTool({
@@ -193,25 +190,24 @@ export async function loopFixture(root, options = {}) {
                 execute: async (args, exec) => execute(args, exec, world),
             }),
         );
-    new AgentLoop(ctx, { agents: [], maxParallelToolCalls: { get: () => 1 } });
+    await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 1 }).await();
     const agentOptions = { provider: "test", model: "mock", maxTokens: 128 };
     world = {
         ctx,
         sessions,
         query,
-        persistence,
-        engine: compressionCtx.compaction,
+        usePtcExecutor(agent) {
+            if (ptc === undefined) throw new Error("fixture requires a configured PTC runtime");
+            agent.ctx.tools.setExecutor(ptc);
+        },
+        engine: ctx.compaction,
+        execute: (input) => executeTool(ctx.tools, input),
         originalCalls,
         attachments: ctx.get("attachments"),
         requests,
         summaries,
         root,
-        disposeCompression: async () => {
-            if (!compressionFiber)
-                throw new Error("fixture requires isolatedCompression to unload only compression");
-            await compressionFiber.dispose();
-            await compressionFiber.inertia;
-        },
+        disposeCompression: () => compressionFiber.dispose(),
         create: async (extra = {}) => {
             const handle = await ctx.agents.create({
                 sessionId: SessionId(randomUUID()),
@@ -249,7 +245,6 @@ export async function loopFixture(root, options = {}) {
         },
         flush: async (handle) => {
             await ctx.sessions.flush(handle.agent.session);
-            await persistence.flush();
         },
         close: async () => {
             try {

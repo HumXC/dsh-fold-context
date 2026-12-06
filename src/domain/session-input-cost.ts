@@ -3,12 +3,18 @@ export function estimateSessionInputChange(
     netInputTokensRemoved: number,
     lostCacheHitTokens: number,
     cacheReadRatio: number,
+    cacheWriteRatio = 1,
+    rebuiltSuffixTokens?: number,
 ) {
+    const writeSurcharge =
+        cacheWriteRatio > 1 && rebuiltSuffixTokens !== undefined
+            ? (cacheWriteRatio - 1) * rebuiltSuffixTokens
+            : 0;
     return {
         netInputTokensRemoved,
         lostCacheHitTokens,
         firstRequestSaving:
-            netInputTokensRemoved - (1 - cacheReadRatio) * lostCacheHitTokens,
+            netInputTokensRemoved - (1 - cacheReadRatio) * lostCacheHitTokens - writeSurcharge,
         warmRequestSaving: cacheReadRatio * netInputTokensRemoved,
     };
 }

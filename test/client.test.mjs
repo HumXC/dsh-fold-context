@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
+import { ALLOCATION_SOURCE } from "../lib/domain/numbering.js";
+import { SESSION_SUMMARY_SOURCE } from "../lib/domain/session-summary.js";
+import { SESSION_SUMMARY_CLEANUP_SOURCE } from "../lib/domain/session-summary-controls.js";
 
 const source = await readFile(new URL("../lib/client.js", import.meta.url), "utf8");
 function client() {
@@ -114,7 +117,10 @@ test("five tool seats, release node and bundle settings mount without private Cl
     const c = client();
     assert.equal(c.views.size, 7);
     assert.ok(c.views.has("dsh-fold-context"));
-    assert.equal(c.definitions.length, 1);
+    assert.deepEqual(c.definitions.map(({ kind }) => kind).sort(), [
+        "fold-context-chat-maintenance",
+        "fold-context-release",
+    ]);
     for (const name of [
         "context_release",
         "context_expand",
@@ -123,6 +129,95 @@ test("five tool seats, release node and bundle settings mount without private Cl
         "context_status",
     ])
         assert.ok(c.views.has(name));
+});
+
+test("Chat exclusively consumes allocation appends regardless of notice text", () => {
+    const { definitions } = client();
+    const definition = definitions.find(({ kind }) => kind === "fold-context-chat-maintenance");
+    assert.equal(definition.target, "chat");
+    assert.deepEqual(Object.keys(definition.match).sort(), ["developer/message", "user/message"]);
+    const match = definition.match["user/message"];
+    const event = {
+        seq: 12,
+        type: "user/message",
+        surfaceOp: "append",
+        data: {
+            source: { kind: ALLOCATION_SOURCE },
+            content: [{ type: "text", text: "other wording" }],
+        },
+    };
+    assert.deepEqual(normalize(match(event)), { id: "12", role: "start", exclusive: true });
+    assert.equal(definition.buildViewNode({ state: definition.start() }), null);
+    assert.equal(match({ ...event, surfaceOp: { op: "replace", startSeq: 3, endSeq: 3 } }), null);
+    for (const kind of ["user", "agent-instructions", "fold-context-ptc-intent"]) {
+        const data = {
+            source: { kind },
+            content: [{ type: "text", text: "prev: 3\nnext: 4\ntry_release: 1" }],
+        };
+        assert.equal(match({ ...event, data }), null, kind);
+    }
+});
+
+test("only the canonical committed continuation is hidden; summary evidence stays visible", () => {
+    const { match } = client().definitions.find(
+        ({ kind }) => kind === "fold-context-chat-maintenance",
+    );
+    const continuation = [{ type: "text", text: "Continue the user's pending task." }];
+    const control = { phase: "committed", checkpointId: "checkpoint" };
+    const source = { kind: SESSION_SUMMARY_SOURCE, control };
+    const check = (source, content = continuation, surfaceOp = "append") =>
+        match["user/message"]({
+            seq: 20,
+            type: "user/message",
+            surfaceOp,
+            data: { source, content },
+        });
+    assert.deepEqual(normalize(check(source)), { id: "20", role: "start", exclusive: true });
+    for (const phase of ["request", "reminder", "failed", "cancelled"]) {
+        assert.equal(check({ ...source, control: { ...control, phase } }), null, phase);
+    }
+    assert.equal(
+        check({ ...source, control: { ...control, reason: "A checkpoint detail" } }),
+        null,
+    );
+    assert.equal(check({ kind: "user", control }), null);
+    assert.equal(check({ kind: "another-plugin", control }), null);
+    assert.equal(check(source, [{ type: "text", text: "Checkpoint findings" }]), null);
+    assert.equal(
+        check(source, [...continuation, { type: "text", text: "Additional findings" }]),
+        null,
+    );
+    assert.equal(check(source, continuation, { op: "replace", startSeq: 1, endSeq: 1 }), null);
+});
+
+test("only empty Fold cleanup replacements are hidden", () => {
+    const { match } = client().definitions.find(
+        ({ kind }) => kind === "fold-context-chat-maintenance",
+    );
+    const replacement = { op: "replace", startSeq: 2, endSeq: 2 };
+    const check = (kind, content, surfaceOp = replacement) =>
+        match["developer/message"]({
+            seq: 21,
+            type: "developer/message",
+            surfaceOp,
+            data: { message: { source: { kind }, content } },
+        });
+    assert.deepEqual(normalize(check(SESSION_SUMMARY_CLEANUP_SOURCE, [])), {
+        id: "21",
+        role: "start",
+        exclusive: true,
+    });
+    for (const content of [
+        undefined,
+        null,
+        "",
+        [{ type: "text", text: "" }],
+        [{ type: "text", text: "Checkpoint findings" }],
+    ]) {
+        assert.equal(check(SESSION_SUMMARY_CLEANUP_SOURCE, content), null);
+    }
+    assert.equal(check(SESSION_SUMMARY_CLEANUP_SOURCE, [], "append"), null);
+    assert.equal(check("another-plugin", []), null);
 });
 
 test("real wire argument and result shapes retain queued versus applied semantics", () => {
@@ -411,7 +506,7 @@ test("only paired, completed replacements produce replayable standalone release 
         sourceEventSeqs: [2],
         data: {},
     };
-    const def = c.definitions[0];
+    const def = c.definitions.find(({ kind }) => kind === "fold-context-release");
     assert.equal(def.match({ type: "compaction/prune", data: {} }), null);
     assert.equal(def.match({ ...event, surfaceOp: "append" }), null);
     assert.equal(

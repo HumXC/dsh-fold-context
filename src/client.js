@@ -5,6 +5,9 @@ window.__ModuleLoader__.load({
         const h = React.createElement;
         const REPORT = "foldContextRelease";
         const KIND = "fold-context-release";
+        const ALLOCATION_SOURCE = "fold-context-allocation";
+        const SUMMARY_SOURCE = "fold-context-session-summary";
+        const SUMMARY_CLEANUP_SOURCE = "fold-context-summary-cleanup";
         const TOOLS = {
             context_release: ["release", "archive"],
             context_expand: ["expand", "refresh"],
@@ -2140,6 +2143,51 @@ window.__ModuleLoader__.load({
                 return null;
             return r;
         }
+        function isContinuationNotice(message) {
+            const control = message?.source?.control;
+            if (message?.source?.kind !== SUMMARY_SOURCE || control?.phase !== "committed")
+                return false;
+            // The phase can also carry a reason. Hide only the producer's single-purpose
+            // continuation notice so future committed messages with evidence remain readable.
+            return (
+                typeof control.checkpointId === "string" &&
+                control.checkpointId.length > 0 &&
+                control.reason === undefined &&
+                Array.isArray(message.content) &&
+                message.content.length === 1 &&
+                message.content[0]?.type === "text" &&
+                message.content[0].text === "Continue the user's pending task."
+            );
+        }
+        function claimMaintenanceRow(event) {
+            return { id: String(event.seq), role: "start", exclusive: true };
+        }
+        const maintenanceDefinition = {
+            kind: "fold-context-chat-maintenance",
+            target: "chat",
+            match: {
+                "user/message": (event) => {
+                    if (event.surfaceOp !== "append") return null;
+                    const message = event.data;
+                    return message?.source?.kind === ALLOCATION_SOURCE ||
+                        isContinuationNotice(message)
+                        ? claimMaintenanceRow(event)
+                        : null;
+                },
+                "developer/message": (event) => {
+                    const message = event.data?.message;
+                    return event.surfaceOp?.op === "replace" &&
+                        message?.source?.kind === SUMMARY_CLEANUP_SOURCE &&
+                        Array.isArray(message.content) &&
+                        message.content.length === 0
+                        ? claimMaintenanceRow(event)
+                        : null;
+                },
+            },
+            start: () => null,
+            update: () => null,
+            buildViewNode: () => null,
+        };
         const releaseDefinition = {
             kind: KIND,
             target: "chat",
@@ -2853,6 +2901,7 @@ window.__ModuleLoader__.load({
                         );
                     },
                 );
+                ctx.uiConversation.events.register(maintenanceDefinition);
                 ctx.uiConversation.events.register(releaseDefinition);
                 for (const key of Object.keys(TOOLS)) {
                     ctx.slots.inject("tool.call.toolview", () =>

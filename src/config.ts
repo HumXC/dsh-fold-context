@@ -33,13 +33,14 @@ export function resolveFoldCompactionConfig(config: FoldCompactionConfig) {
         ...config,
     };
 }
-/** Only the adapter speaks the native engine's execution vocabulary. */
+/** Leave the Fold summary budget on the old route while Basic preflights a model switch. */
 export function nativeCompactionConfig(summaryMaxTokens: number) {
     return {
         auto: true,
-        thresholdRatio: 0.9,
+        // Basic requires the new prompt estimate to stay strictly below its input budget.
+        thresholdRatio: 1,
         retainRatio: 1 / 6,
-        headroomTokens: summaryMaxTokens,
+        headroomTokens: 0,
         maxTokens: summaryMaxTokens,
         compactionRetries: 1,
         maxOverflowRetries: 1,

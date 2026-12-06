@@ -1,7 +1,11 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { createDeveloperMessage, type ContextFormed } from "@deepseek-ai/dsh-llm";
 import { SessionSeq } from "@deepseek-ai/dsh-session";
-import { SESSION_SUMMARY_CLEANUP_SOURCE } from "../domain/session-summary-controls.js";
+import type { ProjectionHandle } from "@deepseek-ai/dsh-session-projection";
+import {
+    SESSION_SUMMARY_CLEANUP_SOURCE,
+    type SessionSummaryControls,
+} from "../domain/session-summary-controls.js";
 import { COMPACT_TOOL } from "../domain/protocol.js";
 import type { ContextCompressionEngine } from "./engine.js";
 import { observeSessionCut } from "./session-cut.js";
@@ -15,7 +19,11 @@ declare module "@deepseek-ai/dsh-llm" {
 }
 
 /** Prune the model surface, leaving append-origin Chat/Trajectory records unchanged. */
-export function registerSessionSummaryCleanup(ctx: Context, engine: ContextCompressionEngine) {
+export function registerSessionSummaryCleanup(
+    ctx: Context,
+    engine: ContextCompressionEngine,
+    summaryControls: ProjectionHandle<SessionSummaryControls>,
+) {
     let enabled = true;
     ctx.effect(() => () => {
         enabled = false;
@@ -28,22 +36,21 @@ export function registerSessionSummaryCleanup(ctx: Context, engine: ContextCompr
         using cut = await observeSessionCut(ctx, session, signal);
         signal.throwIfAborted();
         if (!enabled || !cut.current(session)) return config;
-        const summary = ctx.sessionProjections.stateOf(session, "contextSessionSummary");
+        const summary = engine.sessionSummaryState(session);
         const ledger = engine.state(session);
         if (
-            summary?.transaction != null ||
+            summary.transaction !== null ||
             ledger.activeStart !== null ||
             engine.hasSessionSummaryWork(session)
         )
             return config;
-        const committed = new Set(summary?.committedCheckpoints ?? []);
+        const committed = new Set(summary.committedCheckpoints);
         const appliedRequests = new Set(
             ledger.summaryRequests
                 .filter((request) => request.status === "applied")
                 .map((request) => request.seq),
         );
-        const controls = ctx.sessionProjections.stateOf(session, "contextSessionSummaryControls");
-        if (!controls) throw new Error("fold-context: summary control projection is missing");
+        const controls = summaryControls.stateOf(session);
         let changed = false;
         let revision = cut.revision;
         const emptyNodes = new Set<number>();

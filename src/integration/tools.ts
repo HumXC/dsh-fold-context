@@ -46,7 +46,7 @@ export function registerCompressionTools(ctx: Context, engine: ContextCompressio
         defineTool({
             name: RELEASE_TOOL,
             description:
-                "Mark consumed tool-result bodies or individual attachments for queued batch release. The plugin schedules actual release. Returns queued/settled IDs; released originals remain recoverable. Call directly or in a run_code program that calls no other tools. Mixing release with other tools is forbidden; earlier completed calls are not rolled back.",
+                "Mark consumed tool-result bodies or individual attachments for queued batch release. Returns queued/settled IDs; released originals remain recoverable. In native mode call directly. In PTC mode use a separate run_code program containing only context_release calls. Earlier completed calls are not rolled back.",
             parameters: {
                 ids: {
                     type: "array",
@@ -159,42 +159,44 @@ export function registerCompressionTools(ctx: Context, engine: ContextCompressio
                     .min(1)
                     .max(128)
                     .parse(args.limit ?? engine.releasePolicy.catalogLimit);
-                const reminder = await engine.releaseReminder(agent, exec.signal);
-                const { releaseBatch, ...scheduling } = await engine.schedulingStatus(
-                    agent,
-                    exec.signal,
-                    limit,
-                );
-                const { pendingReasons, ...releaseStatus } = releaseBatch;
-                releaseStatus.selectedSeqs = releaseStatus.selectedSeqs.slice(0, limit);
-                const view = catalog(
-                    engine.state(agent.session),
-                    engine.releasePolicy,
-                    limit,
-                    ids,
-                    engine.summaryPolicy,
-                    pendingReasons,
-                );
-                return {
-                    scheduling: { ...scheduling, releaseBatch: releaseStatus },
-                    reminders: {
-                        ...reminder,
-                        state: { ...reminder.state },
-                        candidates: reminder.candidates.map((candidate) => ({ ...candidate })),
-                        policy: { ...engine.reminderPolicy },
-                    },
-                    summaryPolicy: view.summaryPolicy,
-                    attachments: view.attachments,
-                    attachmentsOmitted: view.attachmentsOmitted,
-                    numbers: view.numbers.map((slot) => ({ ...slot })),
-                    numbersOmitted: view.numbersOmitted,
-                    nextNumber: view.nextNumber,
-                    entries: view.entries.map((entry) => ({ ...entry })),
-                    omitted: view.omitted,
-                    summaryRequests: view.summaryRequests.map((request) => ({ ...request })),
-                    summaryPreparation: engine.sessionSummaryStatus(agent.session),
-                    lastSummary: view.lastSummary === null ? null : { ...view.lastSummary },
-                };
+                return engine.withSessionPolicy(agent.session, async () => {
+                    const reminder = await engine.releaseReminder(agent, exec.signal);
+                    const { releaseBatch, ...scheduling } = await engine.schedulingStatus(
+                        agent,
+                        exec.signal,
+                        limit,
+                    );
+                    const { pendingReasons, ...releaseStatus } = releaseBatch;
+                    releaseStatus.selectedSeqs = releaseStatus.selectedSeqs.slice(0, limit);
+                    const view = catalog(
+                        engine.state(agent.session),
+                        engine.releasePolicy,
+                        limit,
+                        ids,
+                        engine.summaryPolicy,
+                        pendingReasons,
+                    );
+                    return {
+                        scheduling: { ...scheduling, releaseBatch: releaseStatus },
+                        reminders: {
+                            ...reminder,
+                            state: { ...reminder.state },
+                            candidates: reminder.candidates.map((candidate) => ({ ...candidate })),
+                            policy: { ...engine.reminderPolicy },
+                        },
+                        summaryPolicy: view.summaryPolicy,
+                        attachments: view.attachments,
+                        attachmentsOmitted: view.attachmentsOmitted,
+                        numbers: view.numbers.map((slot) => ({ ...slot })),
+                        numbersOmitted: view.numbersOmitted,
+                        nextNumber: view.nextNumber,
+                        entries: view.entries.map((entry) => ({ ...entry })),
+                        omitted: view.omitted,
+                        summaryRequests: view.summaryRequests.map((request) => ({ ...request })),
+                        summaryPreparation: engine.sessionSummaryStatus(agent.session),
+                        lastSummary: view.lastSummary === null ? null : { ...view.lastSummary },
+                    };
+                });
             },
         }),
     );

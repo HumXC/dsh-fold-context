@@ -94,140 +94,130 @@ const stateSchema = z.object({
     ),
 });
 export type SessionSummaryControls = z.infer<typeof stateSchema>;
-declare module "@deepseek-ai/dsh-session-projection/types" {
-    interface SessionProjectionStateMap {
-        contextSessionSummaryControls: SessionSummaryControls;
-    }
-}
 
 /** Track whole maintenance records. Mixed business content and PTC wrappers stay intact. */
-export const sessionSummaryControlsProjection: ProjectionDefinition<"contextSessionSummaryControls"> =
-    {
-        key: "contextSessionSummaryControls",
-        stateVersion: 3,
-        stateSchema,
-        init: () => ({ surface: [], owner: null, notices: [], groups: [] }),
-        apply(state, event) {
-            let { surface, owner, notices, groups } = state;
-            if (event.surfaceOp === "append") surface = [...surface, event.seq];
-            else if (event.surfaceOp !== undefined) {
-                const first = surface.indexOf(event.surfaceOp.startSeq);
-                const last = surface.indexOf(event.surfaceOp.endSeq);
-                if (first < 0 || last < first)
-                    throw new Error("fold-context: summary control replacement span missing");
-                const removed = new Set(surface.slice(first, last + 1));
-                notices = notices.filter((notice) => !removed.has(notice.seq));
-                groups = groups.filter(
-                    (group) =>
-                        !removed.has(group.assistantSeq) &&
-                        group.calls.every(
-                            (call) => call.resultSeq === null || !removed.has(call.resultSeq),
-                        ),
-                );
-                surface = [...surface.slice(0, first), event.seq, ...surface.slice(last + 1)];
-            }
+export const sessionSummaryControlsProjection: ProjectionDefinition<
+    "contextSessionSummaryControls",
+    SessionSummaryControls
+> = {
+    key: "contextSessionSummaryControls",
+    stateVersion: 3,
+    stateSchema,
+    init: () => ({ surface: [], owner: null, notices: [], groups: [] }),
+    apply(state, event) {
+        let { surface, owner, notices, groups } = state;
+        if (event.surfaceOp === "append") surface = [...surface, event.seq];
+        else if (event.surfaceOp !== undefined) {
+            const first = surface.indexOf(event.surfaceOp.startSeq);
+            const last = surface.indexOf(event.surfaceOp.endSeq);
+            if (first < 0 || last < first)
+                throw new Error("fold-context: summary control replacement span missing");
+            const removed = new Set(surface.slice(first, last + 1));
+            notices = notices.filter((notice) => !removed.has(notice.seq));
+            groups = groups.filter(
+                (group) =>
+                    !removed.has(group.assistantSeq) &&
+                    group.calls.every(
+                        (call) => call.resultSeq === null || !removed.has(call.resultSeq),
+                    ),
+            );
+            surface = [...surface.slice(0, first), event.seq, ...surface.slice(last + 1)];
+        }
+        if (
+            event.type === "user/message" &&
+            event.surfaceOp === "append" &&
+            event.data.source.kind === SESSION_SUMMARY_SOURCE
+        ) {
+            const control = event.data.source.control;
             if (
-                event.type === "user/message" &&
-                event.surfaceOp === "append" &&
-                event.data.source.kind === SESSION_SUMMARY_SOURCE
+                control &&
+                ["request", "reminder", "committed", "failed", "cancelled"].includes(control.phase)
             ) {
-                const control = event.data.source.control;
-                if (
-                    control &&
-                    ["request", "reminder", "committed", "failed", "cancelled"].includes(
-                        control.phase,
-                    )
-                ) {
-                    const checkpointId =
-                        control.phase === "request"
-                            ? control.plan?.checkpointId
-                            : control.checkpointId;
-                    if (typeof checkpointId === "string" && checkpointId.length > 0) {
-                        notices = [...notices, { seq: event.seq, checkpointId }];
-                        if (control.phase === "request") owner = checkpointId;
-                        else if (control.phase !== "reminder" && owner === checkpointId)
-                            owner = null;
-                    }
+                const checkpointId =
+                    control.phase === "request" ? control.plan?.checkpointId : control.checkpointId;
+                if (typeof checkpointId === "string" && checkpointId.length > 0) {
+                    notices = [...notices, { seq: event.seq, checkpointId }];
+                    if (control.phase === "request") owner = checkpointId;
+                    else if (control.phase !== "reminder" && owner === checkpointId) owner = null;
                 }
             }
-            if (event.type === "assistant/message" && event.surfaceOp === "append") {
-                const blocks = event.data.message.content;
-                const calls = blocks.flatMap((block) =>
-                    block.type === "tool-call"
-                        ? [{ id: String(block.id), tool: block.name, resultSeq: null }]
-                        : [],
-                );
-                if (
-                    calls.length > 0 &&
-                    new Set(calls.map((call) => call.id)).size === calls.length &&
-                    (owner !== null || calls.every((call) => call.tool === COMPACT_TOOL)) &&
-                    blocks.every(
-                        (block) =>
-                            block.type === "reasoning" ||
-                            (block.type === "text" && block.text.trim().length === 0) ||
-                            (block.type === "tool-call" &&
-                                [SUBMIT_SUMMARY_TOOL, COMPACT_TOOL].includes(block.name)),
-                    )
-                ) {
-                    groups = [
-                        ...groups,
-                        {
-                            checkpointId: owner,
-                            assistantSeq: event.seq,
-                            turn: event.data.turn,
-                            step: event.data.step,
-                            calls,
-                        },
-                    ];
-                }
+        }
+        if (event.type === "assistant/message" && event.surfaceOp === "append") {
+            const blocks = event.data.message.content;
+            const calls = blocks.flatMap((block) =>
+                block.type === "tool-call"
+                    ? [{ id: String(block.id), tool: block.name, resultSeq: null }]
+                    : [],
+            );
+            if (
+                calls.length > 0 &&
+                new Set(calls.map((call) => call.id)).size === calls.length &&
+                (owner !== null || calls.every((call) => call.tool === COMPACT_TOOL)) &&
+                blocks.every(
+                    (block) =>
+                        block.type === "reasoning" ||
+                        (block.type === "text" && block.text.trim().length === 0) ||
+                        (block.type === "tool-call" &&
+                            [SUBMIT_SUMMARY_TOOL, COMPACT_TOOL].includes(block.name)),
+                )
+            ) {
+                groups = [
+                    ...groups,
+                    {
+                        checkpointId: owner,
+                        assistantSeq: event.seq,
+                        turn: event.data.turn,
+                        step: event.data.step,
+                        calls,
+                    },
+                ];
             }
-            if (event.type === "tool/result") {
-                const message = event.data.message;
-                const index = groups.findIndex(
-                    (group) =>
-                        group.turn === event.data.turn &&
-                        group.step === event.data.step &&
-                        group.calls.some(
-                            (call) =>
-                                call.resultSeq === null &&
-                                call.id === message.source.callId &&
-                                call.id === message.toolCallId,
+        }
+        if (event.type === "tool/result") {
+            const message = event.data.message;
+            const index = groups.findIndex(
+                (group) =>
+                    group.turn === event.data.turn &&
+                    group.step === event.data.step &&
+                    group.calls.some(
+                        (call) =>
+                            call.resultSeq === null &&
+                            call.id === message.source.callId &&
+                            call.id === message.toolCallId,
+                    ),
+            );
+            if (index >= 0) {
+                const group = groups[index]!;
+                const call = group.calls.find((candidate) => candidate.id === message.toolCallId)!;
+                if (!pureControlResult(event, call.tool, group.checkpointId)) {
+                    groups = groups.filter((_candidate, i) => i !== index);
+                } else {
+                    groups = [...groups];
+                    groups[index] = {
+                        ...group,
+                        calls: group.calls.map((candidate) =>
+                            candidate.id === message.toolCallId
+                                ? { ...candidate, resultSeq: event.seq }
+                                : candidate,
                         ),
-                );
-                if (index >= 0) {
-                    const group = groups[index]!;
-                    const call = group.calls.find(
-                        (candidate) => candidate.id === message.toolCallId,
-                    )!;
-                    if (!pureControlResult(event, call.tool, group.checkpointId)) {
-                        groups = groups.filter((_candidate, i) => i !== index);
-                    } else {
-                        groups = [...groups];
-                        groups[index] = {
-                            ...group,
-                            calls: group.calls.map((candidate) =>
-                                candidate.id === message.toolCallId
-                                    ? { ...candidate, resultSeq: event.seq }
-                                    : candidate,
-                            ),
-                        };
-                    }
+                    };
                 }
             }
-            if (event.type === "compaction/summary") {
-                const first = event.data.summary[0];
-                const identity = readSessionSummaryIdentity(
-                    first?.type === "text" ? first.text : undefined,
-                    event.data.compactionId,
-                );
-                if (identity?.checkpointId === owner) owner = null;
-            }
-            if (event.type === "turn/end") owner = null;
-            return surface === state.surface &&
-                owner === state.owner &&
-                notices === state.notices &&
-                groups === state.groups
-                ? state
-                : { surface, owner, notices, groups };
-        },
-    };
+        }
+        if (event.type === "compaction/summary") {
+            const first = event.data.summary[0];
+            const identity = readSessionSummaryIdentity(
+                first?.type === "text" ? first.text : undefined,
+                event.data.compactionId,
+            );
+            if (identity?.checkpointId === owner) owner = null;
+        }
+        if (event.type === "turn/end") owner = null;
+        return surface === state.surface &&
+            owner === state.owner &&
+            notices === state.notices &&
+            groups === state.groups
+            ? state
+            : { surface, owner, notices, groups };
+    },
+};

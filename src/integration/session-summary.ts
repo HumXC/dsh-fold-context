@@ -4,7 +4,7 @@ import type { Context, FiberState } from "@deepseek-ai/cordis";
 // literals rather than a runtime enum import under verbatimModuleSyntax.
 const disposedFiber: FiberState = 4;
 const unloadingFiber: FiberState = 5;
-import type { Agent } from "@deepseek-ai/dsh-agent";
+import type { Agent, ModelSelection } from "@deepseek-ai/dsh-agent";
 import {
     ManualCompactionError,
     type CompactionResult,
@@ -17,7 +17,8 @@ import {
     type ReasoningEffortId,
     type UserMessage,
 } from "@deepseek-ai/dsh-llm";
-import type { Session, SessionEvent } from "@deepseek-ai/dsh-session";
+import type { Session } from "@deepseek-ai/dsh-session";
+import type { ProjectionHandle } from "@deepseek-ai/dsh-session-projection";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { estimateMessage } from "@deepseek-ai/dsh-token-meter/estimate";
 import { freezeSummaryRange, validateSummaryRange } from "../domain/summary-range.js";
@@ -27,8 +28,6 @@ import {
     SESSION_SUMMARY_SOURCE,
     SUBMIT_SUMMARY_TOOL,
     SUMMARY_SUBMISSION_KEY,
-    sessionSummaryProjection,
-    initialSessionSummaryState,
     type SessionSummaryState,
     submissionArgumentsSchema,
     summaryHash,
@@ -39,7 +38,7 @@ import {
 import { sameSummaryRoute } from "../domain/summary-models.js";
 import { DEFAULT_SUMMARY_PROMPT } from "../domain/summary-prompts.js";
 import type { ContextCompressionEngine } from "./engine.js";
-import { sessionSummaryControlsProjection } from "../domain/session-summary-controls.js";
+import type { SessionSummaryControls } from "../domain/session-summary-controls.js";
 import { registerSessionSummaryCleanup } from "./session-summary-cleanup.js";
 import { observeSessionCut } from "./session-cut.js";
 
@@ -99,6 +98,47 @@ export function sessionSummaryInstruction(plan: SessionSummaryPlan): UserMessage
     );
 }
 
+const MAX_RETIRED_CHECKPOINTS = 256;
+function sameSelection(
+    left: Readonly<ModelSelection> | undefined,
+    right: Readonly<ModelSelection>,
+): boolean {
+    return (
+        left !== undefined &&
+        sameSummaryRoute(left, right) &&
+        left.reasoningEffort === right.reasoningEffort
+    );
+}
+
+function originalSelection(plan: SessionSummaryPlan): ModelSelection {
+    return {
+        provider: plan.provider,
+        model: plan.model,
+        ...(plan.originalReasoningEffort === null || plan.originalAdapterDefaults?.reasoningEffort
+            ? {}
+            : { reasoningEffort: plan.originalReasoningEffort as ReasoningEffortId }),
+    };
+}
+
+function acceptsSelection(selection: Readonly<ModelSelection>, plan: SessionSummaryPlan): boolean {
+    return (
+        sameSummaryRoute(selection, plan) &&
+        ((selection.reasoningEffort ?? null) === plan.reasoningEffort ||
+            (selection.reasoningEffort === undefined &&
+                plan.originalAdapterDefaults?.reasoningEffort === true &&
+                plan.originalReasoningEffort === plan.reasoningEffort))
+    );
+}
+
+function rememberBounded(set: Set<string>, id: string): void {
+    set.delete(id);
+    set.add(id);
+    if (set.size > MAX_RETIRED_CHECKPOINTS) {
+        const oldest = set.values().next().value;
+        if (oldest !== undefined) set.delete(oldest);
+    }
+}
+
 /** Owns preparation between steps; only the engine's commit method opens a transaction. */
 export class SessionSummaryCoordinator {
     private readonly drafts = new Map<Session, SessionSummaryPlan>();
@@ -113,42 +153,45 @@ export class SessionSummaryCoordinator {
     private readonly committing = new Map<string, Promise<CompactionResult | null>>();
     private readonly closedAgents = new WeakSet<Agent>();
     private readonly trackedAgents = new WeakSet<Agent>();
-    private readonly selectedDuringSummary = new WeakSet<Agent>();
-    private readonly restoredHeaders = new WeakMap<Agent, number>();
-    private readonly retryRestorations = new WeakMap<
+    private readonly summarySelections = new WeakMap<
         Agent,
         {
-            plan: SessionSummaryPlan;
-            turn: number;
-            step: number;
-            headerSeq: number;
+            checkpointId: string;
+            previous: Readonly<ModelSelection>;
+            helper: Readonly<ModelSelection>;
         }
     >();
-    private readonly projections: Context["sessionProjections"];
+    private readonly stepSelections = new WeakMap<Agent, Readonly<ModelSelection>>();
     private readonly sessionStore: Context["sessions"];
-    private readonly sessionQuery: Context["sessionQuery"];
-    private readonly detachedStates = new WeakMap<Session, SessionSummaryState>();
     private disposed = false;
 
     constructor(
         private readonly ctx: Context,
         private readonly engine: ContextCompressionEngine,
+        private readonly summaryProjection: ProjectionHandle<SessionSummaryState>,
+        summaryControls: ProjectionHandle<SessionSummaryControls>,
     ) {
-        // Cleanup may run after Cordis has removed this context's registrations.
-        this.projections = ctx.sessionProjections;
+        // Scope listeners may still need the Session store and owned state during unload.
         this.sessionStore = ctx.sessions;
-        this.sessionQuery = ctx.sessionQuery;
-        this.projections.register(sessionSummaryProjection);
-        this.projections.register(sessionSummaryControlsProjection);
-        registerSessionSummaryCleanup(ctx, engine);
+        registerSessionSummaryCleanup(ctx, engine, summaryControls);
         ctx.on("agent/created", ({ agent }) => {
             const active = this.state(agent.session).active;
             if (active) this.track(agent, active.plan);
             return undefined;
         });
+        ctx.on("agent/inbox/claimed", ({ agent, message }) => {
+            if (
+                message.source.kind !== SESSION_SUMMARY_SOURCE ||
+                message.source.control.phase !== "request"
+            )
+                return;
+            const { plan } = message.source.control;
+            if (this.alive(agent) && !this.cancelled(plan)) this.selectSummaryEffort(agent, plan);
+        });
         ctx.on(
             "agent/pre-step",
-            async ({ agent, messages, signal }, next) => {
+            async ({ agent, messages, signal, modelSelection }, next) => {
+                this.stepSelections.set(agent, modelSelection);
                 const previous = this.state(agent.session).active;
                 if (previous) {
                     this.track(agent, previous.plan);
@@ -159,8 +202,10 @@ export class SessionSummaryCoordinator {
                         message.source.kind === SESSION_SUMMARY_SOURCE &&
                         message.source.control.phase === "request" &&
                         !this.cancelled(message.source.control.plan)
-                    )
+                    ) {
                         this.admissions.set(agent.session, message.source.control.plan);
+                        this.drafts.delete(agent.session);
+                    }
                 }
                 try {
                     const decision = await next();
@@ -179,7 +224,9 @@ export class SessionSummaryCoordinator {
                         if (
                             message.source.kind !== SESSION_SUMMARY_SOURCE ||
                             message.source.control.phase !== "request" ||
-                            (this.alive(agent) && !this.cancelled(message.source.control.plan))
+                            (this.alive(agent) &&
+                                !this.cancelled(message.source.control.plan) &&
+                                acceptsSelection(modelSelection, message.source.control.plan))
                         )
                             return true;
                         this.abandonAdmission(
@@ -226,8 +273,18 @@ export class SessionSummaryCoordinator {
                             cut,
                         );
                         if (valid.valid && this.alive(agent) && !this.cancelled(draft)) {
-                            additions.push(sessionSummaryInstruction(draft));
-                            this.admissions.set(agent.session, draft);
+                            const instruction = sessionSummaryInstruction(draft);
+                            if (acceptsSelection(modelSelection, draft)) {
+                                additions.push(instruction);
+                                this.admissions.set(agent.session, draft);
+                            } else if (
+                                sameSelection(agent.model.current(), originalSelection(draft))
+                            ) {
+                                // The current step already owns its selection. The inbox claim
+                                // can apply the helper selection before the next step captures it.
+                                this.drafts.set(agent.session, draft);
+                                agent.inject(instruction);
+                            }
                         }
                     }
                     if (additions.length === 0 && admitted.length === decision.messages.length)
@@ -244,7 +301,6 @@ export class SessionSummaryCoordinator {
             const before = this.state(agent.session).active;
             const preparing =
                 this.admissions.get(agent.session) ??
-                this.drafts.get(agent.session) ??
                 (before?.phase === "requested" ? before.plan : undefined);
             const config = await next();
             if (!this.alive(agent)) {
@@ -265,17 +321,17 @@ export class SessionSummaryCoordinator {
                 this.abandonAdmission(agent.session, error);
                 throw error;
             }
-            const plan = admission ?? active?.plan ?? this.drafts.get(agent.session);
-            if (!plan || !sameSummaryRoute(config, plan)) return config;
-            this.track(agent, plan);
-            if (
-                (admission || active?.phase === "requested" || this.drafts.has(agent.session)) &&
-                !this.retired.has(plan.checkpointId) &&
-                !this.cancelled(plan)
-            )
-                return this.withLimits(config, plan.maxTokens, plan.reasoningEffort);
-            if (this.ownsHeader(agent.session, plan) && matchesSessionSummaryLimits(config, plan))
-                return this.originalLimits(config, plan);
+            const plan = admission ?? (active?.phase === "requested" ? active.plan : undefined);
+            if (plan && !this.retired.has(plan.checkpointId) && !this.cancelled(plan)) {
+                if (acceptsSelection(config, plan)) return { ...config, maxTokens: plan.maxTokens };
+                // Keep a concurrently chosen model or effort for the next request.
+                this.cancelPlan(
+                    agent,
+                    plan,
+                    "model selection changed during checkpoint preparation",
+                );
+                return this.originalOutputCap(config, plan);
+            }
             return config;
         });
         ctx.on(
@@ -310,7 +366,7 @@ export class SessionSummaryCoordinator {
         );
         ctx.on(
             "agent/request-error",
-            async ({ agent, signal, turn, step }, next) => {
+            async ({ agent, signal }, next) => {
                 const inherited = await next();
                 if (inherited !== undefined || !this.alive(agent)) return inherited;
                 const active = this.state(agent.session).active;
@@ -321,18 +377,27 @@ export class SessionSummaryCoordinator {
                     this.cancelled(active.plan)
                 )
                     return undefined;
-                const firstRestoreSeq = agent.session.seq;
+                const selection = this.stepSelections.get(agent);
                 const result = await this.finish(agent, active.plan, null, signal, "retry");
-                const headerSeq = this.restoredHeaders.get(agent);
+                if (result === null) return undefined;
+                const notice = this.continueNotice(active.plan);
+                const current = agent.model.current();
                 if (
-                    result !== null &&
-                    headerSeq !== undefined &&
-                    headerSeq >= firstRestoreSeq &&
-                    headerSeq === this.state(agent.session).lastHeaderSeq &&
-                    !this.selectedDuringSummary.has(agent)
-                )
-                    this.retryRestorations.set(agent, { plan: active.plan, turn, step, headerSeq });
-                return result === null ? undefined : { kind: "retry" as const };
+                    !active.plan.manual &&
+                    current !== undefined &&
+                    !sameSelection(selection, current)
+                ) {
+                    // Retries reuse the failed step's selection. Wake a new turn to honor the
+                    // restored choice and any input that arrived during the helper.
+                    agent.cancel(
+                        { kind: "hook", reason: "Resume after checkpoint recovery" },
+                        { keepInbox: true },
+                    );
+                    agent.steer(notice);
+                    return undefined;
+                }
+                agent.session.append("user/message", notice, { surfaceOp: "append" });
+                return { kind: "retry" as const };
             },
             true,
         );
@@ -360,6 +425,16 @@ export class SessionSummaryCoordinator {
             await this.finish(agent, active.plan, null, signal, "stop");
         });
         ctx.on("session/event", (session, event) => {
+            if (event.type === "model/selection") this.relinquishSelection(session);
+            if (event.type === "request/header") {
+                const active = this.state(session).active;
+                if (
+                    active?.phase === "requested" &&
+                    !active.restorePending &&
+                    matchesSessionSummaryLimits(event.data.header.config, active.plan)
+                )
+                    this.relinquishSelection(session, active.plan.checkpointId);
+            }
             if (event.type === "user/message" && event.data.source.kind === SESSION_SUMMARY_SOURCE)
                 this.admissions.delete(session);
             if (event.type !== "turn/end") return;
@@ -380,9 +455,8 @@ export class SessionSummaryCoordinator {
                 return;
             }
             if (!active || (active.phase !== "cancelled" && active.phase !== "failed")) return;
-            for (const [agent, plan] of this.plans)
-                if (agent.session === session && plan.checkpointId === active.plan.checkpointId)
-                    this.restoreHeader(agent, plan);
+            // turn/end is still publishing. Selection and header restoration must
+            // run at the idle status or the next open turn, where appends are legal.
             this.settle(
                 active.plan,
                 undefined,
@@ -392,10 +466,26 @@ export class SessionSummaryCoordinator {
                 ),
             );
         });
-        ctx.on("agent/disposed", async ({ agent }) => {
-            this.signalAgentClose(agent);
-            await this.refreshDetachedState(agent.session);
+        ctx.on("agent/disposed", ({ agent }) => {
             this.closeAgent(agent);
+        });
+        ctx.on("agent/status", ({ agent, status }) => {
+            if (status === "idle") this.restoreSelection(agent);
+        });
+        ctx.on("tools/result", (exec, outcome) => {
+            if (exec.name === SUBMIT_SUMMARY_TOOL && exec.agent && !outcome.isError) {
+                const value = outcome.value;
+                if (
+                    typeof value === "object" &&
+                    value !== null &&
+                    "accepted" in value &&
+                    value.accepted === true &&
+                    "checkpointId" in value &&
+                    typeof value.checkpointId === "string"
+                )
+                    this.restoreSelection(exec.agent, value.checkpointId);
+            }
+            return undefined;
         });
         ctx.tools.register(
             defineTool({
@@ -489,30 +579,17 @@ export class SessionSummaryCoordinator {
         ctx.effect(() => () => this.dispose());
     }
     private track(agent: Agent, plan: SessionSummaryPlan): void {
-        if (this.plans.get(agent)?.checkpointId !== plan.checkpointId)
-            this.selectedDuringSummary.delete(agent);
         this.plans.set(agent, plan);
         if (this.trackedAgents.has(agent) || this.agentClosing(agent)) return;
         const scope = agent.ctx;
-        this.state(agent.session);
         let stopTracking: (() => void) | undefined;
         stopTracking = scope.on(
             "session/event",
-            (session, event) => {
+            (session) => {
                 if (session !== agent.session) return;
-                this.rememberEvent(session, event);
-                // Web records pending choices before applying them at assembly.
-                // A user-picked low is indistinguishable from a stale helper low
-                // in the final config, so it must revoke the retry correction.
-                if ((event.type as string) === "model/selection") {
-                    this.selectedDuringSummary.add(agent);
-                    this.retryRestorations.delete(agent);
-                }
-                if (event.type === "step/end" || event.type === "turn/end")
-                    this.retryRestorations.delete(agent);
-                const active = this.detachedStates.get(session)?.active;
+                if (!this.disposed) return;
+                const active = this.state(session).active;
                 if (
-                    this.disposed &&
                     !active?.restorePending &&
                     active?.phase !== "requested" &&
                     active?.phase !== "submitted" &&
@@ -525,33 +602,6 @@ export class SessionSummaryCoordinator {
             { prepend: true },
         );
         this.trackedAgents.add(agent);
-        // A failed helper can resume inside the same step without another assembly.
-        // Run outside model-selection middleware and correct only our exact restore.
-        this.ctx.effect(() =>
-            scope.on(
-                "agent/request",
-                async ({ agent: current, turn, step }, next) => {
-                    const config = await next();
-                    const retry = this.retryRestorations.get(agent);
-                    if (!retry || current !== agent || !this.alive(agent)) return config;
-                    if (
-                        retry.turn !== turn ||
-                        retry.step !== step ||
-                        retry.headerSeq !== this.state(agent.session).lastHeaderSeq ||
-                        this.state(agent.session).active?.plan.checkpointId !==
-                            retry.plan.checkpointId
-                    ) {
-                        this.retryRestorations.delete(agent);
-                        return config;
-                    }
-                    return sameSummaryRoute(config, retry.plan) &&
-                        (config.reasoningEffort ?? null) === retry.plan.reasoningEffort
-                        ? this.originalLimits(config, retry.plan)
-                        : config;
-                },
-                { prepend: true },
-            ),
-        );
         // Scope cleanup runs before registry detach, but explicit handle disposal
         // may already have ended its turn. Read the latest plan and defer closed
         // header restoration rather than capturing this first checkpoint.
@@ -559,24 +609,20 @@ export class SessionSummaryCoordinator {
             if (
                 this.disposed &&
                 !this.plans.has(agent) &&
-                !this.detachedStates.get(agent.session)?.active?.restorePending
+                !this.state(agent.session).active?.restorePending
             )
                 return;
-            this.signalAgentClose(agent);
-            await this.refreshDetachedState(agent.session);
             this.closeAgent(agent);
             await this.sessionStore.flush(agent.session);
         });
-        // Restore before model-selection middleware snapshots the next request.
-        // pre-step runs after assembly and cannot undo a captured helper effort.
+        // A recovered or unloaded checkpoint can still own an output cap in the header.
+        // Restoring that cap before agent/request keeps it out of the first business request.
         // Keep this scope-owned hook alive through feature unload until restoration.
         let stopRestoring: (() => void) | undefined;
         stopRestoring = scope.on(
             "system-prompt/assemble",
-            async (_assembly, context, next) => {
+            (_assembly, context, next) => {
                 context.signal?.throwIfAborted();
-                this.retryRestorations.delete(agent);
-                if (this.disposed) await this.refreshDetachedState(agent.session);
                 const active = this.state(agent.session).active;
                 if (active?.restorePending && (this.disposed || active.phase !== "requested"))
                     this.restoreHeader(agent, active.plan);
@@ -593,17 +639,12 @@ export class SessionSummaryCoordinator {
             { prepend: true },
         );
     }
-    private rememberEvent(session: Session, event: SessionEvent): void {
-        const previous = this.detachedStates.get(session);
-        if (previous && event.seq === previous.cursor + 1)
-            this.detachedStates.set(session, sessionSummaryProjection.apply(previous, event));
-    }
     private signalAgentClose(agent: Agent): void {
         this.closedAgents.add(agent);
         const error = new ManualCompactionError("cancelled", "checkpoint agent closed");
         const ids = new Set([
             this.plans.get(agent)?.checkpointId,
-            this.detachedStates.get(agent.session)?.active?.plan.checkpointId,
+            this.state(agent.session).active?.plan.checkpointId,
         ]);
         for (const id of ids) if (id !== undefined) this.controllers.get(id)?.abort(error);
     }
@@ -652,7 +693,6 @@ export class SessionSummaryCoordinator {
         // A transaction must close before a terminal control is appended.
         await Promise.allSettled([...this.committing.values()]);
         for (const [agent, plan] of plans) {
-            await this.refreshDetachedState(agent.session);
             this.restoreHeader(agent, plan);
             const active = this.state(agent.session).active;
             if (this.agentClosing(agent) && active?.phase === "submitted")
@@ -671,6 +711,8 @@ export class SessionSummaryCoordinator {
         this.claims.clear();
         this.plans.clear();
         this.controllers.clear();
+        this.retired.clear();
+        this.cancelledPlans.clear();
     }
     pending(session: Session): boolean {
         if (this.disposed) return false;
@@ -684,30 +726,7 @@ export class SessionSummaryCoordinator {
         );
     }
     state(session: Session): SessionSummaryState {
-        const state = this.projections.stateOf(session, "contextSessionSummary");
-        if (state) {
-            this.detachedStates.set(session, state);
-            return state;
-        }
-        const detached = this.detachedStates.get(session);
-        if (!detached || detached.cursor + 1 !== session.seq)
-            throw new Error("fold-context: detached summary state requires an observation replay");
-        return detached;
-    }
-    private async refreshDetachedState(session: Session): Promise<void> {
-        const live = this.projections.stateOf(session, "contextSessionSummary");
-        if (live) {
-            this.detachedStates.set(session, live);
-            return;
-        }
-        if (this.detachedStates.get(session)?.cursor === session.seq - 1) return;
-        using cut = await observeSessionCut({ sessionQuery: this.sessionQuery }, session);
-        if (!cut.current(session))
-            throw new ManualCompactionError("changed", "session changed during summary recovery");
-        let state = initialSessionSummaryState();
-        for (const event of cut.events.values())
-            state = sessionSummaryProjection.apply(state, event);
-        this.detachedStates.set(session, state);
+        return this.summaryProjection.stateOf(session);
     }
     private withLimits(
         config: LlmCallConfig,
@@ -728,20 +747,58 @@ export class SessionSummaryCoordinator {
         this.admissions.delete(session);
         this.drafts.delete(session);
         if (!plan) return;
-        this.cancelledPlans.add(plan.checkpointId);
-        this.retired.add(plan.checkpointId);
+        rememberBounded(this.cancelledPlans, plan.checkpointId);
+        rememberBounded(this.retired, plan.checkpointId);
         this.controllers.get(plan.checkpointId)?.abort(error);
         this.settle(plan, undefined, error);
     }
-    private originalLimits(config: LlmCallConfig, plan: SessionSummaryPlan): LlmCallConfig {
-        const restored = this.withLimits(
-            config,
-            plan.originalMaxTokens,
-            plan.originalReasoningEffort,
-        );
-        if (plan.originalAdapterDefaults?.maxTokens) delete restored.maxTokens;
-        if (plan.originalAdapterDefaults?.reasoningEffort) delete restored.reasoningEffort;
-        return restored;
+    private originalOutputCap(config: LlmCallConfig, plan: SessionSummaryPlan): LlmCallConfig {
+        const { maxTokens: _max, ...selectionAndControls } = config;
+        return plan.originalMaxTokens === null || plan.originalAdapterDefaults?.maxTokens
+            ? selectionAndControls
+            : { ...selectionAndControls, maxTokens: plan.originalMaxTokens };
+    }
+    private selectSummaryEffort(agent: Agent, plan: SessionSummaryPlan): void {
+        const previous = agent.model.current();
+        if (
+            previous === undefined ||
+            !sameSelection(previous, originalSelection(plan)) ||
+            acceptsSelection(previous, plan)
+        )
+            return;
+        const helper: ModelSelection = {
+            provider: plan.provider,
+            model: plan.model,
+            ...(plan.reasoningEffort === null
+                ? {}
+                : { reasoningEffort: plan.reasoningEffort as ReasoningEffortId }),
+        };
+        this.track(agent, plan);
+        agent.model.select(helper);
+        if (sameSelection(agent.model.current(), helper))
+            this.summarySelections.set(agent, {
+                checkpointId: plan.checkpointId,
+                previous,
+                helper,
+            });
+    }
+    private relinquishSelection(session: Session, checkpointId?: string): void {
+        for (const agent of this.plans.keys()) {
+            if (agent.session !== session) continue;
+            if (
+                checkpointId === undefined ||
+                this.summarySelections.get(agent)?.checkpointId === checkpointId
+            )
+                this.summarySelections.delete(agent);
+        }
+    }
+    private restoreSelection(agent: Agent, checkpointId?: string): void {
+        const selection = this.summarySelections.get(agent);
+        if (!selection || (checkpointId !== undefined && selection.checkpointId !== checkpointId))
+            return;
+        this.summarySelections.delete(agent);
+        if (sameSelection(agent.model.current(), selection.helper))
+            agent.model.select(selection.previous);
     }
     private ownsHeader(session: Session, plan: SessionSummaryPlan): boolean {
         const state = this.state(session);
@@ -753,6 +810,7 @@ export class SessionSummaryCoordinator {
         );
     }
     private restoreHeader(agent: Agent, plan: SessionSummaryPlan): void {
+        this.restoreSelection(agent, plan.checkpointId);
         // A public header append remains turn-enclosed even during unload recovery.
         if (!this.state(agent.session).openTurn) return;
         const header = agent.session.requestHeader();
@@ -788,12 +846,10 @@ export class SessionSummaryCoordinator {
                 : {}),
         };
         if (JSON.stringify(restored) !== JSON.stringify(header)) {
-            const event = agent.session.append("request/header", {
+            agent.session.append("request/header", {
                 header: restored,
                 reason: "change",
             });
-            this.rememberEvent(agent.session, event);
-            this.restoredHeaders.set(agent, event.seq);
         }
     }
     private cancelled(plan: SessionSummaryPlan): boolean {
@@ -809,8 +865,8 @@ export class SessionSummaryCoordinator {
         reason: string,
         error: unknown = new ManualCompactionError("cancelled", reason),
     ): void {
-        this.cancelledPlans.add(plan.checkpointId);
-        this.retired.add(plan.checkpointId);
+        rememberBounded(this.cancelledPlans, plan.checkpointId);
+        rememberBounded(this.retired, plan.checkpointId);
         this.controllers.get(plan.checkpointId)?.abort(error);
         for (const message of [...agent.inbox.nextStep, ...agent.inbox.nextTurn]) {
             if (
@@ -830,7 +886,7 @@ export class SessionSummaryCoordinator {
             active?.plan.checkpointId === plan.checkpointId &&
             (active.phase === "requested" || active.phase === "submitted")
         ) {
-            const event = agent.session.append(
+            agent.session.append(
                 "user/message",
                 summaryControlMessage(
                     { phase: "cancelled", checkpointId: plan.checkpointId, reason },
@@ -838,7 +894,6 @@ export class SessionSummaryCoordinator {
                 ),
                 { surfaceOp: "append" },
             );
-            this.rememberEvent(agent.session, event);
         }
         this.settle(plan, undefined, error);
     }
@@ -970,7 +1025,7 @@ export class SessionSummaryCoordinator {
             }
             plan.maxTokens = maxTokens;
             plan.reasoningEffort = reasoningEffort;
-            const measured = this.ctx.tokenMeter.measure(agent.session);
+            const measured = this.engine.measurement(agent.session);
             const inputTokens =
                 Math.max(measured.totalTokens, measured.surfaceTokens) +
                 estimateMessage(sessionSummaryInstruction(plan));
@@ -1063,44 +1118,28 @@ export class SessionSummaryCoordinator {
             const plan = await this.prepare(agent, range, combined, true, sourceCommandId);
             if (!plan) return false;
             completion = new Promise((resolve, reject) => {
-                const currentState = () => {
-                    const state =
-                        this.projections.stateOf(agent.session, sessionSummaryProjection.key) ??
-                        this.detachedStates.get(agent.session);
-                    return state && state.cursor + 1 === agent.session.seq ? state : null;
-                };
                 const abort = () => {
-                    const known = currentState();
-                    if (
-                        known?.active?.plan.checkpointId === plan.checkpointId &&
-                        known.active.phase === "committed"
-                    )
-                        return;
-                    this.cancelledPlans.add(plan.checkpointId);
-                    this.controllers.get(plan.checkpointId)?.abort(signal.reason);
                     const error = new ManualCompactionError(
                         "cancelled",
                         "manual checkpoint request cancelled",
                     );
-                    const terminate = () => {
-                        const state = currentState();
+                    try {
+                        const active = this.state(agent.session).active;
                         if (
-                            state?.active?.plan.checkpointId === plan.checkpointId &&
-                            state.active.phase === "committed"
+                            active?.plan.checkpointId === plan.checkpointId &&
+                            active.phase === "committed"
                         )
                             return;
+                        rememberBounded(this.cancelledPlans, plan.checkpointId);
+                        this.controllers.get(plan.checkpointId)?.abort(signal.reason);
                         // An in-flight official transaction owns its terminal outcome.
-                        if (this.committing.has(plan.checkpointId)) {
-                            if (state) this.settle(plan, undefined, error);
-                        } else if (state) this.cancelPlan(agent, plan, error.message);
-                        else this.settle(plan, undefined, error);
-                    };
-                    if (known) terminate();
-                    else
-                        void this.refreshDetachedState(agent.session).then(terminate, () => {
-                            if (!this.committing.has(plan.checkpointId))
-                                this.settle(plan, undefined, error);
-                        });
+                        if (this.committing.has(plan.checkpointId))
+                            this.settle(plan, undefined, error);
+                        else this.cancelPlan(agent, plan, error.message);
+                    } catch (failure) {
+                        this.controllers.get(plan.checkpointId)?.abort(signal.reason);
+                        this.settle(plan, undefined, failure);
+                    }
                 };
                 signal.addEventListener("abort", abort, { once: true });
                 this.waiters.set(plan.checkpointId, {
@@ -1136,6 +1175,12 @@ export class SessionSummaryCoordinator {
             else waiter.resolve(result ?? null);
         }
         this.claims.delete(plan.checkpointId);
+    }
+    private continueNotice(plan: SessionSummaryPlan): UserMessage {
+        return summaryControlMessage(
+            { phase: "committed", checkpointId: plan.checkpointId },
+            "Continue the user's pending task.",
+        );
     }
     private async finish(
         agent: Agent,
@@ -1177,36 +1222,24 @@ export class SessionSummaryCoordinator {
     ): Promise<CompactionResult | null> {
         try {
             const result = await this.engine.commitSessionSummary(agent, plan, summary, signal);
-            await this.refreshDetachedState(agent.session);
             this.restoreHeader(agent, plan);
             await this.sessionStore.flush(agent.session);
             this.settle(plan, result);
-            const notice = summaryControlMessage(
-                { phase: "committed", checkpointId: plan.checkpointId },
-                "Continue the user's pending task.",
-            );
-            if (this.alive(agent)) {
-                if (boundary === "retry") {
-                    const event = agent.session.append("user/message", notice, {
-                        surfaceOp: "append",
-                    });
-                    this.rememberEvent(agent.session, event);
-                } else if (!plan.manual) {
-                    if (boundary === "stop") agent.steer(notice);
-                    else this.enqueue(agent.session, notice);
-                }
+            if (this.alive(agent) && !plan.manual && boundary !== "retry") {
+                const notice = this.continueNotice(plan);
+                if (boundary === "stop") agent.steer(notice);
+                else this.enqueue(agent.session, notice);
             }
             return result;
         } catch (error) {
             try {
-                await this.refreshDetachedState(agent.session);
                 this.restoreHeader(agent, plan);
                 if (this.state(agent.session).active?.phase !== "committed") {
                     if (signal.aborted || this.cancelled(plan) || !this.alive(agent))
                         this.cancelPlan(agent, plan, "checkpoint request cancelled");
                     else {
-                        this.retired.add(plan.checkpointId);
-                        const event = agent.session.append(
+                        rememberBounded(this.retired, plan.checkpointId);
+                        agent.session.append(
                             "user/message",
                             summaryControlMessage(
                                 {
@@ -1218,7 +1251,6 @@ export class SessionSummaryCoordinator {
                             ),
                             { surfaceOp: "append" },
                         );
-                        this.rememberEvent(agent.session, event);
                     }
                 }
                 await this.sessionStore.flush(agent.session);

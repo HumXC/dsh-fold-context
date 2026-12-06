@@ -63,14 +63,11 @@ const stateSchema = z
 export type ReleaseControlState = z.infer<typeof stateSchema>;
 type ReleaseControlCall = ReleaseControlState["groups"][number]["calls"][number];
 
-declare module "@deepseek-ai/dsh-session-projection/types" {
-    interface SessionProjectionStateMap {
-        contextReleaseControls: ReleaseControlState;
-    }
-}
-
 /** Only direct context_release-only assistant groups can become cleanup candidates. */
-export const releaseControlProjection: ProjectionDefinition<"contextReleaseControls"> = {
+export const releaseControlProjection: ProjectionDefinition<
+    "contextReleaseControls",
+    ReleaseControlState
+> = {
     key: "contextReleaseControls",
     stateVersion: 2,
     stateSchema,

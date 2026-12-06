@@ -13,12 +13,10 @@ const matching = [
 const reply = (text) => ({ blocks: [{ type: "text", text }] });
 const business = "Preserve the investigated source and the unfinished user action. ".repeat(400);
 const signal = () => new AbortController().signal;
-const state = (world, handle) =>
-    world.ctx.sessionProjections.stateOf(handle.agent.session, "contextSessionSummary");
+const state = (world, handle) => world.engine.sessionSummaryState(handle.agent.session);
 async function setup(t, options) {
     const root = await mkdtemp(join(tmpdir(), "fold-context-test-"));
     const world = await loopFixture(root, {
-        strictSession: true,
         summaryModels: matching,
         ...options,
     });

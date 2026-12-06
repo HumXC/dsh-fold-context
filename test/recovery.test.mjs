@@ -73,7 +73,7 @@ test("forgotten IDs can be found in summarized originals and expanded after repl
     });
     assert.equal(f.engine.state(restored).entries[0].id, id);
     const expanded = data(
-        await f.ctx.tools.execute({
+        await f.execute({
             name: "context_expand",
             arguments: { id: Number(id), limit: 40 },
             callId: "restored-expansion",

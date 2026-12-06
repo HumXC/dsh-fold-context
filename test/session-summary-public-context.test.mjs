@@ -14,7 +14,6 @@ test(
         const root = await mkdtemp(join(tmpdir(), "fold-context-test-"));
         let handle;
         const world = await loopFixture(root, {
-            strictSession: true,
             summaryModels: [
                 {
                     provider: "test",
@@ -26,10 +25,7 @@ test(
             responses: [
                 { blocks: [{ type: "text", text: "Initial verified evidence." }] },
                 (_request, fixture) => {
-                    const active = fixture.ctx.sessionProjections.stateOf(
-                        handle.agent.session,
-                        "contextSessionSummary",
-                    ).active;
+                    const active = fixture.engine.sessionSummaryState(handle.agent.session).active;
                     return call(SUBMIT_SUMMARY_TOOL, {
                         checkpointId: active.plan.checkpointId,
                         summary: "Keep the verified evidence and continue the user's task.",
@@ -63,8 +59,7 @@ test(
         await handle.agent.whenIdle();
         assert.ok(result);
         assert.equal(
-            world.ctx.sessionProjections.stateOf(handle.agent.session, "contextSessionSummary")
-                .active.phase,
+            world.engine.sessionSummaryState(handle.agent.session).active.phase,
             "committed",
         );
         assert.equal(handle.agent.session.requestHeader().config.maxTokens, 512);
@@ -73,10 +68,10 @@ test(
     },
 );
 
-test("failed recovery still settles the manual waiter when public replay fails", async () => {
+test("failed recovery still settles the manual waiter when the retained projection fails", async () => {
     const coordinator = Object.create(SessionSummaryCoordinator.prototype);
     const original = new Error("official commit failed before completion");
-    const recovery = new Error("public replay unavailable");
+    const recovery = new Error("retained projection unavailable");
     const plan = { checkpointId: "failed-recovery" };
     let settled;
     let disposed = false;
@@ -85,8 +80,10 @@ test("failed recovery still settles the manual waiter when public replay fails",
             throw original;
         },
     };
-    coordinator.refreshDetachedState = async () => {
-        throw recovery;
+    coordinator.summaryProjection = {
+        stateOf: () => {
+            throw recovery;
+        },
     };
     coordinator.waiters = new Map([
         [
@@ -102,6 +99,7 @@ test("failed recovery still settles the manual waiter when public replay fails",
         ],
     ]);
     coordinator.claims = new Map([[plan.checkpointId, "claimed"]]);
+    coordinator.summarySelections = new WeakMap();
     await assert.rejects(
         coordinator.commit({ session: {} }, plan, "Summary", new AbortController().signal, "step"),
         (error) => error === recovery,

@@ -6,7 +6,7 @@ import { RELEASE_TOOL } from "../domain/protocol.js";
 const PTC_TOOL = "run_code";
 
 const SEPARATE_RELEASE =
-    "Call context_release directly, or put it in a separate run_code program with no other tools.";
+    "In PTC mode, put context_release in a separate run_code program with no other tools.";
 const MIXED_STATIC_REASON =
     "Mixed context_release program rejected before execution; no tool in this program ran. " +
     SEPARATE_RELEASE;

@@ -30,7 +30,7 @@ function replay(f, events) {
 }
 async function archivedPage(w, session) {
     const output = await w.f.withSessionQuery(session, () =>
-        w.f.ctx.tools.execute({
+        w.f.execute({
             name: "context_expand",
             arguments: { id: Number(w.id), limit: 4000 },
             callId: "historical-archive-read",
@@ -117,7 +117,8 @@ async function ptcWorld(t, tool = RELEASE_TOOL) {
     const receipt = events.find((event) => event.type === "tool/ptc-dispatch");
     assert.ok(receipt);
     assert.equal(receipt.data.isError, false);
-    assert.equal(Object.hasOwn(receipt.data, "meta"), false);
+    assert.equal(receipt.data.meta[RECEIPT_KEY].version, 9);
+    assert.equal(receipt.data.meta[RECEIPT_KEY].reason, reason);
     assert.equal(receipt.data.content.length, 1);
     assert.equal(receipt.data.content[0].type, "text");
     assert.equal(
@@ -138,6 +139,7 @@ async function legacyPtcWorld(t, tool = RELEASE_TOOL) {
             event.data.message.source = { kind: "fold-context-release-cleanup" };
     }
     const dispatch = receiptEvent(world, events);
+    delete dispatch.data.meta;
     changePtcReceipt(dispatch, (receipt) => {
         receipt.version = 8;
     });
@@ -507,7 +509,7 @@ test("projection hydration discards version-18 cached queues and refolds body-on
     );
     const restored = Session.create(w.f.session.id, json(events), w.f.session.header);
     registry.hydrate(restored, cached, events, floor);
-    const state = registry.stateOf(restored, "contextCompression");
+    const state = w.f.engine.state(restored);
     assertNoIntent(state, w.id);
     assert.deepEqual(state, replay(w.f, events).state);
     assert.equal(
@@ -527,7 +529,7 @@ test("projection hydration discards version-18 cached queues and refolds body-on
         events.filter((event) => event.seq >= reusedFloor),
         reusedFloor,
     );
-    const reusedState = registry.stateOf(reused, "contextCompression");
+    const reusedState = w.f.engine.state(reused);
     assert.equal(entry(reusedState, w.id).status, "queued");
     assert.equal(reusedState.summaryRequests[0].status, "queued");
 });

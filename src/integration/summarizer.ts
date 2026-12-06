@@ -109,7 +109,7 @@ export async function requestSummary(
     if (!finished) throw new SummaryModelFailure("summary stream ended without a terminal result");
     const finish = assembler.finish;
     if (finish.kind === "error") {
-        const error = new LlmError(finish.failure.message, finish.failure.code);
+        const error = LlmError.fromFailure(finish.failure);
         if (!isSummaryModelFailure(error)) throw error;
         throw new SummaryModelFailure(finish.failure.message, { cause: error });
     }

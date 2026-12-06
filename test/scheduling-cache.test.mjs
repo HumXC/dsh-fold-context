@@ -3,12 +3,14 @@ import assert from "node:assert/strict";
 import { createAssistantMessage } from "@deepseek-ai/dsh-llm";
 import { fixture } from "./fixture.mjs";
 
-for (const [cacheReadTokens, cacheState, ratio, basis] of [
-    [undefined, "unknown", 0.1, "assumed_cached"],
-    [100, "cached", 0.1, "primary_usage"],
-    [0, "uncached", 0.1, "primary_usage"],
+for (const [cacheReadTokens, cacheWriteTokens, cacheState, ratio, basis, expectLostHits] of [
+    [undefined, undefined, "unknown", 0.1, "assumed_cached", true],
+    [100, 0, "cached", 0.1, "primary_usage", false],
+    [0, 0, "uncached", 0.1, "primary_usage", false],
+    [100, undefined, "cached", 0.1, "primary_usage", true],
+    [0, undefined, "uncached", 0.1, "primary_usage", true],
 ]) {
-    test(`primary usage maps ${cacheState} cache evidence into scheduling without guessing a hit`, async (t) => {
+    test(`primary usage maps ${cacheState} (write=${String(cacheWriteTokens)}) cache evidence into scheduling`, async (t) => {
         const f = await fixture({ compaction: { targetTokens: 4096 }, scheduling: {} });
         t.after(f.close);
         f.session.append("turn/start", { turn: 1 });
@@ -20,6 +22,7 @@ for (const [cacheReadTokens, cacheState, ratio, basis] of [
             inputTokens,
             outputTokens: 4,
             ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
+            ...(cacheWriteTokens === undefined ? {} : { cacheWriteTokens }),
         };
         f.session.append("step/start", { turn: 1, step: 10 });
         f.session.append(
@@ -43,8 +46,8 @@ for (const [cacheReadTokens, cacheState, ratio, basis] of [
         assert.equal(status.plan.cacheState, cacheState);
         assert.equal(status.plan.effectiveCacheReadRatio, ratio);
         assert.equal(status.diagnostic.economics.cacheBasis, basis);
-        assert.equal(status.plan.inputCost.lostCacheHitTokens > 0, cacheState === "unknown");
-        if (cacheState !== "unknown") {
+        assert.equal(status.plan.inputCost.lostCacheHitTokens > 0, expectLostHits);
+        if (!expectLostHits) {
             assert.equal(status.plan.initialRebuildPenalty, 0);
             assert.equal(status.plan.inputCost.firstRequestSaving, status.plan.netSavingTokens);
         }

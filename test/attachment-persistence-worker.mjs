@@ -11,7 +11,7 @@ const mode = process.env.FOLD_CONTEXT_TEST_MODE;
 const expectedPath = join(root, "attachment-expected.json");
 let world;
 async function expand(handle, id) {
-    const outcome = await world.ctx.tools.execute({
+    const outcome = await world.execute({
         name: "context_expand",
         arguments: { id },
         callId: "isolated-attachment-read",

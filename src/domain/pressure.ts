@@ -2,7 +2,13 @@ import { z } from "zod";
 import type { Message, TokenUsage } from "@deepseek-ai/dsh-llm";
 import type { SessionEvent } from "@deepseek-ai/dsh-session";
 import type { ProjectionDefinition } from "@deepseek-ai/dsh-session-projection";
+import { CONTROL_TOOLS } from "./protocol.js";
 import { summarySnapshot } from "./summary-evidence.js";
+
+const MAX_DENSITY_SCALE = 3;
+const DENSITY_SCALE_MIN_EXCESS = 1024;
+const DENSITY_SCALE_MIN_RATIO = 0.15;
+const MAX_GROWTH_SAMPLES = 8;
 
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const routeSchema = z.object({ provider: z.string(), model: z.string() });
@@ -28,6 +34,16 @@ export const pressureStateSchema = z.object({
             toolsTokens: count,
         })
         .nullable(),
+    growthSamples: z.array(count).default([]),
+    growthAnchor: z
+        .object({
+            route: routeSchema,
+            promptTokens: count,
+            replaced: z.boolean(),
+            controlOnly: z.boolean(),
+        })
+        .nullable()
+        .default(null),
     effect: z
         .object({
             seq: count,
@@ -38,6 +54,7 @@ export const pressureStateSchema = z.object({
             afterSurfaceTokens: count.nullable(),
             afterToolsTokens: count.nullable(),
             observedPromptTokens: count.nullable(),
+            minObservedPromptTokens: count.nullable().default(null),
             normalizedObservedTokens: z.number().finite().nullable(),
             observedSavingsTokens: z.number().finite().nullable(),
             status: z.enum([
@@ -76,6 +93,11 @@ function totals(state: PressureState) {
     }
     return { surface: safe(surface), replayExtra: safe(replayExtra) };
 }
+function isControlOnlyAssistant(message: Message | null): boolean {
+    if (message?.role !== "assistant") return false;
+    const calls = message.content.filter((block) => block.type === "tool-call");
+    return calls.length > 0 && calls.every((call) => CONTROL_TOOLS.has(call.name));
+}
 export function planningPressure(state: PressureState, native?: NativeMeasurement) {
     const { surface, replayExtra } = totals(state);
     const anchored = state.sample !== null && sameRoute(state.sample.route, state.route);
@@ -84,27 +106,77 @@ export function planningPressure(state: PressureState, native?: NativeMeasuremen
             ? Math.max(0, state.nativeAnchor.replayExtra - replayExtra)
             : 0;
     const routePrices = new Map(native?.nodes.map((node) => [node.seq, node.tokens]));
-    const nodes = state.nodes.map((node) => ({
+    const rawNodes = state.nodes.map((node) => ({
         seq: node.seq,
         tokens: Math.max(routePrices.get(node.seq) ?? node.tokens, cost(node, state.route)),
     }));
-    const pricedSurface = safe(nodes.reduce((sum, node) => sum + node.tokens, 0));
+    const rawPricedSurface = safe(rawNodes.reduce((sum, node) => sum + node.tokens, 0));
+
+    // Separate systematic token-density underestimation (e.g. CJK/code vs chars/4)
+    // from fixed provider framing overhead so message bias does not masquerade as header overhead.
+    let densityScale = 1;
+    let hiddenOverhead = 0;
+    if (anchored) {
+        const sampleEstimated = state.sample!.surfaceTokens + state.sample!.toolsTokens;
+        const excess = state.sample!.promptTokens - sampleEstimated;
+        if (
+            sampleEstimated > 0 &&
+            excess > DENSITY_SCALE_MIN_EXCESS &&
+            excess / sampleEstimated > DENSITY_SCALE_MIN_RATIO
+        ) {
+            densityScale = Math.min(
+                MAX_DENSITY_SCALE,
+                state.sample!.promptTokens / sampleEstimated,
+            );
+            hiddenOverhead = Math.max(
+                0,
+                state.sample!.promptTokens - Math.round(sampleEstimated * densityScale),
+            );
+        } else {
+            hiddenOverhead = Math.max(0, excess);
+        }
+    }
+
+    const nodes =
+        densityScale === 1
+            ? rawNodes
+            : rawNodes.map((node) => ({
+                  seq: node.seq,
+                  tokens: safe(Math.round(node.tokens * densityScale)),
+              }));
+    const pricedSurface =
+        densityScale === 1
+            ? rawPricedSurface
+            : safe(nodes.reduce((sum, node) => sum + node.tokens, 0));
+    const calibratedToolsTokens =
+        densityScale === 1 ? state.toolsTokens : safe(Math.round(state.toolsTokens * densityScale));
+
     const calibrated = anchored
-        ? state.sample!.promptTokens +
-          surface -
-          state.sample!.surfaceTokens +
-          state.toolsTokens -
-          state.sample!.toolsTokens
+        ? densityScale === 1
+            ? state.sample!.promptTokens +
+              surface -
+              state.sample!.surfaceTokens +
+              state.toolsTokens -
+              state.sample!.toolsTokens
+            : hiddenOverhead + pricedSurface + calibratedToolsTokens
         : 0;
+
+    // When density scaling is active and surface shrank since the usage anchor (e.g. after
+    // compaction/release), native.totalTokens retains additive bias from deleted messages.
+    const useNativeTotal =
+        native !== undefined &&
+        !(anchored && densityScale > 1 && surface < state.sample!.surfaceTokens);
+
     return {
         totalTokens: safe(
             Math.max(
-                pricedSurface + state.toolsTokens,
+                pricedSurface + calibratedToolsTokens,
                 calibrated,
-                native === undefined ? 0 : native.totalTokens - removedReplayTokens,
+                useNativeTotal ? native.totalTokens - removedReplayTokens : 0,
             ),
         ),
         surfaceTokens: pricedSurface,
+        densityScale,
         replayExtraTokens: replayExtra,
         removedReplayTokens,
         providerPromptTokens: anchored ? state.sample!.promptTokens : null,
@@ -116,8 +188,9 @@ function messageOf(event: SessionEvent): Message | null {
     switch (event.type) {
         case "user/message":
             return event.data;
-        case "system/message":
         case "developer/message":
+            return event.data.message.content.length === 0 ? null : event.data.message;
+        case "system/message":
         case "assistant/message":
         case "tool/result":
             return event.data.message;
@@ -135,18 +208,13 @@ function usageOf(event: SessionEvent): TokenUsage | null {
     }
     return null;
 }
-declare module "@deepseek-ai/dsh-session-projection/types" {
-    interface SessionProjectionStateMap {
-        contextCompressionPressure: PressureState;
-    }
-}
 /** Selection-only prices; never writes native shadow-price claims. */
 export function createPressureProjection(
     estimateMessage: (message: Message) => number,
-): ProjectionDefinition<"contextCompressionPressure"> {
+): ProjectionDefinition<"contextCompressionPressure", PressureState> {
     return {
         key: "contextCompressionPressure",
-        stateVersion: 1,
+        stateVersion: 2,
         stateSchema: pressureStateSchema,
         init: () => ({
             route: null,
@@ -155,6 +223,8 @@ export function createPressureProjection(
             snapshots: {},
             nativeAnchor: null,
             sample: null,
+            growthSamples: [],
+            growthAnchor: null,
             effect: null,
             retentionPenalty: 0,
         }),
@@ -170,6 +240,8 @@ export function createPressureProjection(
                     ...state,
                     route,
                     toolsTokens,
+                    growthSamples: changedRoute ? [] : state.growthSamples,
+                    growthAnchor: changedRoute ? null : state.growthAnchor,
                     retentionPenalty: changedRoute ? 0 : state.retentionPenalty,
                     effect:
                         changedRoute && state.effect !== null
@@ -194,35 +266,76 @@ export function createPressureProjection(
                     );
                     let effect = state.effect;
                     let retentionPenalty = state.retentionPenalty;
-                    if (
-                        effect?.status === "awaiting_usage" &&
-                        effect.afterSurfaceTokens !== null &&
-                        effect.afterToolsTokens !== null
-                    ) {
-                        if (sameRoute(effect.route, route)) {
-                            const movement =
-                                surface -
-                                effect.afterSurfaceTokens +
-                                state.toolsTokens -
-                                effect.afterToolsTokens;
-                            const normalizedObservedTokens = promptTokens - movement;
-                            const observedSavingsTokens =
-                                effect.beforeTokens - normalizedObservedTokens;
-                            effect = {
-                                ...effect,
-                                observedPromptTokens: promptTokens,
-                                normalizedObservedTokens,
-                                observedSavingsTokens,
-                                status: observedSavingsTokens > 0 ? "effective" : "ineffective",
-                            };
-                            retentionPenalty =
-                                observedSavingsTokens > 0 ? 0 : Math.min(4, retentionPenalty + 1);
-                        } else effect = { ...effect, status: "route_changed" };
+                    let growthSamples = state.growthSamples;
+                    let growthAnchor = state.growthAnchor;
+                    // Only settled primary assistant messages verify compaction effect and growth.
+                    if (event.type === "assistant/message") {
+                        if (
+                            effect?.status === "awaiting_usage" &&
+                            effect.afterSurfaceTokens !== null &&
+                            effect.afterToolsTokens !== null
+                        ) {
+                            if (sameRoute(effect.route, route)) {
+                                const movement =
+                                    surface -
+                                    effect.afterSurfaceTokens +
+                                    state.toolsTokens -
+                                    effect.afterToolsTokens;
+                                const normalizedObservedTokens = promptTokens - movement;
+                                const observedSavingsTokens =
+                                    effect.beforeTokens - normalizedObservedTokens;
+                                effect = {
+                                    ...effect,
+                                    observedPromptTokens: promptTokens,
+                                    minObservedPromptTokens: promptTokens,
+                                    normalizedObservedTokens,
+                                    observedSavingsTokens,
+                                    status: observedSavingsTokens > 0 ? "effective" : "ineffective",
+                                };
+                                retentionPenalty =
+                                    observedSavingsTokens > 0
+                                        ? 0
+                                        : Math.min(4, retentionPenalty + 1);
+                            } else effect = { ...effect, status: "route_changed" };
+                        } else if (
+                            effect !== null &&
+                            (effect.status === "effective" || effect.status === "ineffective") &&
+                            sameRoute(effect.route, route)
+                        ) {
+                            const prevMin =
+                                effect.minObservedPromptTokens ?? effect.observedPromptTokens;
+                            const nextMin =
+                                prevMin === null ? promptTokens : Math.min(prevMin, promptTokens);
+                            if (nextMin !== effect.minObservedPromptTokens) {
+                                effect = { ...effect, minObservedPromptTokens: nextMin };
+                            }
+                        }
+                        if (
+                            growthAnchor !== null &&
+                            sameRoute(growthAnchor.route, route) &&
+                            !growthAnchor.replaced &&
+                            !growthAnchor.controlOnly
+                        ) {
+                            const delta = promptTokens - growthAnchor.promptTokens;
+                            if (delta > 0) {
+                                growthSamples = [...growthSamples, safe(delta)].slice(
+                                    -MAX_GROWTH_SAMPLES,
+                                );
+                            }
+                        }
+                        growthAnchor = {
+                            route,
+                            promptTokens,
+                            replaced: false,
+                            controlOnly: isControlOnlyAssistant(message),
+                        };
                     }
                     next = {
                         ...next,
                         effect,
                         retentionPenalty,
+                        growthSamples,
+                        growthAnchor,
                         sample: {
                             seq: event.seq,
                             route,
@@ -245,21 +358,22 @@ export function createPressureProjection(
                         afterSurfaceTokens: null,
                         afterToolsTokens: null,
                         observedPromptTokens: null,
+                        minObservedPromptTokens: null,
                         normalizedObservedTokens: null,
                         observedSavingsTokens: null,
                         status: "awaiting_replacement",
                     },
                 };
             }
+            if (event.surfaceOp === undefined) return next;
             const message = messageOf(event);
-            if (message === null || event.surfaceOp === undefined) return next;
             const outputTokens =
-                message.role === "assistant" &&
+                message?.role === "assistant" &&
                 message.source.replayState !== undefined &&
                 usage !== null
                     ? safe(usage.outputTokens)
                     : 0;
-            const snapshot = summarySnapshot(message);
+            const snapshot = message === null ? null : summarySnapshot(message);
             const previous = snapshot === null ? undefined : next.snapshots[snapshot.kind];
             const snapshotEvidence =
                 snapshot === null
@@ -273,15 +387,16 @@ export function createPressureProjection(
                     : { ...next.snapshots, [snapshot.kind]: snapshot.fingerprint };
             const node = {
                 seq: event.seq,
-                tokens: estimateMessage(message),
+                tokens: message === null ? 0 : estimateMessage(message),
                 outputTokens,
                 snapshotEvidence,
                 replayRoute:
-                    outputTokens > 0 && message.role === "assistant"
+                    outputTokens > 0 && message?.role === "assistant"
                         ? { provider: message.source.provider, model: message.source.model }
                         : null,
             };
             let nodes: PressureState["nodes"];
+            let growthAnchor = next.growthAnchor;
             if (event.surfaceOp === "append") nodes = [...next.nodes, node];
             else {
                 const operation = event.surfaceOp;
@@ -290,8 +405,9 @@ export function createPressureProjection(
                 if (first < 0 || last < first)
                     throw new Error("fold-context pressure: replacement span missing from surface");
                 nodes = [...next.nodes.slice(0, first), node, ...next.nodes.slice(last + 1)];
+                if (growthAnchor !== null) growthAnchor = { ...growthAnchor, replaced: true };
             }
-            next = { ...next, nodes, snapshots };
+            next = { ...next, nodes, snapshots, growthAnchor };
             if (event.type === "assistant/message") {
                 // Match the SDK's settled-message anchor; an attempt updates only prompt calibration.
                 next = {
@@ -304,6 +420,7 @@ export function createPressureProjection(
             }
             if (
                 next.effect?.status === "awaiting_replacement" &&
+                message !== null &&
                 message.source?.kind === "compact-checkpoint" &&
                 (message.source as { compactionId?: string }).compactionId ===
                     next.effect.compactionId

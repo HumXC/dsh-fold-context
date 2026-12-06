@@ -114,6 +114,8 @@ export type ScheduledTrigger = "backlog" | "model_request";
 export type SchedulingSafetyReason = "pressure" | "overflow";
 export type SchedulingCacheState = "unknown" | "cached" | "uncached";
 
+const SUMMARY_OUTPUT_PRICE_WEIGHT = 4;
+
 export interface ScheduledCompactionInput {
     readonly trigger: ScheduledTrigger;
     readonly totalTokens: number;
@@ -124,6 +126,11 @@ export interface ScheduledCompactionInput {
     /** Projected evidence in the replacement, without the request envelope. */
     readonly summarySourceTokens: number;
     readonly markedIds: readonly string[];
+    /** Total estimated tokens of queued marked entries inside the selected span. */
+    readonly markedTokens?: number;
+    readonly summaryExecution?: "independent" | "session";
+    /** Uncached instruction framing added for session-agent summary preparation. */
+    readonly summaryFramingTokens?: number;
     readonly routeSignature?: string | null;
     readonly cacheState?: SchedulingCacheState;
     readonly independentRebuildTokens?: number;
@@ -148,6 +155,9 @@ const compactionInputSchema = z
         filterInputTokens: tokenCountSchema,
         summarySourceTokens: tokenCountSchema,
         markedIds: z.array(z.string()),
+        markedTokens: tokenCountSchema.optional(),
+        summaryExecution: z.enum(["independent", "session"]).default("independent"),
+        summaryFramingTokens: tokenCountSchema.default(0),
         routeSignature: z.string().nullable().default(null),
         cacheState: z.enum(["unknown", "cached", "uncached"]).default("unknown"),
         independentRebuildTokens: tokenCountSchema.default(0),
@@ -200,13 +210,32 @@ export function planScheduledCompaction(
     // Request envelope and stable system head precede the changed historical span.
     const rebuiltSuffixTokens = predictedSummaryTokens + retainedSurfaceTokens;
     const predictedAfterTokens = totalTokens - netSavingTokens;
+    const fullSuffixTokens = input.selectedTokens + retainedSurfaceTokens;
     const cacheableSuffixTokens = Math.min(
-        input.selectedTokens + retainedSurfaceTokens,
+        fullSuffixTokens,
         input.cacheableSuffixTokens ??
-            Math.max(0, input.selectedTokens + retainedSurfaceTokens - input.independentRebuildTokens),
+            Math.max(0, fullSuffixTokens - input.independentRebuildTokens),
+    );
+    // Deferring past the next request re-warms any one-time independent rebuild credit.
+    const deferredBaseCacheableSuffix = Math.min(
+        fullSuffixTokens,
+        cacheableSuffixTokens + input.independentRebuildTokens,
     );
     const inputCost = estimateSessionInputChange(netSavingTokens, cacheableSuffixTokens, r);
-    const initialRebuildPenalty = Math.max(0, inputCost.warmRequestSaving - inputCost.firstRequestSaving);
+    const initialRebuildPenalty = Math.max(
+        0,
+        inputCost.warmRequestSaving - inputCost.firstRequestSaving,
+    );
+    const summaryCallCost = (additional: number, summaryTokens: number) => {
+        const outputCost = SUMMARY_OUTPUT_PRICE_WEIGHT * summaryTokens;
+        if (input.summaryExecution === "session") {
+            return r * (totalTokens + additional) + input.summaryFramingTokens + outputCost;
+        }
+        const independentInput =
+            Math.max(filterInputTokens, input.summarySourceTokens) + additional;
+        return independentInput + outputCost;
+    };
+    const initialSummaryCallCost = summaryCallCost(0, predictedSummaryTokens);
     const urgency = Math.max(
         0,
         Math.min(1, (totalTokens - input.targetTokens) / (input.safetyTokens - input.targetTokens)),
@@ -231,10 +260,13 @@ export function planScheduledCompaction(
         const after = predictedAfterTokens + extraSummary;
         const work = before - after;
         if (work <= 0) return Number.MAX_SAFE_INTEGER;
-        const estimate = estimateSessionInputChange(work, cacheableSuffixTokens + additional, r);
+        const suffixCache =
+            additional === 0 ? cacheableSuffixTokens : deferredBaseCacheableSuffix + additional;
+        const estimate = estimateSessionInputChange(work, suffixCache, r);
         const rebuild = Math.max(0, estimate.warmRequestSaving - estimate.firstRequestSaving);
+        const callCost = summaryCallCost(additional, predictedSummaryTokens + extraSummary);
         return checkEstimate(
-            rebuild / work + (r * (before + after)) / (2 * growthTokens),
+            (rebuild + callCost) / work + (r * (before + after)) / (2 * growthTokens),
             "cycleCost",
         );
     };
@@ -252,6 +284,13 @@ export function planScheduledCompaction(
     }
     const safety =
         input.forceSafety !== undefined || totalTokens + growthTokens >= input.safetyTokens;
+    const markedBacklogFloor = Math.max(
+        Math.min(4096, Math.ceil(input.targetTokens * 0.15)),
+        Math.min(Math.ceil(input.targetTokens * 0.15), Math.ceil(input.selectedTokens * 0.25)),
+    );
+    const hasMarkedBacklog =
+        input.markedIds.length > 0 &&
+        (input.markedTokens === undefined || input.markedTokens >= markedBacklogFloor);
     let reason: string;
     let decision: "execute" | "wait" = "wait";
     if (input.selectedTokens === 0) reason = "no_selection";
@@ -263,7 +302,7 @@ export function planScheduledCompaction(
     else if (
         input.trigger !== "model_request" &&
         totalTokens < input.targetTokens &&
-        input.markedIds.length === 0
+        !hasMarkedBacklog
     )
         reason = "no_request";
     else if (totalTokens >= latestStartTokens) {
@@ -298,6 +337,7 @@ export function planScheduledCompaction(
         rebuiltSuffixTokens,
         independentRebuildTokens: input.independentRebuildTokens,
         initialRebuildPenalty,
+        summaryCallCost: initialSummaryCallCost,
         inputCost,
         targetTokens: input.targetTokens,
         safetyTokens: input.safetyTokens,
@@ -332,10 +372,14 @@ export interface ReleaseCandidate {
     readonly rebuildPaid?: boolean;
 }
 export function releaseCacheImpact(candidate: ReleaseCandidate) {
-    const originalHits = candidate.fresh || candidate.rebuildPaid
+    const originalHits =
+        candidate.fresh || candidate.rebuildPaid
+            ? 0
+            : (candidate.cacheableOriginalTokens ??
+              candidate.savingTokens + candidate.replacementTokens);
+    const suffixHits = candidate.rebuildPaid
         ? 0
-        : candidate.cacheableOriginalTokens ?? candidate.savingTokens + candidate.replacementTokens;
-    const suffixHits = candidate.rebuildPaid ? 0 : candidate.cacheSuffixTokens ?? candidate.suffixTokens;
+        : (candidate.cacheSuffixTokens ?? candidate.suffixTokens);
     return { originalHits, lostHits: originalHits + suffixHits };
 }
 
@@ -362,7 +406,10 @@ export function planReleaseBatch(input: ReleaseBatchInput, config: Partial<Sched
             checkCount(candidate[key], key);
         if (candidate.cacheableOriginalTokens !== undefined) {
             checkCount(candidate.cacheableOriginalTokens, "cacheableOriginalTokens");
-            if (candidate.cacheableOriginalTokens > candidate.savingTokens + candidate.replacementTokens)
+            if (
+                candidate.cacheableOriginalTokens >
+                candidate.savingTokens + candidate.replacementTokens
+            )
                 throw new RangeError("cached original exceeds original tokens");
         }
         if (candidate.cacheSuffixTokens !== undefined) {
@@ -389,6 +436,7 @@ export function planReleaseBatch(input: ReleaseBatchInput, config: Partial<Sched
     // Evaluate suffix batches, allowing cheap recent replacements past an expensive older mark.
     let saving = 0;
     let removedHitTokens = 0;
+    let bestScore = -1e-9;
     let evaluated: {
         suffixTokens: number;
         rebuildTokens: number;
@@ -412,6 +460,7 @@ export function planReleaseBatch(input: ReleaseBatchInput, config: Partial<Sched
         const savingCost = inputCost.firstRequestSaving + penalty;
         const weightedRebuildCost = (1 - preference) * (1 - urgency) * penalty;
         const weightedSavingValue = (1 - preference) * savingCost + preference * saving;
+        const netScore = weightedSavingValue - weightedRebuildCost;
         evaluated = {
             suffixTokens:
                 Math.max(0, candidate.suffixTokens - (saving - candidate.savingTokens)) +
@@ -423,14 +472,17 @@ export function planReleaseBatch(input: ReleaseBatchInput, config: Partial<Sched
             weightedSavingValue,
             inputCost,
         };
+        // Maximize preference-weighted net value across suffix prefixes so a profitable recent
+        // candidate never cross-subsidizes a marginally value-destroying older cache invalidation.
         if (
             saving > 0 &&
-            (input.opportunity !== undefined || weightedRebuildCost <= weightedSavingValue)
+            (input.opportunity !== undefined || (netScore >= -1e-9 && netScore >= bestScore - 1e-9))
         ) {
             selectedCount = index + 1;
             releaseTokens = saving;
             rebuildTokens = suffix;
             selectedSavingCost = savingCost;
+            if (netScore > bestScore) bestScore = netScore;
             selectedReason =
                 inputCost.firstRequestSaving + urgency * penalty >= 0
                     ? "economical_release"

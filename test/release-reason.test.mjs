@@ -88,7 +88,7 @@ test("replayed released evidence recovers its stored reason from the session log
         meta: { isSeeded: true, parentSession: f.session.id },
     });
     const recovered = valueOf(
-        await f.ctx.tools.execute({
+        await f.execute({
             name: "context_expand",
             arguments: { id },
             callId: "replayed-reason",

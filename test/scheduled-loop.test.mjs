@@ -216,7 +216,7 @@ test("checkpoint status plans are read-only, bounded and account for transcript 
     assert.ok(first.plan.rebuiltSuffixTokens > 0);
     assert.match(first.estimates, /HEURISTIC/);
     assert.ok(first.plan.markedIds.length <= 1);
-    const outcome = await f.ctx.tools.execute({
+    const outcome = await f.execute({
         name: "context_status",
         arguments: { limit: 1 },
         callId: "read-plan",

@@ -244,8 +244,14 @@ test("explicit request is an intent, not an economic override", () => {
 
 test("negative first-request savings and zero warm savings defer up to window pressure", () => {
     const request = candidate({
-        trigger: "model_request", totalTokens: 10000, targetTokens: 20000, safetyTokens: 30000,
-        selectedTokens: 5000, summarySourceTokens: 5000, prefixTokens: 0, growthTokens: 100,
+        trigger: "model_request",
+        totalTokens: 10000,
+        targetTokens: 20000,
+        safetyTokens: 30000,
+        selectedTokens: 5000,
+        summarySourceTokens: 5000,
+        prefixTokens: 0,
+        growthTokens: 100,
         cacheableSuffixTokens: 4100,
     });
     const freeCache = { cacheReadRatio: 0 };
@@ -254,7 +260,10 @@ test("negative first-request savings and zero warm savings defer up to window pr
     assert.equal(plan.inputCost.warmRequestSaving, 0);
     assert.equal(plan.decision, "wait");
     assert.equal(plan.reason, "cost_deferred");
-    const pressure = planScheduledCompaction({ ...request, targetTokens: 10000, safetyTokens: 10050 }, freeCache);
+    const pressure = planScheduledCompaction(
+        { ...request, targetTokens: 10000, safetyTokens: 10050 },
+        freeCache,
+    );
     assert.equal(pressure.reason, "safety_pressure");
     assert.equal(pressure.decision, "execute");
 });
@@ -290,6 +299,83 @@ test("removed knobs and malformed inputs are rejected", () => {
     ])
         assert.throws(() => planScheduledCompaction(candidate(value)));
 });
+test("tiny queued marks below target do not trigger proactive full compaction", () => {
+    const tiny = planScheduledCompaction(
+        candidate({
+            totalTokens: 70000,
+            targetTokens: 133000,
+            safetyTokens: 180000,
+            selectedTokens: 45000,
+            summarySourceTokens: 45000,
+            filterInputTokens: 50000,
+            markedIds: ["17"],
+            markedTokens: 500,
+            growthTokens: 2000,
+        }),
+    );
+    assert.equal(tiny.decision, "wait");
+    assert.equal(tiny.reason, "no_request");
+
+    const substantial = planScheduledCompaction(
+        candidate({
+            totalTokens: 70000,
+            targetTokens: 133000,
+            safetyTokens: 180000,
+            selectedTokens: 45000,
+            summarySourceTokens: 45000,
+            filterInputTokens: 50000,
+            markedIds: ["17"],
+            markedTokens: 20000,
+            growthTokens: 2000,
+        }),
+    );
+    assert.notEqual(substantial.reason, "no_request");
+});
+
+test("summary call overhead prevents immediate compaction of tiny spans even with no cache discount", () => {
+    const plan = planScheduledCompaction(
+        candidate({
+            trigger: "model_request",
+            totalTokens: 10000,
+            targetTokens: 100000,
+            safetyTokens: 140000,
+            selectedTokens: 2000,
+            summarySourceTokens: 2000,
+            prefixTokens: 4000,
+            headerOverheadTokens: 1000,
+            filterInputTokens: 7000,
+            growthTokens: 2000,
+        }),
+        { cacheReadRatio: 1 },
+    );
+    assert.ok(plan.summaryCallCost > 0);
+    assert.equal(plan.decision, "wait");
+    assert.equal(plan.reason, "cost_deferred");
+    assert.ok(plan.recommendedAtTokens > plan.totalTokens);
+});
+
+test("independent rebuild opportunity lowers current unit cost without subsidizing deferred cycles", () => {
+    const base = candidate({
+        trigger: "model_request",
+        totalTokens: 50000,
+        targetTokens: 100000,
+        safetyTokens: 140000,
+        selectedTokens: 25000,
+        summarySourceTokens: 25000,
+        prefixTokens: 5000,
+        filterInputTokens: 30000,
+        growthTokens: 2000,
+    });
+    const normal = planScheduledCompaction(base, { cacheReadRatio: 0.1 });
+    const withRebuild = planScheduledCompaction(
+        { ...base, independentRebuildTokens: 25000 },
+        { cacheReadRatio: 0.1 },
+    );
+    assert.equal(withRebuild.initialRebuildPenalty, 0);
+    assert.ok(withRebuild.currentUnitCost < normal.currentUnitCost);
+    assert.ok(withRebuild.recommendedAtTokens <= normal.recommendedAtTokens);
+});
+
 test("plans are deterministic finite JSON and do not mutate caller state", () => {
     const input = Object.freeze(candidate({ markedIds: Object.freeze(["17", "3", "17"]) }));
     const before = JSON.stringify(input);

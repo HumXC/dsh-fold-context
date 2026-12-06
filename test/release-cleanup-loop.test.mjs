@@ -18,9 +18,9 @@ for (const mode of ["native", "ptc", "siblings"])
             await rm(root, { recursive: true, force: true });
         });
         f = await loopFixture(root, {
-            strictSession: true,
             compaction: { cacheReadRatio: 1 },
             tools: { probe_read: () => "Consumed source evidence. ".repeat(300) },
+            startWithNativeExecutor: true,
             ...(mode === "native"
                 ? {}
                 : {
@@ -74,6 +74,19 @@ for (const mode of ["native", "ptc", "siblings"])
                               ? ["ptc-control"]
                               : ["native-control", "ptc-control"];
                     assert.deepEqual(rootCalls, ["business-read", ...expectedControls]);
+                    const results = session
+                        .snapshotEvents()
+                        .filter((event) => event.type === "tool/result");
+                    const resultOf = (id) =>
+                        results.find((event) => event.data.message.source.callId === id)?.data
+                            .message;
+                    assert.equal(resultOf("business-read")?.isError, false);
+                    if (mode !== "native") assert.equal(resultOf("ptc-control")?.isError, false);
+                    if (mode === "siblings") {
+                        const native = resultOf("native-control");
+                        assert.equal(native?.isError, true);
+                        assert.match(native.content[0].text, /only.*run_code.*callable directly/);
+                    }
                     assert.deepEqual(
                         request.messages
                             .filter(
@@ -113,6 +126,12 @@ for (const mode of ["native", "ptc", "siblings"])
                 },
             ],
         });
+        if (mode !== "native")
+            f.ctx.on("tools/result", (exec, outcome) => {
+                if (exec.name !== "probe_read") return;
+                assert.equal(outcome.isError, false);
+                f.usePtcExecutor(exec.agent);
+            });
         const handle = await f.create();
         await f.followup(handle, "Preserve A, release consumed evidence, then continue.");
         assert.ok(checked);
@@ -131,9 +150,9 @@ test("a quiet PTC call reusing an earlier retained native callId remains intact"
         await rm(root, { recursive: true, force: true });
     });
     f = await loopFixture(root, {
-        strictSession: true,
         compaction: { cacheReadRatio: 1 },
         tools: { probe_read: () => "Consumed source evidence." },
+        startWithNativeExecutor: true,
         ptc: async (tools) => ({
             value: await tools.context_release({ ids, reason: "Already consumed" }),
         }),
@@ -178,8 +197,10 @@ test("a quiet PTC call reusing an earlier retained native callId remains intact"
             },
         ],
     });
-    f.ctx.on("tools/result", (exec) => {
+    f.ctx.on("tools/result", (exec, outcome) => {
         if (exec.name !== "context_release" || exec.parent !== undefined) return;
+        assert.equal(outcome.isError, false);
+        f.usePtcExecutor(exec.agent);
         const message = createUserMessage({
             source: { kind: "user" },
             content: [{ type: "text", text: "Interleaved business finding must remain." }],

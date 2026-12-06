@@ -10,7 +10,7 @@ const mode = process.env.FOLD_CONTEXT_TEST_MODE;
 const expectedPath = join(root, "expected.json");
 const original = "RESTART_ORIGINAL 🧠é\n  preserved whitespace.\n".repeat(250);
 const invoke = async (f, handle, name, args) => {
-    const outcome = await f.ctx.tools.execute({
+    const outcome = await f.execute({
         name,
         arguments: args,
         callId: "isolated-cold-read",

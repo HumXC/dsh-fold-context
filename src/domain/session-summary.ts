@@ -134,11 +134,6 @@ const stateSchema = z.object({
     pendingCompaction: z.object({ id: z.string(), seq: seqSchema }).nullable(),
 });
 export type SessionSummaryState = z.infer<typeof stateSchema>;
-declare module "@deepseek-ai/dsh-session-projection/types" {
-    interface SessionProjectionStateMap {
-        contextSessionSummary: SessionSummaryState;
-    }
-}
 function receipt(event: SessionEvent): unknown {
     if (event.type !== "tool/result" && event.type !== "tool/ptc-dispatch") return null;
     if (event.type === "tool/result" ? event.data.message.isError : event.data.isError) return null;
@@ -188,7 +183,10 @@ export function initialSessionSummaryState(): SessionSummaryState {
         pendingCompaction: null,
     };
 }
-export const sessionSummaryProjection: ProjectionDefinition<"contextSessionSummary"> = {
+export const sessionSummaryProjection: ProjectionDefinition<
+    "contextSessionSummary",
+    SessionSummaryState
+> = {
     key: "contextSessionSummary",
     stateVersion: 6,
     stateSchema,

@@ -111,13 +111,12 @@ test("policy feedback added to a native release result is preserved", async (t) 
     });
     const result = await f.invoke("context_release", { ids, reason: "Consumed evidence" });
     assert.equal(result.content.at(-1).text, "Keep this policy feedback.");
+    const controls = await f.ctx.sessionProjections.register(releaseControlProjection);
     const assistant = f.session
         .snapshotEvents()
         .findLast((event) => event.type === "assistant/message");
     assert.equal(
-        f.ctx.sessionProjections
-            .stateOf(f.session, "contextReleaseControls")
-            .groups.some((group) => group.assistantSeq === assistant.seq),
+        controls.stateOf(f.session).groups.some((group) => group.assistantSeq === assistant.seq),
         false,
     );
 });
@@ -132,7 +131,8 @@ for (const fault of ["message-identity", "metadata"])
             .snapshotEvents()
             .findLast((event) => event.type === "tool/result");
         const bytes = JSON.stringify(original);
-        const state = f.ctx.sessionProjections.stateOf(f.session, "contextReleaseControls");
+        const controls = await f.ctx.sessionProjections.register(releaseControlProjection);
+        const state = controls.stateOf(f.session);
         assert.equal(state.groups.length, 1);
         const replacement = {
             ...original,

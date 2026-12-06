@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { installModelSelection } from "@deepseek-ai/dsh-agent";
 import { LlmError } from "@deepseek-ai/dsh-llm";
 import { assertTestRoot, call, loopFixture } from "./loop-fixture.mjs";
 import { SUBMIT_SUMMARY_TOOL } from "../lib/domain/session-summary.js";
@@ -20,16 +19,21 @@ for (const [caseName, initialEffort, userChoice, failHelper] of [
     ["an explicit low choice during a failing helper", "high", "low", true],
 ]) {
     test(
-        `automatic summary preserves ${caseName} through Web model-selection snapshots`,
+        `automatic summary preserves ${caseName} across Agent model selections`,
         { timeout: 15000 },
         async (t) => {
             const root = await mkdtemp(join(tmpdir(), "fold-context-test-"));
-            let handle, pendingChoice;
+            let handle;
             const expectedEffort = userChoice ?? "high";
             const chooseDuringHelper = () => {
                 if (userChoice === undefined) return;
-                pendingChoice = { provider: "test", model: "mock", reasoningEffort: userChoice };
-                handle.agent.session.append("model/selection", pendingChoice);
+                const choice = { provider: "test", model: "mock", reasoningEffort: userChoice };
+                if (userChoice === "low") {
+                    // AgentModel.select deduplicates a choice equal to the current model.
+                    handle.agent.session.append("model/selection", choice);
+                } else {
+                    handle.agent.model.select(choice);
+                }
             };
             const world = await loopFixture(root, {
                 strictSession: true,
@@ -56,6 +60,7 @@ for (const [caseName, initialEffort, userChoice, failHelper] of [
                     call("probe"),
                     reply("The original evidence is verified."),
                     call("context_compact", { reason: "Checkpoint the completed investigation." }),
+                    reply("Preserved the pending action while preparing the checkpoint."),
                     ...(failHelper
                         ? [
                               () => {
@@ -71,10 +76,10 @@ for (const [caseName, initialEffort, userChoice, failHelper] of [
                           ]
                         : [
                               () => {
-                                  const active = world.ctx.sessionProjections.stateOf(
+                                  const { active } = world.engine.sessionSummaryState(
                                       handle.agent.session,
-                                      "contextSessionSummary",
-                                  ).active;
+                                  );
+                                  assert.ok(active);
                                   assert.equal(active.plan.manual, false);
                                   chooseDuringHelper();
                                   return call(SUBMIT_SUMMARY_TOOL, {
@@ -101,30 +106,6 @@ for (const [caseName, initialEffort, userChoice, failHelper] of [
                     ...(initialEffort === undefined ? {} : { reasoningEffort: initialEffort }),
                 },
             });
-            // Match Web's header-backed selection, including its distinction between
-            // an explicit effort and a value supplied by the adapter's defaults.
-            const selection = {
-                get current() {
-                    if (pendingChoice !== undefined) return pendingChoice;
-                    const header = handle.agent.session.requestHeader();
-                    const config = header?.config;
-                    return {
-                        provider: config?.provider ?? "test",
-                        model: config?.model ?? "mock",
-                        ...(config === undefined
-                            ? initialEffort === undefined
-                                ? {}
-                                : { reasoningEffort: initialEffort }
-                            : config.reasoningEffort === undefined ||
-                                header.adapterDefaults?.reasoningEffort === true
-                              ? {}
-                              : { reasoningEffort: config.reasoningEffort }),
-                    };
-                },
-                assembled: undefined,
-            };
-            const disposeSelection = installModelSelection(handle.agent.ctx, selection);
-            t.after(disposeSelection);
 
             await world.followup(handle, business);
             const original = handle.agent.session.requestHeader();
@@ -134,16 +115,16 @@ for (const [caseName, initialEffort, userChoice, failHelper] of [
                 "Checkpoint the completed investigation, then continue the pending business action.",
             );
             assert.equal(world.summaries.length, failHelper ? 1 : 0);
-            assert.equal(world.requests.length, failHelper ? 6 : 5);
+            assert.equal(world.requests.length, failHelper ? 7 : 6);
             assert.equal(
-                world.requests[3].reasoningEffort,
+                world.requests[4].reasoningEffort,
                 "low",
                 "helper uses its configured effort",
             );
             assert.equal(
                 world.requests.at(-1).reasoningEffort,
                 expectedEffort,
-                "the first business request in the same turn must use the restored effort",
+                "the first resumed business request must use the restored effort",
             );
             assert.equal(world.requests.at(-1).maxTokens, 512);
             const events = handle.agent.session.snapshotEvents();
@@ -156,10 +137,7 @@ for (const [caseName, initialEffort, userChoice, failHelper] of [
                 (event) => event.seq > helper.seq && event.type === "compaction/summary",
             );
             assert.ok(resumed, "the real official checkpoint committed before business resumed");
-            const state = world.ctx.sessionProjections.stateOf(
-                handle.agent.session,
-                "contextSessionSummary",
-            );
+            const state = world.engine.sessionSummaryState(handle.agent.session);
             assert.equal(state.active.phase, "committed");
             assert.equal(
                 handle.agent.session.requestHeader().adapterDefaults?.reasoningEffort,

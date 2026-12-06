@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { ProjectionDefinition } from "@deepseek-ai/dsh-session-projection";
 import type { SessionEvent } from "@deepseek-ai/dsh-session";
+import type {} from "@deepseek-ai/dsh-tool-executor-ptc/types";
 import {
     COMPACT_TOOL,
     CONTROL_TOOLS,
@@ -153,11 +154,6 @@ export function isOutstandingSummaryRequest(
 ): boolean {
     return request.status === "queued" || (request.status === "failed" && request.retryable);
 }
-declare module "@deepseek-ai/dsh-session-projection/types" {
-    interface SessionProjectionStateMap {
-        contextCompression: LedgerState;
-    }
-}
 function intentReceipt(value: unknown): unknown {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
     return RECEIPT_KEY in value ? value[RECEIPT_KEY] : undefined;
@@ -223,7 +219,7 @@ function withAttachmentEntries(state: LedgerState): LedgerState {
         ? state
         : { ...state, entries: [...state.entries, ...attachments] };
 }
-export const ledgerProjection: ProjectionDefinition<"contextCompression"> = {
+export const ledgerProjection: ProjectionDefinition<"contextCompression", LedgerState> = {
     key: "contextCompression",
     stateVersion: 20,
     stateSchema: ledgerSchema,

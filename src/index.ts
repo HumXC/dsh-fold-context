@@ -34,27 +34,22 @@ export const Config = strictConfig({
     summaryPromptId: z.transform(z.string(), (value) => summaryPromptIdSchema.parse(value), true),
 });
 
-export function apply(ctx: Context, config: Config = {}) {
+export async function apply(ctx: Context, config: Config = {}) {
     Config(config);
     const declared = normalizePolicyOverrides(config.policy);
     // A preset keeps its declaration for the lifetime of its Loader revision.
     const readPolicy = () => mergePolicy(ctx.get("foldContextSettings")?.policies(), declared);
-    const policy = readPolicy();
-    const engine = new ContextCompressionEngine(
-        ctx,
-        policy.compaction,
-        resolveReleasePolicy(),
-        policy.summary,
-        policy.scheduling,
-        policy.reminders,
-        () => ctx.get("foldContextSettings")?.current() ?? [],
-        readPolicy,
-        () =>
+    const engine = await ContextCompressionEngine.create(ctx, {
+        policy: readPolicy(),
+        releasePolicy: resolveReleasePolicy(),
+        readSummaryModels: () => ctx.get("foldContextSettings")?.current() ?? [],
+        readPolicies: readPolicy,
+        readSummaryPrompt: () =>
             resolveSummaryPrompt(
                 config.summaryPromptId,
                 ctx.get("foldContextSettings")?.prompts() ?? [],
             ),
-    );
+    });
     registerCompressionTools(ctx, engine);
     registerPtcPurity(ctx);
     registerRecoveryTools(ctx, engine);

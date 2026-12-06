@@ -1,6 +1,12 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { isDeepStrictEqual } from "node:util";
-import { freezeMessage, type ContentBlock } from "@deepseek-ai/dsh-llm";
+import {
+    freezeMessage,
+    type ContentBlock,
+    type ImageBlock,
+    type LlmImageRequestPrice,
+    type Message,
+} from "@deepseek-ai/dsh-llm";
 import type { Session, SessionEvent } from "@deepseek-ai/dsh-session";
 import type { LedgerState } from "../domain/ledger.js";
 import type { ReleaseBatchPlan } from "../domain/scheduler.js";
@@ -23,18 +29,120 @@ interface Replacement {
     content: ContentBlock[];
     releasedIds: string[];
 }
+
+export function priceRouteMessage(
+    ctx: Context,
+    message: Message,
+    imagePrices?: ReadonlyMap<number, LlmImageRequestPrice>,
+    route?: { readonly provider?: string; readonly model?: string },
+): number {
+    const llm = ctx.get("llm");
+    const fileText =
+        llm !== undefined && typeof llm.fileRequestText === "function"
+            ? (block: Extract<ContentBlock, { type: "file" }>) =>
+                  llm.fileRequestText(block.attachment)
+            : undefined;
+    let resolvedImagePrices = imagePrices;
+    if (resolvedImagePrices === undefined && route?.provider && route.model) {
+        const pricing =
+            typeof llm?.imageRequestPricing === "function"
+                ? llm.imageRequestPricing(route.provider, route.model)
+                : undefined;
+        if (pricing !== undefined) {
+            const images: { index: number; block: ImageBlock }[] = [];
+            message.content.forEach((block, index) => {
+                if (block.type === "image") images.push({ index, block });
+            });
+            if (images.length > 0) {
+                const priced = pricing.priceImages(images.map((item) => item.block));
+                if (priced.length === images.length) {
+                    resolvedImagePrices = new Map(
+                        images.map((item, offset) => [item.index, priced[offset]!]),
+                    );
+                }
+            }
+        }
+    }
+    const hasFiles =
+        fileText !== undefined && message.content.some((block) => block.type === "file");
+    const hasPricedImages =
+        resolvedImagePrices !== undefined &&
+        resolvedImagePrices.size > 0 &&
+        message.content.some(
+            (block, index) => block.type === "image" && resolvedImagePrices!.has(index),
+        );
+    if (!hasFiles && !hasPricedImages) return ctx.tokenMeter.estimateMessage(message);
+    let visualTokens = 0;
+    const projected: ContentBlock[] = message.content.map((block, index) => {
+        if (block.type === "file" && fileText !== undefined) {
+            return { type: "text", text: fileText(block) };
+        }
+        if (block.type === "image") {
+            const price = resolvedImagePrices?.get(index);
+            if (price !== undefined) {
+                visualTokens += price.visualTokens;
+                return { type: "text", text: price.text };
+            }
+        }
+        return block;
+    });
+    return (
+        visualTokens +
+        ctx.tokenMeter.estimateMessage(freezeMessage({ ...message, content: projected }))
+    );
+}
+
+function surfaceImagePrices(
+    ctx: Context,
+    session: Session,
+    cut: SessionCut,
+): Map<number, Map<number, LlmImageRequestPrice>> {
+    const result = new Map<number, Map<number, LlmImageRequestPrice>>();
+    const route = session.requestHeader()?.config;
+    const llm = ctx.get("llm");
+    const pricing =
+        route?.provider && route.model && typeof llm?.imageRequestPricing === "function"
+            ? llm.imageRequestPricing(route.provider, route.model)
+            : undefined;
+    if (pricing === undefined) return result;
+    const occurrences: { seq: number; blockIndex: number; block: ImageBlock }[] = [];
+    for (const seq of cut.surface) {
+        const event = cut.events.get(seq);
+        if (event === undefined) continue;
+        const message = session.deriveEventMessage(event);
+        if (message === null) continue;
+        message.content.forEach((block, blockIndex) => {
+            if (block.type === "image") occurrences.push({ seq: Number(seq), blockIndex, block });
+        });
+    }
+    if (occurrences.length === 0) return result;
+    const prices = pricing.priceImages(occurrences.map((item) => item.block));
+    if (prices.length !== occurrences.length) return result;
+    occurrences.forEach((item, offset) => {
+        let perSeq = result.get(item.seq);
+        if (perSeq === undefined) {
+            perSeq = new Map<number, LlmImageRequestPrice>();
+            result.set(item.seq, perSeq);
+        }
+        perSeq.set(item.blockIndex, prices[offset]!);
+    });
+    return result;
+}
+
 function planReplacements(
     session: Session,
     state: LedgerState,
     cut: SessionCut,
-    mode: "queued" | "available_tools" = "queued",
+    mode: "queued" | "available_tools" | "available" = "queued",
 ): Replacement[] {
     const groups = new Map<number, Entry[]>();
     for (const entry of state.entries) {
         if (
             (mode === "queued"
                 ? entry.status !== "queued" || entry.releaseMode !== "inline"
-                : entry.status !== "available" || entry.role !== "tool") ||
+                : mode === "available_tools"
+                  ? entry.status !== "available" || entry.role !== "tool"
+                  : entry.status !== "available") ||
             !canReleaseInline(state, entry)
         )
             continue;
@@ -114,14 +222,21 @@ export function estimateInlineReleases(
     session: Session,
     state: LedgerState,
     cut: SessionCut,
-    mode: "queued" | "available_tools" = "queued",
+    mode: "queued" | "available_tools" | "available" = "queued",
 ): InlineReleaseEstimate {
     if (!cut.current(session)) throw new Error("fold-context: release observation changed");
     const plans = state.activeStart === null ? planReplacements(session, state, cut, mode) : [];
+    const imagePricesBySeq = surfaceImagePrices(ctx, session, cut);
     const replacements = plans.map(({ event, content, releasedIds }) => {
         const original = event.type === "tool/result" ? event.data.message : event.data;
-        const beforeTokens = ctx.tokenMeter.estimateMessage(original);
-        const afterTokens = ctx.tokenMeter.estimateMessage(freezeMessage({ ...original, content }));
+        const derived = session.deriveEventMessage(event) ?? original;
+        const imagePrices = imagePricesBySeq.get(Number(event.seq));
+        const beforeTokens = priceRouteMessage(ctx, derived, imagePrices);
+        const afterTokens = priceRouteMessage(
+            ctx,
+            freezeMessage({ ...original, content }),
+            imagePrices,
+        );
         const whole = state.entries.some(
             (entry) => entry.role === "tool" && releasedIds.includes(entry.id),
         );
@@ -134,14 +249,22 @@ export function estimateInlineReleases(
                     : [],
             ),
         );
-        const retainedTokens = whole
-            ? 0
-            : ctx.tokenMeter.estimateMessage(
-                  freezeMessage({
-                      ...original,
-                      content: content.filter((_block, index) => !removed.has(index)),
-                  }),
-              );
+        let retainedTokens = 0;
+        if (!whole) {
+            const retainedContent: ContentBlock[] = [];
+            const retainedImagePrices = new Map<number, LlmImageRequestPrice>();
+            content.forEach((block, index) => {
+                if (removed.has(index)) return;
+                const price = imagePrices?.get(index);
+                if (price !== undefined) retainedImagePrices.set(retainedContent.length, price);
+                retainedContent.push(block);
+            });
+            retainedTokens = priceRouteMessage(
+                ctx,
+                freezeMessage({ ...original, content: retainedContent }),
+                retainedImagePrices,
+            );
+        }
         return {
             seq: Number(event.seq),
             beforeTokens,
@@ -163,6 +286,61 @@ export function estimateInlineReleases(
         releasedIds: [...new Set(plans.flatMap((plan) => plan.releasedIds))],
         ...estimate,
     };
+}
+
+/** Price each available inline-releasable attachment individually (excluding those owned by an available tool body). */
+export function estimateAvailableAttachmentReleases(
+    ctx: Context,
+    session: Session,
+    state: LedgerState,
+    cut: SessionCut,
+): Map<string, { seq: number; beforeTokens: number; afterTokens: number }> {
+    if (!cut.current(session)) throw new Error("fold-context: release observation changed");
+    const result = new Map<string, { seq: number; beforeTokens: number; afterTokens: number }>();
+    if (state.activeStart !== null) return result;
+    const availableTools = new Set(
+        state.entries
+            .filter((entry) => entry.role === "tool" && entry.status === "available")
+            .map((entry) => entry.id),
+    );
+    const eligible = state.entries.filter(
+        (entry) =>
+            (entry.role === "image" || entry.role === "file") &&
+            entry.status === "available" &&
+            (entry.ownerId === null || !availableTools.has(entry.ownerId)) &&
+            canReleaseInline(state, entry),
+    );
+    if (eligible.length === 0) return result;
+    const imagePricesBySeq = surfaceImagePrices(ctx, session, cut);
+    for (const entry of eligible) {
+        const seq = entry.currentSeq!;
+        const event = cut.events.get(seq);
+        if (event?.type !== "tool/result" && event?.type !== "user/message") continue;
+        const derived = session.deriveEventMessage(event);
+        if (derived === null) continue;
+        const original = event.type === "user/message" ? event.data : event.data.message;
+        const item = state.numbering.attachments.find((candidate) => candidate.id === entry.id);
+        if (item?.currentBlockIndex == null || item.currentSeq !== seq) continue;
+        const block = original.content[item.currentBlockIndex];
+        if (
+            (block?.type !== "image" && block?.type !== "file") ||
+            block.type !== item.block.type ||
+            !isDeepStrictEqual(block.attachment, item.block.attachment)
+        )
+            continue;
+        const imagePrices = imagePricesBySeq.get(seq);
+        const beforeTokens = priceRouteMessage(ctx, derived, imagePrices);
+        const content = original.content.flatMap((candidate, index) =>
+            index === item.currentBlockIndex ? inlineReleaseContent(entry.id) : [candidate],
+        );
+        const afterTokens = priceRouteMessage(
+            ctx,
+            freezeMessage({ ...original, content }),
+            imagePrices,
+        );
+        result.set(entry.id, { seq, beforeTokens, afterTokens });
+    }
+    return result;
 }
 
 /** One synchronous boundary pass: no model request or await can observe a half-applied batch. */
@@ -188,17 +366,24 @@ export function commitInlineReleases(
     );
     if (plans.length === 0 || plans.length !== permitted.size) return 0;
     const releasedIds = new Set(plans.flatMap((plan) => plan.releasedIds));
+    const imagePricesBySeq = surfaceImagePrices(ctx, session, cut);
     const report = {
         ...releaseReport(state, releasedIds, `${session.id}:${session.seq}`, permit.pendingReasons),
-        // Price each rewritten native message once, including its replacement placeholders.
+        // Price each rewritten native message once, including route visual/file prices and placeholders.
         tokenEstimate: plans.reduce(
             (total, { event, content }) => {
                 const original = event.type === "tool/result" ? event.data.message : event.data;
+                const derived = session.deriveEventMessage(event) ?? original;
+                const imagePrices = imagePricesBySeq.get(Number(event.seq));
                 return {
-                    beforeTokens: total.beforeTokens + ctx.tokenMeter.estimateMessage(original),
+                    beforeTokens: total.beforeTokens + priceRouteMessage(ctx, derived, imagePrices),
                     afterTokens:
                         total.afterTokens +
-                        ctx.tokenMeter.estimateMessage(freezeMessage({ ...original, content })),
+                        priceRouteMessage(
+                            ctx,
+                            freezeMessage({ ...original, content }),
+                            imagePrices,
+                        ),
                 };
             },
             { beforeTokens: 0, afterTokens: 0 },

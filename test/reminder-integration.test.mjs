@@ -13,7 +13,8 @@ import { fixture } from "./fixture.mjs";
 
 const signal = () => new AbortController().signal;
 const stateOf = (f) => f.engine.state(f.session);
-const preview = (f) => f.withSessionQuery(f.session, () => f.engine.releaseReminder(f.agent, signal()));
+const preview = (f) =>
+    f.withSessionQuery(f.session, () => f.engine.releaseReminder(f.agent, signal()));
 const netToolTokens = (f, seq, id) => {
     const visible = f.meter.measure(f.session).nodes.find((node) => node.seq === seq);
     const original = f.session.eventAt(seq).data.message;
@@ -86,21 +87,36 @@ test("reminder uses the same net savings and cache impact as its release plan", 
     f.appendUser("Keep this working context. ".repeat(1500));
     businessSteps(f, 4);
     const promptTokens = f.meter.measure(f.session).totalTokens;
-    f.ctx.waterfall("llm/stream", markAgentLoopRequest({
-        ...f.session.requestHeader().config,
-        sessionId: f.session.id,
-        messages: f.session.deriveMessages(),
-    }), () => (async function* () {})());
+    f.ctx.waterfall(
+        "llm/stream",
+        markAgentLoopRequest({
+            ...f.session.requestHeader().config,
+            sessionId: f.session.id,
+            messages: f.session.deriveMessages(),
+        }),
+        () => (async function* () {})(),
+    );
     const step = nextStep(f);
     f.session.append("step/start", { turn: 1, step });
-    f.session.append("assistant/message", {
-        turn: 1, step, stream: [],
-        message: createAssistantMessage({
-            source: { provider: "test", model: "fixture" },
-            content: [{ type: "text", text: "Measured the cold input." }],
-        }),
-        usage: { inputTokens: promptTokens, outputTokens: 1, cacheReadTokens: 0 },
-    }, { surfaceOp: "append" });
+    f.session.append(
+        "assistant/message",
+        {
+            turn: 1,
+            step,
+            stream: [],
+            message: createAssistantMessage({
+                source: { provider: "test", model: "fixture" },
+                content: [{ type: "text", text: "Measured the cold input." }],
+            }),
+            usage: {
+                inputTokens: promptTokens,
+                outputTokens: 1,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+            },
+        },
+        { surfaceOp: "append" },
+    );
     f.session.append("step/end", { turn: 1, step });
     f.advanceSteps(step);
     const revision = f.session.seq;
@@ -267,10 +283,7 @@ test("candidate age counts completed business steps, not unfinished work", async
     const plan = await preview(f);
     assert.equal(plan.decision, "remind");
     assert.equal(plan.candidates[0].ageSteps, 2);
-    assert.equal(
-        plan.candidateTokens,
-        netToolTokens(f, event.seq, id),
-    );
+    assert.equal(plan.candidateTokens, netToolTokens(f, event.seq, id));
 });
 
 test("management calls and empty replies never age evidence; mixed business calls count once", async (t) => {

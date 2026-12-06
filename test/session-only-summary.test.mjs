@@ -144,15 +144,11 @@ test("session-only model completes the real Agent submission and official checkp
     });
     let handle;
     f = await loopFixture(root, {
-        strictSession: true,
         summaryModels: [{ provider: "test", model: "mock", onlyWhenSessionMatches: true }],
         responses: [
             { blocks: [{ type: "text", text: "Verified the initial evidence." }] },
             (_request, world) => {
-                const active = world.ctx.sessionProjections.stateOf(
-                    handle.agent.session,
-                    "contextSessionSummary",
-                ).active;
+                const active = world.engine.sessionSummaryState(handle.agent.session).active;
                 return call(
                     "context_submit_summary",
                     {

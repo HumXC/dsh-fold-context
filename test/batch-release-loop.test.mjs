@@ -60,6 +60,12 @@ test("pressure grants a batch, then stops without summary once fresh measurement
     const f = await queued(t, { compaction: { auto: true, targetTokens: 10000 } });
     const before = f.engine.pressureStatus(f.session).totalTokens;
     f.llm.resolveModelInfo = async () => ({ context: { contextWindow: before } });
+    let flushedReleaseSeq = null;
+    f.ctx.on("session/flush", (session) => {
+        if (session === f.session && entry(f).status === "released") {
+            flushedReleaseSeq = session.seq;
+        }
+    });
     let selected = false;
     const originalRange = f.engine.pressureRange.bind(f.engine);
     f.engine.pressureRange = (...args) => {
@@ -68,6 +74,7 @@ test("pressure grants a batch, then stops without summary once fresh measurement
     };
     assert.equal(await f.engine.compactIfNeeded(f.agent, "pressure", signal()), null);
     assert.equal(entry(f).status, "released");
+    assert.equal(flushedReleaseSeq, f.session.seq);
     assert.equal(f.calls.length, 0);
     assert.equal(selected, false);
     assert.ok(f.engine.pressureStatus(f.session).totalTokens < 10000);

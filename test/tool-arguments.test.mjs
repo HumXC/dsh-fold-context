@@ -5,7 +5,7 @@ import { fixture } from "./fixture.mjs";
 
 let serial = 0;
 const execute = (f, name, args) =>
-    f.ctx.tools.execute({
+    f.execute({
         name,
         arguments: args,
         callId: `argument-contract-${++serial}`,

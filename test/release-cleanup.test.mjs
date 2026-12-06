@@ -7,6 +7,7 @@ import { createAssistantMessage, createToolResultMessage } from "@deepseek-ai/ds
 import { assertTestRoot } from "./loop-fixture.mjs";
 import { fixture } from "./fixture.mjs";
 import { commitForcedReleases } from "./release-batch-fixture.mjs";
+import { RECEIPT_KEY } from "../lib/domain/protocol.js";
 
 const signal = () => new AbortController().signal;
 const visible = (f, event) => f.session.surface.nodes.includes(event.seq);
@@ -55,7 +56,7 @@ async function invoke(f, blocks, replayState) {
             name: block.name,
             arguments: block.arguments,
         });
-        const outcome = await f.ctx.tools.execute({
+        const outcome = await f.execute({
             name: block.name,
             arguments: JSON.parse(block.arguments),
             callId: block.id,
@@ -280,7 +281,12 @@ for (const mode of ["void", "return", "array", "settled"])
             .filter((event) => event.type === "tool/ptc-dispatch");
         assert.equal(dispatches.length, 1);
         assert.equal(dispatches[0].data.rootCallId, "ptc-root");
-        assert.equal("meta" in dispatches[0].data, false);
+        const receipt = dispatches[0].data.meta[RECEIPT_KEY];
+        if (mode === "settled") assert.equal(receipt, null);
+        else {
+            assert.equal(receipt.version, 9);
+            assert.equal(receipt.reason, "PTC reason retained privately");
+        }
         if (mode !== "settled")
             assert.equal(
                 f.engine.state(f.session).entries.find((entry) => entry.id === id).reason,

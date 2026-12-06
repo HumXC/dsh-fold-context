@@ -29,8 +29,7 @@ const deferred = () => {
     return { promise, resolve };
 };
 const events = (handle) => handle.agent.session.snapshotEvents();
-const state = (world, handle) =>
-    world.ctx.sessionProjections.stateOf(handle.agent.session, "contextSessionSummary");
+const state = (world, handle) => world.engine.sessionSummaryState(handle.agent.session);
 const replay = (list) =>
     list.reduce(
         (value, event) => sessionSummaryProjection.apply(value, event),
@@ -50,7 +49,6 @@ const userMessage = (text) =>
 async function setup(t, options = {}) {
     const root = await mkdtemp(join(tmpdir(), "fold-context-test-"));
     const world = await loopFixture(root, {
-        strictSession: true,
         summaryModels: matching,
         ...options,
     });
@@ -251,7 +249,6 @@ for (const mode of ["explicit", "managed", "same-valued-user-choice"]) {
                 ],
             };
             const world = await setup(t, {
-                isolatedCompression: true,
                 modelReasoning,
                 summaryModels: [{ ...matching[0], reasoningEffort: "low" }],
                 tools: { probe: () => "Verified helper evidence." },
@@ -348,7 +345,6 @@ test(
     { timeout: 15000 },
     async (t) => {
         const world = await setup(t, {
-            isolatedCompression: true,
             responses: [reply("Initial evidence."), reply("Continued business.")],
         });
         const handle = await world.create({
@@ -393,7 +389,6 @@ test(
         const entered = deferred();
         let fallbackSignal;
         const world = await setup(t, {
-            isolatedCompression: true,
             responses: [
                 reply("Initial evidence."),
                 () => {
@@ -461,7 +456,6 @@ for (const mode of ["explicit", "managed"]) {
                 ],
             };
             const world = await setup(t, {
-                isolatedCompression: true,
                 modelReasoning,
                 summaryModels: [{ ...matching[0], reasoningEffort: "low" }],
                 tools: { probe: () => "Verified helper evidence." },
@@ -507,10 +501,8 @@ for (const mode of ["explicit", "managed"]) {
             assert.equal(handle.agent.session.requestHeader().config.maxTokens, 128);
             assert.equal(handle.agent.session.requestHeader().config.reasoningEffort, "low");
             await world.disposeCompression();
-            // Exercise the public-query recovery boundary after projection unregistration.
+            // The retained projection handle can still fold after its registration is removed.
             const coordinator = world.engine.sessionSummaries;
-            coordinator.detachedStates.delete(handle.agent.session);
-            await coordinator.refreshDetachedState(handle.agent.session);
             assert.deepEqual(coordinator.state(handle.agent.session), replay(events(handle)));
             assert.equal(world.query.activeLeases, 0);
             assert.equal(replay(events(handle)).active.restorePending, true);
@@ -809,7 +801,6 @@ test(
         const entered = deferred(),
             release = deferred();
         const world = await setup(t, {
-            isolatedCompression: true,
             responses: [reply("Completed the business task."), reply("Continued normally.")],
         });
         const handle = await world.create({

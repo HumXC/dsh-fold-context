@@ -101,7 +101,9 @@ try {
         assert.ok(summaryInput.includes("ASSISTANT_COLD_ORIGINAL"));
         assert.equal(state.lastSummary.projection.reasoning, "omit-from-summary");
         assert.equal(state.lastSummary.projection.omittedReasoning[0].id, "2");
-        const usage = world.ctx.sessionProjections.stateOf(session, "tokenUsage");
+        const usage = world.ctx.sessionProjections.snapshot(session, ["tokenUsage"]).values
+            .tokenUsage;
+        assert.ok(usage.uncachedInputTokens > 0);
         const settlements = session
             .snapshotEvents()
             .filter((event) => event.type === "assistant/message" && event.surfaceOp === "append");
@@ -141,7 +143,7 @@ try {
         assert.deepEqual(state.lastSummary, expected.lastSummary);
         assert.deepEqual(session.surface.nodes, expected.surface);
         assert.deepEqual(
-            world.ctx.sessionProjections.stateOf(session, "tokenUsage"),
+            world.ctx.sessionProjections.snapshot(session, ["tokenUsage"]).values.tokenUsage,
             expected.usage,
         );
         for (const id of ["1", "2"])
