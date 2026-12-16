@@ -12,14 +12,13 @@ Object.assign(zh, {
     policyDefaultPreview: "默认预览",
     policyOn: "开启",
     policyOff: "关闭",
-    policyModelsInherit: "恢复通用模型覆盖（窗口和价格）",
-    policyModelsClear: "停用通用模型覆盖（窗口和价格）",
-    policyModelsBlocked: "此预设已停用通用模型覆盖。添加窗口覆盖后，也会恢复继承通用的模型窗口和价格。",
-    policyModelRouteLocked: "此路由也设有缓存价格。可移除窗口覆盖，再为另一个模型添加。",
-    policyModelRemove: "移除窗口覆盖",
-    policyModelSelectPriced: "为已定价的模型添加窗口覆盖",
+    policyModelsInherit: "恢复通用模型覆盖",
+    policyModelsClear: "停用通用模型覆盖",
+    policyModelsBlocked: "此预设已停用通用模型覆盖。添加模型策略后，也会恢复继承通用的模型覆盖。",
+    policyModelRemove: "移除模型策略",
     policyReleaseBreakEven: "常规压力下，首轮输入成本至少打平时才释放。",
-    policyReleaseLimit: "常规压力下，每净释放 1 个 token，首轮最多多付约 {cost} 个未命中 token 的成本。",
+    policyReleaseLimit:
+        "常规压力下，每净释放 1 个 token，首轮最多多付约 {cost} 个未命中 token 的成本。",
     policyReleaseFirst: "常规压力下优先释放，首轮额外成本不设上限。",
     policyInvalid: "配置有误，请检查：",
     policyFieldInvalid: "请输入符合范围和格式要求的值。",
@@ -46,15 +45,17 @@ Object.assign(en, {
     policyDefaultPreview: "Default preview",
     policyOn: "On",
     policyOff: "Off",
-    policyModelsInherit: "Restore common model overrides (window and price)",
-    policyModelsClear: "Skip common model overrides (window and price)",
-    policyModelsBlocked: "This preset skips common per-model overrides. Adding a window override also restores inherited model windows and prices.",
-    policyModelRouteLocked: "This route also has a cache price. Remove the window override and add one for another model to change routes.",
-    policyModelRemove: "Remove window override",
-    policyModelSelectPriced: "Add a window override to a priced model",
-    policyReleaseBreakEven: "At normal pressure, release only if the first request at least breaks even.",
-    policyReleaseLimit: "At normal pressure, each net token released allows up to about {cost} uncached tokens in extra first-request cost.",
-    policyReleaseFirst: "At normal pressure, prioritize release without capping its extra first-request cost.",
+    policyModelsInherit: "Restore common model overrides",
+    policyModelsClear: "Skip common model overrides",
+    policyModelsBlocked:
+        "This preset skips common per-model overrides. Adding a model policy also restores inherited model overrides.",
+    policyModelRemove: "Remove model policy",
+    policyReleaseBreakEven:
+        "At normal pressure, release only if the first request at least breaks even.",
+    policyReleaseLimit:
+        "At normal pressure, each net token released allows up to about {cost} uncached tokens in extra first-request cost.",
+    policyReleaseFirst:
+        "At normal pressure, prioritize release without capping its extra first-request cost.",
     policyInvalid: "Check these settings:",
     policyFieldInvalid: "Enter a value within the allowed range and format.",
     policyModelsTitle: "Per-session-model overrides",
@@ -140,7 +141,6 @@ function renderPolicySettings(controller, state, t, id) {
         prefix,
         path = `${group.key}.${field.key}`,
         route,
-
     ) => {
         const inputId = `${prefix}-${field.key}`;
         const title = t(policyTextKey(group.key, field.key));
@@ -175,13 +175,17 @@ function renderPolicySettings(controller, state, t, id) {
                     ? t(policyTextKey(group.key, field.key, effective.value))
                     : String(effective.value);
         const invalidMessage = invalid
-            ? h("p", { id: `${inputId}-error`, role: "alert", className: "fc-settings-error" },
-                t("policyFieldInvalid"))
+            ? h(
+                  "p",
+                  { id: `${inputId}-error`, role: "alert", className: "fc-settings-error" },
+                  t("policyFieldInvalid"),
+              )
             : null;
         if (field.control === "range") {
             const inherited = value === undefined || value === "";
             const preference = Number(effective.value);
-            const valid = Number.isInteger(preference) && preference >= field.min && preference <= field.max;
+            const valid =
+                Number.isInteger(preference) && preference >= field.min && preference <= field.max;
             let guidance;
             if (valid) {
                 if (preference === 0) guidance = t("policyReleaseBreakEven");
@@ -191,8 +195,12 @@ function renderPolicySettings(controller, state, t, id) {
                     guidance = t("policyReleaseLimit").replace("{cost}", String(cost));
                 }
             }
-            return h("div", { className: "fc-policy-range", key: field.key },
-                h("div", { className: "fc-policy-range-control" },
+            return h(
+                "div",
+                { className: "fc-policy-range", key: field.key },
+                h(
+                    "div",
+                    { className: "fc-policy-range-control" },
                     h("label", { htmlFor: inputId, className: "fc-policy-range-label" }, title),
                     h("input", {
                         ...attributes,
@@ -205,56 +213,77 @@ function renderPolicySettings(controller, state, t, id) {
                         value: valid ? preference : field.default,
                         "aria-valuetext": valid ? `${display} · ${t(effective.source)}` : undefined,
                     }),
-                    h("div", { className: "fc-policy-range-labels" },
+                    h(
+                        "div",
+                        { className: "fc-policy-range-labels" },
                         h("span", null, `${field.min} ${t("policyCostPriority")}`),
                         h("span", null, `${field.max} ${t("policyContextPriority")}`),
                     ),
                 ),
-                h("div", { className: "fc-policy-range-info" },
-                    h("div", { className: "fc-policy-range-status" },
-                        h("p", { id: `${inputId}-effective`, className: "fc-policy-range-value" },
+                h(
+                    "div",
+                    { className: "fc-policy-range-info" },
+                    h(
+                        "div",
+                        { className: "fc-policy-range-status" },
+                        h(
+                            "p",
+                            { id: `${inputId}-effective`, className: "fc-policy-range-value" },
                             h("strong", null, display),
                             h("span", null, t(effective.source)),
                         ),
-                        !inherited ? h("button", {
-                            type: "button",
-                            disabled,
-                            "aria-label": `${title} · ${t("policyInherit")}`,
-                            onClick: () => onChange(""),
-                        }, t("policyInherit")) : null,
+                        !inherited
+                            ? h(
+                                  "button",
+                                  {
+                                      type: "button",
+                                      disabled,
+                                      "aria-label": `${title} · ${t("policyInherit")}`,
+                                      onClick: () => onChange(""),
+                                  },
+                                  t("policyInherit"),
+                              )
+                            : null,
                     ),
-                    guidance ? h("p", { id: `${inputId}-help`, className: "fc-policy-range-guide" }, guidance) : null,
+                    guidance
+                        ? h(
+                              "p",
+                              { id: `${inputId}-help`, className: "fc-policy-range-guide" },
+                              guidance,
+                          )
+                        : null,
                     invalidMessage,
                 ),
             );
         }
-        const control = field.type === "boolean" || field.type === "enum"
-                  ? h(
-                        "select",
-                        attributes,
-                        h("option", { value: "" }, t("policyInherit")),
-                        ...(field.type === "boolean"
-                            ? [
-                                  h("option", { key: "on", value: "true" }, t("policyOn")),
-                                  h("option", { key: "off", value: "false" }, t("policyOff")),
-                              ]
-                            : field.choices.map((choice) =>
-                                  h(
-                                      "option",
-                                      { key: choice.value, value: choice.value },
-                                      t(policyTextKey(group.key, field.key, choice.value)),
-                                  ),
-                              )),
-                    )
-                  : h("input", {
-                        ...attributes,
-                        type: field.type === "tokens" ? "text" : "number",
-                        value: Array.isArray(value) ? value.join(", ") : (value ?? ""),
-                        min: field.min,
-                        max: field.max,
-                        step: field.type === "integer" ? 1 : "any",
-                        placeholder: effective.value === undefined ? t(effective.source) : display,
-                    });
+        const control =
+            field.type === "boolean" || field.type === "enum"
+                ? h(
+                      "select",
+                      attributes,
+                      h("option", { value: "" }, t("policyInherit")),
+                      ...(field.type === "boolean"
+                          ? [
+                                h("option", { key: "on", value: "true" }, t("policyOn")),
+                                h("option", { key: "off", value: "false" }, t("policyOff")),
+                            ]
+                          : field.choices.map((choice) =>
+                                h(
+                                    "option",
+                                    { key: choice.value, value: choice.value },
+                                    t(policyTextKey(group.key, field.key, choice.value)),
+                                ),
+                            )),
+                  )
+                : h("input", {
+                      ...attributes,
+                      type: field.type === "tokens" ? "text" : "number",
+                      value: Array.isArray(value) ? value.join(", ") : (value ?? ""),
+                      min: field.min,
+                      max: field.max,
+                      step: field.type === "integer" ? 1 : "any",
+                      placeholder: effective.value === undefined ? t(effective.source) : display,
+                  });
         return h(
             "div",
             { className: "fc-settings-field", key: field.key },
@@ -275,37 +304,64 @@ function renderPolicySettings(controller, state, t, id) {
     };
     const renderModels = (group, fields, disabled) => {
         const local = state.policyDraft.compaction.modelPolicies;
-        const indexed = (local ?? []).map((row, index) => ({ row, index }));
-        const hasWindowEditor = ({ row }) =>
-            row.cacheReadRatio === undefined || Object.hasOwn(row, "targetTokens");
-        const rows = indexed.filter(hasWindowEditor);
-        const priceOnly = indexed.filter((entry) => !hasWindowEditor(entry));
+        const rows = local ?? [];
         const { rows: inherited, source } = inheritedPolicyModels(state);
         const blocked = Boolean(state.selectedPreset && local?.length === 0);
-        const inheritedWindows = blocked ? [] : inherited.filter((row) =>
-            row.targetTokens !== undefined && !rows.some(({ row: override }) =>
-                override.provider === row.provider && override.model === row.model &&
-                override.targetTokens !== undefined && override.targetTokens !== ""));
+        const inheritedOnly = blocked
+            ? []
+            : inherited.filter(
+                  (row) =>
+                      !rows.some(
+                          (override) =>
+                              override.provider === row.provider && override.model === row.model,
+                      ),
+              );
+        const formatInheritedRow = (row) =>
+            [
+                `${row.provider} / ${row.model}`,
+                ...fields
+                    .filter(({ key }) => row[key] !== undefined)
+                    .map(({ key }) => `${t(policyTextKey(group.key, key))}: ${row[key]}`),
+            ].join(" · ");
         return h(
             "div",
             { className: "fc-policy-models" },
             h("h4", null, t("policyModelsTitle")),
             h("p", { className: "fc-settings-note" }, t("policyModelsHelp")),
             blocked ? h("p", { className: "fc-settings-note" }, t("policyModelsBlocked")) : null,
-            blocked || (local === undefined && inherited.length) ? h("button", {
-                type: "button",
-                disabled,
-                onClick: () => controller.setEmptyPolicyModels(!blocked),
-            }, t(blocked ? "policyModelsInherit" : "policyModelsClear")) : null,
-            inheritedWindows.length ? h("div", { className: "fc-settings-note" },
-                h("p", null, t(source)),
-                h("ul", null, ...inheritedWindows.map((row) => h("li", {
-                    key: JSON.stringify([row.provider, row.model]),
-                }, `${row.provider} / ${row.model} · ${row.targetTokens}`))),
-            ) : null,
-            !rows.length && !inheritedWindows.length && !blocked
-                ? h("p", { className: "fc-settings-note" }, t("policyModelsEmpty")) : null,
-            ...rows.map(({ row, index }) => {
+            blocked || (local === undefined && inherited.length)
+                ? h(
+                      "button",
+                      {
+                          type: "button",
+                          disabled,
+                          onClick: () => controller.setEmptyPolicyModels(!blocked),
+                      },
+                      t(blocked ? "policyModelsInherit" : "policyModelsClear"),
+                  )
+                : null,
+            inheritedOnly.length
+                ? h(
+                      "div",
+                      { className: "fc-settings-note" },
+                      h("p", null, t(source)),
+                      h(
+                          "ul",
+                          null,
+                          ...inheritedOnly.map((row) =>
+                              h(
+                                  "li",
+                                  { key: JSON.stringify([row.provider, row.model]) },
+                                  formatInheritedRow(row),
+                              ),
+                          ),
+                      ),
+                  )
+                : null,
+            !rows.length && !inheritedOnly.length && !blocked
+                ? h("p", { className: "fc-settings-note" }, t("policyModelsEmpty"))
+                : null,
+            ...rows.map((row, index) => {
                 const rowId = `${id}-model-${index}`;
                 const rowTitle = t("policyModelRow").replace("{index}", String(index + 1));
                 const provider = state.groups.find((group) => group.id === row.provider);
@@ -320,7 +376,7 @@ function renderPolicySettings(controller, state, t, id) {
                             {
                                 id: `${rowId}-${key}`,
                                 value: row[key],
-                                disabled: disabled || row.cacheReadRatio !== undefined || state.catalogStatus !== "ready",
+                                disabled: disabled || state.catalogStatus !== "ready",
                                 "aria-label": `${rowTitle} · ${t(label)}`,
                                 onChange: (event) =>
                                     controller.changePolicyModel(index, key, event.target.value),
@@ -355,48 +411,35 @@ function renderPolicySettings(controller, state, t, id) {
                         { className: "fc-settings-fields" },
                         routeSelect("provider", state.groups, "summarySettingsProvider"),
                         routeSelect("model", models, "summarySettingsModel"),
-                        ...fields
-                            .map((field) =>
-                                renderField(
-                                    group,
-                                    field,
-                                    row[field.key],
-                                    disabled,
-                                    (value) =>
-                                        controller.changePolicyModel(index, field.key, value),
-                                    rowId,
-                                    `compaction.modelPolicies.${index}.${field.key}`,
-                                    row,
-                                ),
+                        ...fields.map((field) =>
+                            renderField(
+                                group,
+                                field,
+                                row[field.key],
+                                disabled,
+                                (value) => controller.changePolicyModel(index, field.key, value),
+                                rowId,
+                                `compaction.modelPolicies.${index}.${field.key}`,
+                                row,
                             ),
+                        ),
                     ),
                     h(
                         "div",
                         { className: "fc-settings-actions fc-settings-row-actions" },
-                        row.cacheReadRatio !== undefined
-                            ? h("p", { className: "fc-settings-help" }, t("policyModelRouteLocked")) : null,
-                        h("button", {
-                            type: "button",
-                            disabled,
-                            "aria-label": `${rowTitle} · ${t("policyModelRemove")}`,
-                            onClick: () => controller.removePolicyModel(index),
-                        }, t("policyModelRemove")),
+                        h(
+                            "button",
+                            {
+                                type: "button",
+                                disabled,
+                                "aria-label": `${rowTitle} · ${t("policyModelRemove")}`,
+                                onClick: () => controller.removePolicyModel(index),
+                            },
+                            t("policyModelRemove"),
+                        ),
                     ),
                 );
             }),
-            priceOnly.length ? h("label", { className: "fc-settings-field" },
-                t("policyModelSelectPriced"),
-                h("select", {
-                    value: "",
-                    disabled,
-                    onChange: ({ target }) => {
-                        if (target.value !== "") controller.addWindowToPriceRoute(Number(target.value));
-                    },
-                }, h("option", { value: "" }, t("summarySettingsChooseModel")),
-                ...priceOnly.map(({ row, index }) => h("option", {
-                    key: state.policyRowKeys[index], value: String(index),
-                }, `${row.provider} / ${row.model}`))),
-            ) : null,
             h(
                 "button",
                 {
@@ -430,11 +473,11 @@ function renderPolicySettings(controller, state, t, id) {
             const title = t(policyTextKey(group.key, "group"));
             const groupId = `${id}-policy-${group.key}`;
             const disabled = !editable;
-            const fields = group.fields.filter(({ key }) => key !== "cacheReadRatio");
+            const fields = group.fields;
             const compact = group.key === "scheduling";
-            const custom = fields.some(({ key }) => entry[key] !== undefined && entry[key] !== "") ||
-                (group.key === "compaction" && entry.modelPolicies?.some(({ targetTokens }) =>
-                    targetTokens !== undefined && targetTokens !== ""));
+            const custom =
+                fields.some(({ key }) => entry[key] !== undefined && entry[key] !== "") ||
+                (group.key === "compaction" && entry.modelPolicies !== undefined);
             return h(
                 "details",
                 { key: group.key, className: "fc-policy-group" },
@@ -451,11 +494,13 @@ function renderPolicySettings(controller, state, t, id) {
                 h(
                     "div",
                     { className: "fc-policy-body" },
-                    compact ? null : h(
-                        "p",
-                        { className: "fc-settings-note" },
-                        t(policyTextKey(group.key, "group", "help")),
-                    ),
+                    compact
+                        ? null
+                        : h(
+                              "p",
+                              { className: "fc-settings-note" },
+                              t(policyTextKey(group.key, "group", "help")),
+                          ),
                     h(
                         "div",
                         { className: compact ? "fc-policy-release" : "fc-settings-fields" },
@@ -470,17 +515,25 @@ function renderPolicySettings(controller, state, t, id) {
                             ),
                         ),
                     ),
-                    group.key === "compaction" ? renderModels(group, fields.filter((field) => field.perModel), disabled) : null,
-                    compact ? null : h(
-                        "button",
-                        {
-                            type: "button",
-                            disabled: !editable,
-                            "aria-label": `${title} · ${t("policyReset")}`,
-                            onClick: () => controller.resetPolicy(group.key),
-                        },
-                        t("policyReset"),
-                    ),
+                    group.key === "compaction"
+                        ? renderModels(
+                              group,
+                              fields.filter((field) => field.perModel),
+                              disabled,
+                          )
+                        : null,
+                    compact
+                        ? null
+                        : h(
+                              "button",
+                              {
+                                  type: "button",
+                                  disabled: !editable,
+                                  "aria-label": `${title} · ${t("policyReset")}`,
+                                  onClick: () => controller.resetPolicy(group.key),
+                              },
+                              t("policyReset"),
+                          ),
                 ),
             );
         }),

@@ -46,7 +46,7 @@ export function registerCompressionTools(ctx: Context, engine: ContextCompressio
         defineTool({
             name: RELEASE_TOOL,
             description:
-                "Mark consumed tool-result bodies or individual attachments for queued batch release. Returns queued/settled IDs; released originals remain recoverable. In native mode call directly. In PTC mode use a separate run_code program containing only context_release calls. Earlier completed calls are not rolled back.",
+                "Mark tool-result bodies or individual attachments as completely consumed so the plugin can release them. Recent items may be replaced with a bare [released <id>] placeholder immediately before the next request, and settled pure context_release calls (including reason) are pruned from context. Keep anything still needed for upcoming edits, comparisons, or unresolved checks—releasing and then calling context_expand wastes context and cache; when unsure, keep it. In native mode call directly. In PTC mode use a separate run_code program containing only context_release calls. Earlier completed calls are not rolled back.",
             parameters: {
                 ids: {
                     type: "array",
@@ -59,7 +59,7 @@ export function registerCompressionTools(ctx: Context, engine: ContextCompressio
                     type: "string",
                     required: true,
                     description:
-                        "Why this content is no longer needed; 1–1000 characters after trimming.",
+                        "Audit note explaining why this content is no longer needed (1–1000 characters after trimming). Shown in logs/UI only and pruned from model context after cleanup; do not store findings you still need here.",
                 },
             },
             output: {

@@ -30,7 +30,6 @@ window.__ModuleLoader__.load({
             itemDetails: "查看编号详情",
             closeDetails: "关闭详情",
             attachmentOwner: "附件所属消息",
-            waitingReason: "等待原因",
             releaseReason: "释放原因",
             tokenReduction: "预计减少 {count} tokens",
             tokenIncrease: "预计增加 {count} tokens",
@@ -133,9 +132,7 @@ window.__ModuleLoader__.load({
             window_pressure: "达到成本调整后的窗口边界",
             no_request: "没有待处理意图且尚未到目标窗口",
             no_savings: "预计净节省不足",
-            insufficient_savings: "预计节省不足",
             no_selection: "没有同时满足保留预算与任务保护的完整历史前缀",
-            no_marks: "没有待处理标记",
             eligible: "满足调度条件",
             safety_pressure: "上下文压力触发",
             safety_overflow: "上下文溢出触发",
@@ -144,7 +141,6 @@ window.__ModuleLoader__.load({
             no_net_saving: "预计无净节省，暂缓释放",
             awaiting_evaluation: "等待调度评估",
             scheduled_at_boundary: "已获准，待安全边界提交",
-            awaiting_step_boundary: "当时等待调度评估（旧记录）",
             protocol_protection: "受协议保护",
             awaiting_covering_summary: "等待摘要覆盖",
             summary_in_progress: "摘要生成中",
@@ -158,10 +154,7 @@ window.__ModuleLoader__.load({
             releaseStatus: "释放状态",
             name: "名称",
             size: "大小",
-            copyId: "复制编号",
             copied: "已复制",
-            noPreview: "未记录内容预览",
-            summarySettingsTitle: "摘要模型",
             summarySettingsDescription:
                 "按列表顺序尝试摘要模型，失败时尝试下一项。匹配当前会话且开启优先的项会提前。",
             summarySettingsEmpty:
@@ -228,7 +221,6 @@ window.__ModuleLoader__.load({
             itemDetails: "View details for ID",
             closeDetails: "Close details",
             attachmentOwner: "Attachment owner",
-            waitingReason: "Waiting reason",
             releaseReason: "Release reason",
             tokenReduction: "Estimated reduction: {count} tokens",
             tokenIncrease: "Estimated increase: {count} tokens",
@@ -337,9 +329,7 @@ window.__ModuleLoader__.load({
             window_pressure: "Cost-adjusted window boundary reached",
             no_request: "No pending intent below the target window",
             no_savings: "No positive estimated saving",
-            insufficient_savings: "Insufficient estimated savings",
             no_selection: "No balanced prefix meets retention and task protection",
-            no_marks: "No pending marks",
             eligible: "Scheduling gates met",
             safety_pressure: "Context pressure",
             safety_overflow: "Context overflow",
@@ -348,7 +338,6 @@ window.__ModuleLoader__.load({
             no_net_saving: "Release deferred: no estimated net saving",
             awaiting_evaluation: "Awaiting scheduling evaluation",
             scheduled_at_boundary: "Approved, awaiting a safe commit boundary",
-            awaiting_step_boundary: "Awaiting scheduling evaluation at that time (legacy record)",
             protocol_protection: "Protected by protocol",
             awaiting_covering_summary: "Awaiting a covering summary",
             summary_in_progress: "Summary in progress",
@@ -362,10 +351,7 @@ window.__ModuleLoader__.load({
             releaseStatus: "Release status",
             name: "Name",
             size: "Size",
-            copyId: "Copy ID",
             copied: "Copied",
-            noPreview: "No recorded preview",
-            summarySettingsTitle: "Summary models",
             summarySettingsDescription:
                 "Try models in list order and fall back on failure. Matching session models with priority enabled move first.",
             summarySettingsEmpty:
@@ -562,12 +548,14 @@ window.__ModuleLoader__.load({
                 this.remote = remote;
                 this.listeners = new Set();
                 this.active = false;
-                this.settingsGeneration = 0;
-                this.catalogGeneration = 0;
-                this.rosterGeneration = 0;
-                this.presetPolicyGeneration = 0;
-                this.promptGeneration = 0;
-                this.saveGeneration = 0;
+                this.generations = {
+                    settings: 0,
+                    catalog: 0,
+                    roster: 0,
+                    presetPolicy: 0,
+                    prompt: 0,
+                    save: 0,
+                };
                 this.settingsRefreshPending = false;
                 this.promptRefreshPending = false;
                 this.keySequence = 0;
@@ -622,7 +610,7 @@ window.__ModuleLoader__.load({
             }
             navigate(page) {
                 if (
-                    !["home", "models", "prompts", "cache-prices"].includes(page) ||
+                    !["home", "models", "prompts"].includes(page) ||
                     this.state.saving ||
                     this.state.dirty
                 )
@@ -633,33 +621,6 @@ window.__ModuleLoader__.load({
                 else if (leavingPrompts) void this.loadSettings();
                 return true;
             }
-            setCachePriceRatio(provider, model, ratio) {
-                if (this.state.page !== "cache-prices" || !this.canEdit()) return;
-                if (ratio !== undefined && !validCachePriceRatio(ratio)) return;
-                const local = this.state.policyDraft.compaction.modelPolicies;
-                const rows = [...(local ?? [])];
-                const keys = [...this.state.policyRowKeys];
-                const index = rows.findIndex(
-                    (row) => row.provider === provider && row.model === model,
-                );
-                if (index < 0) {
-                    if (ratio === undefined || rows.length >= 128) return;
-                    rows.push({ provider, model, cacheReadRatio: ratio });
-                    keys.push(++this.keySequence);
-                } else if (rows[index].cacheReadRatio === ratio) {
-                    return;
-                } else if (ratio !== undefined) {
-                    rows[index] = { ...rows[index], cacheReadRatio: ratio };
-                } else {
-                    const { cacheReadRatio: _ratio, ...remaining } = rows[index];
-                    if (Object.keys(remaining).length === 2) {
-                        rows.splice(index, 1);
-                        keys.splice(index, 1);
-                    } else rows[index] = remaining;
-                }
-                if (!rows.length) this.inheritPolicyModels();
-                else this.editPolicyModels(rows, keys);
-            }
             publish(patch) {
                 if (!this.active) return;
                 this.state = { ...this.state, ...patch };
@@ -669,21 +630,21 @@ window.__ModuleLoader__.load({
                 this.active = true;
                 await Promise.all([this.loadSettings(), this.loadCatalog(), this.loadPresets()]);
             }
+            bump(...keys) {
+                let last = 0;
+                for (const key of keys) last = ++this.generations[key];
+                return last;
+            }
+            isCurrent(key, generation) {
+                return this.active && generation === this.generations[key];
+            }
             stop() {
                 this.active = false;
-                this.promptGeneration++;
-                this.rosterGeneration++;
-                this.presetPolicyGeneration++;
-                this.settingsGeneration += 1;
-                this.catalogGeneration += 1;
-                this.saveGeneration += 1;
+                this.bump("prompt", "roster", "presetPolicy", "settings", "catalog", "save");
             }
             async reconnect() {
                 if (!this.active) return;
-                this.settingsGeneration += 1;
-                this.catalogGeneration += 1;
-                this.saveGeneration += 1;
-                this.promptGeneration++;
+                this.bump("settings", "catalog", "save", "prompt");
                 // A new connection may point at another Host with an unrelated revision sequence.
                 this.publish({
                     saving: false,
@@ -703,13 +664,13 @@ window.__ModuleLoader__.load({
                     return;
                 }
                 this.settingsRefreshPending = false;
-                const generation = ++this.settingsGeneration;
+                const generation = this.bump("settings");
                 this.publish({ settingsStatus: "loading", settingsError: null });
                 try {
                     if (!this.remote?.settings?.describe)
                         throw settingsProblem("summarySettingsTransport");
                     const description = settingsValue(await this.remote.settings.describe());
-                    if (!this.active || generation !== this.settingsGeneration) return;
+                    if (!this.isCurrent("settings", generation)) return;
                     const entry = summarySettingsNamespace(description);
                     const rows = summarySettingsRows(entry.value.summaryModels);
                     const genericPolicy = summarySettingsPolicies(entry.value);
@@ -769,14 +730,14 @@ window.__ModuleLoader__.load({
                         saved: !discard && state.saved,
                     });
                 } catch (error) {
-                    if (generation === this.settingsGeneration)
+                    if (this.isCurrent("settings", generation))
                         this.publish({ settingsStatus: "error", settingsError: error });
                 }
             }
             async loadPresets() {
                 if (!this.active) return;
-                const generation = ++this.rosterGeneration;
-                this.presetPolicyGeneration++;
+                const generation = this.bump("roster");
+                this.bump("presetPolicy");
                 this.publish({
                     presetStatus: "loading",
                     presetError: null,
@@ -793,10 +754,10 @@ window.__ModuleLoader__.load({
                         ids.add(p.id);
                         return { id: p.id, name: text(p.name) || p.id };
                     });
-                    if (!this.active || this.rosterGeneration !== generation) return;
+                    if (!this.isCurrent("roster", generation)) return;
                     this.publish({ presets, presetStatus: "ready" });
                 } catch (error) {
-                    if (generation === this.rosterGeneration)
+                    if (this.isCurrent("roster", generation))
                         this.publish({ presets: [], presetStatus: "error", presetError: error });
                     return;
                 }
@@ -808,14 +769,14 @@ window.__ModuleLoader__.load({
                     ]);
             }
             async loadPresetPolicy(id) {
-                const generation = ++this.presetPolicyGeneration;
+                const generation = this.bump("presetPolicy");
                 this.publish({ baseStatus: "loading" });
                 try {
                     const result = settingsValue(
                         await this.remote.foldContextSettings.presetPolicy(id),
                     );
                     if (
-                        generation !== this.presetPolicyGeneration ||
+                        !this.isCurrent("presetPolicy", generation) ||
                         id !== this.state.selectedPreset
                     )
                         return;
@@ -852,7 +813,7 @@ window.__ModuleLoader__.load({
                         ),
                     });
                 } catch {
-                    if (generation === this.presetPolicyGeneration)
+                    if (this.isCurrent("presetPolicy", generation))
                         this.publish({ presetRevision: null, baseStatus: "unavailable" });
                 }
             }
@@ -870,16 +831,16 @@ window.__ModuleLoader__.load({
             }
             async loadCatalog() {
                 if (!this.active) return;
-                const generation = ++this.catalogGeneration;
+                const generation = this.bump("catalog");
                 this.publish({ catalogStatus: "loading", catalogError: null });
                 try {
                     if (!this.remote?.session?.modelCatalog)
                         throw settingsProblem("summarySettingsTransport");
                     const value = settingsValue(await this.remote.session.modelCatalog());
-                    if (!this.active || generation !== this.catalogGeneration) return;
+                    if (!this.isCurrent("catalog", generation)) return;
                     this.publish({ ...summarySettingsCatalog(value), catalogStatus: "ready" });
                 } catch (error) {
-                    if (generation === this.catalogGeneration)
+                    if (this.isCurrent("catalog", generation))
                         this.publish({ catalogStatus: "error", catalogError: error });
                 }
             }
@@ -890,13 +851,13 @@ window.__ModuleLoader__.load({
                     return;
                 }
                 this.promptRefreshPending = false;
-                const generation = ++this.promptGeneration;
+                const generation = this.bump("prompt");
                 this.publish({ promptStatus: "loading", promptError: null });
                 try {
                     const result = parsePromptCatalog(
                         settingsValue(await this.remote.foldContextSettings.summaryPrompts()),
                     );
-                    if (!this.active || generation !== this.promptGeneration) return;
+                    if (!this.isCurrent("prompt", generation)) return;
                     const editingPrompts = this.state.page === "prompts";
                     const keepDraft = !discard && editingPrompts && this.state.dirty;
                     const patch = {
@@ -920,7 +881,7 @@ window.__ModuleLoader__.load({
                     }
                     this.publish(patch);
                 } catch (error) {
-                    if (this.active && generation === this.promptGeneration)
+                    if (this.isCurrent("prompt", generation))
                         this.publish({ promptStatus: "error", promptError: error });
                 }
             }
@@ -1004,7 +965,7 @@ window.__ModuleLoader__.load({
             selectPreset(id) {
                 const { state } = this;
                 if (
-                    !["home", "cache-prices"].includes(state.page) ||
+                    state.page !== "home" ||
                     state.dirty ||
                     state.saving ||
                     !state.genericPolicy ||
@@ -1012,7 +973,7 @@ window.__ModuleLoader__.load({
                 )
                     return false;
                 const policy = id ? null : state.genericPolicy;
-                this.presetPolicyGeneration++;
+                this.bump("presetPolicy");
                 this.publish({
                     selectedPreset: id,
                     presetPrompt: DEFAULT_SUMMARY_PROMPT_ID,
@@ -1120,7 +1081,7 @@ window.__ModuleLoader__.load({
                 this.edit(this.state.rows.map((old, i) => (i === index ? row : old)));
             }
             editPolicies(policyDraft, policyRowKeys = this.state.policyRowKeys) {
-                if (!this.canEdit() || !["home", "cache-prices"].includes(this.state.page)) return;
+                if (!this.canEdit() || this.state.page !== "home") return;
                 this.publish({
                     policyDraft,
                     policyRowKeys,
@@ -1146,30 +1107,16 @@ window.__ModuleLoader__.load({
                 });
             }
             resetPolicy(group) {
-                if (this.state.page !== "home" || !this.canEdit()) return;
-                const entry = this.state.policyDraft?.[group];
-                if (!entry) return;
-                if (group !== "compaction") {
-                    this.editPolicies({ ...this.state.policyDraft, [group]: {} });
+                if (
+                    this.state.page !== "home" ||
+                    !this.canEdit() ||
+                    !this.state.policyDraft?.[group]
+                )
                     return;
-                }
-                const policy = {};
-                if (entry.cacheReadRatio !== undefined)
-                    policy.cacheReadRatio = entry.cacheReadRatio;
-                const rows = [];
-                const keys = [];
-                for (const [index, row] of (entry.modelPolicies ?? []).entries()) {
-                    if (row.cacheReadRatio === undefined) continue;
-                    rows.push({
-                        provider: row.provider,
-                        model: row.model,
-                        cacheReadRatio: row.cacheReadRatio,
-                    });
-                    keys.push(this.state.policyRowKeys[index]);
-                }
-                if (rows.length || (this.state.selectedPreset && entry.modelPolicies?.length === 0))
-                    policy.modelPolicies = rows;
-                this.editPolicies({ ...this.state.policyDraft, compaction: policy }, keys);
+                this.editPolicies(
+                    { ...this.state.policyDraft, [group]: {} },
+                    group === "compaction" ? [] : this.state.policyRowKeys,
+                );
             }
             policyError() {
                 if (!this.state.policyDraft) return null;
@@ -1218,25 +1165,10 @@ window.__ModuleLoader__.load({
                     [...this.state.policyRowKeys, ++this.keySequence],
                 );
             }
-            addWindowToPriceRoute(index) {
-                if (this.state.page !== "home" || !this.canEdit()) return;
-                const rows = this.state.policyDraft.compaction.modelPolicies;
-                const row = rows?.[index];
-                if (row?.cacheReadRatio === undefined || Object.hasOwn(row, "targetTokens")) return;
-                this.editPolicyModels(
-                    rows.map((old, i) => (i === index ? { ...old, targetTokens: "" } : old)),
-                );
-            }
             removePolicyModel(index) {
                 if (this.state.page !== "home" || !this.canEdit()) return;
                 const rows = this.state.policyDraft?.compaction.modelPolicies;
-                const row = rows?.[index];
-                if (!row) return;
-                if (row.cacheReadRatio !== undefined) {
-                    const { targetTokens: _target, ...price } = row;
-                    this.editPolicyModels(rows.map((old, i) => (i === index ? price : old)));
-                    return;
-                }
+                if (!rows?.[index]) return;
                 const remaining = rows.filter((_row, i) => i !== index);
                 if (!remaining.length) this.inheritPolicyModels();
                 else
@@ -1249,39 +1181,18 @@ window.__ModuleLoader__.load({
                 if (this.state.page !== "home" || !this.canEdit()) return;
                 const rows = this.state.policyDraft?.compaction.modelPolicies;
                 const previous = rows?.[index];
-                if (!previous || !["provider", "model", "targetTokens"].includes(key)) return;
-                if (key !== "targetTokens" && previous.cacheReadRatio !== undefined) return;
+                if (
+                    !previous ||
+                    !["provider", "model", "targetTokens", "cacheReadRatio"].includes(key)
+                )
+                    return;
                 const row = { ...previous, [key]: value };
                 if (key === "provider" && row.provider !== previous.provider) row.model = "";
-                if (key === "model" && row.provider && row.model) {
-                    const priceIndex = rows.findIndex(
-                        (other, i) =>
-                            i !== index &&
-                            other.provider === row.provider &&
-                            other.model === row.model &&
-                            other.cacheReadRatio !== undefined &&
-                            !Object.hasOwn(other, "targetTokens"),
-                    );
-                    if (priceIndex >= 0) {
-                        const updated = [...rows];
-                        updated[priceIndex] = {
-                            ...rows[priceIndex],
-                            targetTokens: row.targetTokens ?? "",
-                        };
-                        updated.splice(index, 1);
-                        this.editPolicyModels(
-                            updated,
-                            this.state.policyRowKeys.filter((_key, i) => i !== index),
-                        );
-                        return;
-                    }
-                }
                 this.editPolicyModels(rows.map((old, i) => (i === index ? row : old)));
             }
             canSave() {
                 if (!this.canEdit() || !this.state.dirty) return false;
-                if (["home", "cache-prices"].includes(this.state.page))
-                    return this.policyError() === null;
+                if (this.state.page === "home") return this.policyError() === null;
                 if (this.state.page === "prompts")
                     return this.state.promptRows.every(
                         ({ name, body }) =>
@@ -1309,8 +1220,8 @@ window.__ModuleLoader__.load({
             }
             async save() {
                 if (!this.canSave()) return false;
-                const generation = ++this.saveGeneration;
-                ++this.settingsGeneration;
+                const generation = this.bump("save");
+                this.bump("settings");
                 const {
                     namespace,
                     revision,
@@ -1324,9 +1235,7 @@ window.__ModuleLoader__.load({
                     promptRows,
                     promptRevision,
                 } = this.state;
-                const policy = ["home", "cache-prices"].includes(page)
-                    ? policyDraftPayload(policyDraft)
-                    : null;
+                const policy = page === "home" ? policyDraftPayload(policyDraft) : null;
                 const operations = [
                     page === "models"
                         ? { op: "set", path: ["summaryModels"], value: rows }
@@ -1339,12 +1248,12 @@ window.__ModuleLoader__.load({
                 this.publish({ saving: true, saved: false, saveError: null });
                 try {
                     if (page === "prompts") {
-                        ++this.promptGeneration;
+                        this.bump("prompt");
                         const response = await this.remote.foldContextSettings.saveSummaryPrompts(
                             promptRows,
                             promptRevision,
                         );
-                        if (!this.active || generation !== this.saveGeneration) return false;
+                        if (!this.isCurrent("save", generation)) return false;
                         const result = parsePromptCatalog(settingsValue(response));
                         this.publish({
                             promptStatus: "ready",
@@ -1370,10 +1279,10 @@ window.__ModuleLoader__.load({
                                 ...(presetPrompt === basePresetPrompt ? [] : [presetPrompt]),
                             ),
                         );
-                        if (!this.active || generation !== this.saveGeneration) return false;
+                        if (!this.isCurrent("save", generation)) return false;
                         this.publish({ dirty: false, conflicted: false });
                         await this.loadPresetPolicy(selectedPreset);
-                        if (!this.active || generation !== this.saveGeneration) return false;
+                        if (!this.isCurrent("save", generation)) return false;
                         this.publish({ saving: false, saved: true });
                         return true;
                     }
@@ -1382,7 +1291,7 @@ window.__ModuleLoader__.load({
                     const entry = settingsValue(
                         await this.remote.settings.mutate(namespace, operations, revision),
                     );
-                    if (!this.active || generation !== this.saveGeneration) return false;
+                    if (!this.isCurrent("save", generation)) return false;
                     if (
                         entry?.ns !== namespace ||
                         !Number.isSafeInteger(entry.revision) ||
@@ -1412,7 +1321,7 @@ window.__ModuleLoader__.load({
                     });
                     return true;
                 } catch (error) {
-                    if (generation === this.saveGeneration)
+                    if (this.isCurrent("save", generation))
                         this.publish({
                             saving: false,
                             saveError: error,
@@ -1420,7 +1329,7 @@ window.__ModuleLoader__.load({
                         });
                     return false;
                 } finally {
-                    if (this.active && generation === this.saveGeneration) {
+                    if (this.isCurrent("save", generation)) {
                         await Promise.all([
                             this.settingsRefreshPending ? this.loadSettings() : undefined,
                             this.promptRefreshPending ? this.loadPromptCatalog() : undefined,
@@ -1438,7 +1347,6 @@ window.__ModuleLoader__.load({
 .fc-settings-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.fc-settings-row-actions{justify-content:flex-end;margin-top:12px}.fc-settings-priority{display:flex;gap:8px;align-items:center;margin-top:12px}.fc-settings-priority input{margin:0;accent-color:var(--dsw-alias-brand-primary)}.fc-settings-help{font-size:12px;color:var(--dsw-alias-label-secondary);margin-top:5px!important}.fc-settings-error{color:var(--dsw-alias-state-error-primary)}.fc-settings-warning{color:var(--dsw-alias-state-warn-primary)}@media(max-width:560px){.fc-settings-fields{grid-template-columns:minmax(0,1fr)}}`;
         function renderSummarySettings(controller, state, t, id) {
             const editable = controller.canEdit();
-            const cachePrices = state.page === "cache-prices";
             const showSettingsStatus = state.page !== "prompts";
             const showPromptStatus =
                 state.page === "prompts" || (state.page === "home" && !!state.selectedPreset);
@@ -1461,15 +1369,12 @@ window.__ModuleLoader__.load({
                 {
                     className: "fc-settings",
                     "aria-label": t("policySettingsTitle"),
-                    "aria-busy":
-                        state.saving ||
-                        state.settingsStatus === "loading" ||
-                        (cachePrices && state.catalogStatus === "loading"),
+                    "aria-busy": state.saving || state.settingsStatus === "loading",
                 },
                 h(
                     "style",
                     null,
-                    `${summarySettingsCss}\n${policySettingsCss}\n${promptSettingsCss}\n${cachePricesCss}`,
+                    `${summarySettingsCss}\n${policySettingsCss}\n${promptSettingsCss}`,
                 ),
                 h(
                     "div",
@@ -1592,58 +1497,88 @@ window.__ModuleLoader__.load({
                                               ...children,
                                           ),
                                       );
-                                  const providers = [
-                                      h(
-                                          "option",
-                                          { key: "", value: "" },
-                                          t("summarySettingsChooseProvider"),
-                                      ),
+                                  const selectOptions = (
+                                      placeholder,
+                                      selected,
+                                      values,
+                                      missing,
+                                  ) => [
+                                      h("option", { key: "", value: "" }, t(placeholder)),
+                                      ...(missing
+                                          ? [
+                                                h(
+                                                    "option",
+                                                    { key: selected, value: selected },
+                                                    `${selected} (${t("summarySettingsUnavailable")})`,
+                                                ),
+                                            ]
+                                          : []),
+                                      ...options(values),
                                   ];
-                                  if (row.provider && !detail.provider)
-                                      providers.push(
-                                          h(
-                                              "option",
-                                              { key: row.provider, value: row.provider },
-                                              `${row.provider} (${t("summarySettingsUnavailable")})`,
-                                          ),
-                                      );
-                                  providers.push(...options(state.groups));
-                                  const models = [
-                                      h(
-                                          "option",
-                                          { key: "", value: "" },
-                                          t("summarySettingsChooseModel"),
-                                      ),
-                                  ];
-                                  if (row.model && !detail.model)
-                                      models.push(
-                                          h(
-                                              "option",
-                                              { key: row.model, value: row.model },
-                                              `${row.model} (${t("summarySettingsUnavailable")})`,
-                                          ),
-                                      );
-                                  models.push(...options(detail.provider?.models ?? []));
-                                  const efforts = [
-                                      h("option", { key: "", value: "" }, t("summarySettingsAuto")),
-                                  ];
-                                  if (
+                                  const providers = selectOptions(
+                                      "summarySettingsChooseProvider",
+                                      row.provider,
+                                      state.groups,
+                                      Boolean(row.provider && !detail.provider),
+                                  );
+                                  const models = selectOptions(
+                                      "summarySettingsChooseModel",
+                                      row.model,
+                                      detail.provider?.models ?? [],
+                                      Boolean(row.model && !detail.model),
+                                  );
+                                  const efforts = selectOptions(
+                                      "summarySettingsAuto",
+                                      row.reasoningEffort,
+                                      detail.model?.efforts ?? [],
                                       row.reasoningEffort !== undefined &&
-                                      !detail.model?.efforts.some(
-                                          (effort) => effort.id === row.reasoningEffort,
-                                      )
-                                  )
-                                      efforts.push(
+                                          !detail.model?.efforts.some(
+                                              (effort) => effort.id === row.reasoningEffort,
+                                          ),
+                                  );
+                                  const switchField = (
+                                      suffix,
+                                      fieldName,
+                                      labelKey,
+                                      helpKey,
+                                      disabled = false,
+                                  ) =>
+                                      h(
+                                          React.Fragment,
+                                          { key: fieldName },
                                           h(
-                                              "option",
+                                              "label",
                                               {
-                                                  key: row.reasoningEffort,
-                                                  value: row.reasoningEffort,
+                                                  className: "fc-settings-priority",
+                                                  htmlFor: `${rowId}-${suffix}`,
                                               },
-                                              `${row.reasoningEffort} (${t("summarySettingsUnavailable")})`,
+                                              h("input", {
+                                                  type: "checkbox",
+                                                  role: "switch",
+                                                  id: `${rowId}-${suffix}`,
+                                                  checked: row[fieldName],
+                                                  "aria-checked": row[fieldName],
+                                                  "aria-label": `${rowTitle} · ${t(labelKey)}`,
+                                                  "aria-describedby": `${rowId}-${suffix}-help`,
+                                                  disabled: !editable || disabled,
+                                                  onChange: (event) =>
+                                                      controller.change(
+                                                          index,
+                                                          fieldName,
+                                                          event.target.checked,
+                                                      ),
+                                              }),
+                                              h("span", null, t(labelKey)),
+                                          ),
+                                          h(
+                                              "p",
+                                              {
+                                                  id: `${rowId}-${suffix}-help`,
+                                                  className: "fc-settings-help",
+                                              },
+                                              t(helpKey),
                                           ),
                                       );
-                                  efforts.push(...options(detail.model?.efforts ?? []));
                                   return h(
                                       "li",
                                       { key: state.rowKeys[index] },
@@ -1709,103 +1644,25 @@ window.__ModuleLoader__.load({
                                               "details",
                                               { className: "fc-settings-model-options" },
                                               h("summary", null, t("settingsRouteOptions")),
-                                              h(
-                                                  "label",
-                                                  {
-                                                      className: "fc-settings-priority",
-                                                      htmlFor: `${rowId}-priority`,
-                                                  },
-                                                  h("input", {
-                                                      type: "checkbox",
-                                                      role: "switch",
-                                                      id: `${rowId}-priority`,
-                                                      checked: row.preferWhenSessionMatches,
-                                                      "aria-checked": row.preferWhenSessionMatches,
-                                                      "aria-label": `${rowTitle} · ${t("summarySettingsPrefer")}`,
-                                                      "aria-describedby": `${rowId}-priority-help`,
-                                                      disabled:
-                                                          !editable || row.onlyWhenSessionMatches,
-                                                      onChange: (event) =>
-                                                          controller.change(
-                                                              index,
-                                                              "preferWhenSessionMatches",
-                                                              event.target.checked,
-                                                          ),
-                                                  }),
-                                                  h("span", null, t("summarySettingsPrefer")),
+                                              switchField(
+                                                  "priority",
+                                                  "preferWhenSessionMatches",
+                                                  "summarySettingsPrefer",
+                                                  "summarySettingsPreferHelp",
+                                                  row.onlyWhenSessionMatches,
                                               ),
-                                              h(
-                                                  "p",
-                                                  {
-                                                      id: `${rowId}-priority-help`,
-                                                      className: "fc-settings-help",
-                                                  },
-                                                  t("summarySettingsPreferHelp"),
+                                              switchField(
+                                                  "session-agent",
+                                                  "useSessionAgent",
+                                                  "summarySettingsSessionAgent",
+                                                  "summarySettingsSessionAgentHelp",
+                                                  row.onlyWhenSessionMatches,
                                               ),
-                                              h(
-                                                  "label",
-                                                  {
-                                                      className: "fc-settings-priority",
-                                                      htmlFor: `${rowId}-session-agent`,
-                                                  },
-                                                  h("input", {
-                                                      type: "checkbox",
-                                                      role: "switch",
-                                                      id: `${rowId}-session-agent`,
-                                                      checked: row.useSessionAgent,
-                                                      "aria-checked": row.useSessionAgent,
-                                                      "aria-label": `${rowTitle} · ${t("summarySettingsSessionAgent")}`,
-                                                      "aria-describedby": `${rowId}-session-agent-help`,
-                                                      disabled:
-                                                          !editable || row.onlyWhenSessionMatches,
-                                                      onChange: (event) =>
-                                                          controller.change(
-                                                              index,
-                                                              "useSessionAgent",
-                                                              event.target.checked,
-                                                          ),
-                                                  }),
-                                                  h("span", null, t("summarySettingsSessionAgent")),
-                                              ),
-                                              h(
-                                                  "p",
-                                                  {
-                                                      id: `${rowId}-session-agent-help`,
-                                                      className: "fc-settings-help",
-                                                  },
-                                                  t("summarySettingsSessionAgentHelp"),
-                                              ),
-                                              h(
-                                                  "label",
-                                                  {
-                                                      className: "fc-settings-priority",
-                                                      htmlFor: `${rowId}-only-matching`,
-                                                  },
-                                                  h("input", {
-                                                      type: "checkbox",
-                                                      role: "switch",
-                                                      id: `${rowId}-only-matching`,
-                                                      checked: row.onlyWhenSessionMatches,
-                                                      "aria-checked": row.onlyWhenSessionMatches,
-                                                      "aria-label": `${rowTitle} · ${t("summarySettingsOnly")}`,
-                                                      "aria-describedby": `${rowId}-only-matching-help`,
-                                                      disabled: !editable,
-                                                      onChange: (event) =>
-                                                          controller.change(
-                                                              index,
-                                                              "onlyWhenSessionMatches",
-                                                              event.target.checked,
-                                                          ),
-                                                  }),
-                                                  h("span", null, t("summarySettingsOnly")),
-                                              ),
-                                              h(
-                                                  "p",
-                                                  {
-                                                      id: `${rowId}-only-matching-help`,
-                                                      className: "fc-settings-help",
-                                                  },
-                                                  t("summarySettingsOnlyHelp"),
+                                              switchField(
+                                                  "only-matching",
+                                                  "onlyWhenSessionMatches",
+                                                  "summarySettingsOnly",
+                                                  "summarySettingsOnlyHelp",
                                               ),
                                           ),
                                           h(
@@ -1850,7 +1707,6 @@ window.__ModuleLoader__.load({
                           )
                         : null,
                     state.page === "prompts" ? renderPromptTab(controller, state, t, id) : null,
-                    cachePrices ? renderCachePrices(controller, state, t, id) : null,
                     state.page === "prompts" && state.promptStatus === "loading"
                         ? message("summarySettingsLoading")
                         : null,
@@ -1881,7 +1737,7 @@ window.__ModuleLoader__.load({
                         : null,
                     state.saved
                         ? message(
-                              state.selectedPreset && (state.page === "home" || cachePrices)
+                              state.selectedPreset && state.page === "home"
                                   ? "settingsPresetSaved"
                                   : state.page === "prompts"
                                     ? "promptSaved"
@@ -1904,7 +1760,7 @@ window.__ModuleLoader__.load({
                           )
                         : null,
                     state.page !== "prompts" &&
-                        (state.page === "models" || cachePrices || state.catalogStatus === "error")
+                        (state.page === "models" || state.catalogStatus === "error")
                         ? h(
                               "button",
                               {
@@ -1948,9 +1804,7 @@ window.__ModuleLoader__.load({
                             disabled: !controller.canSave(),
                             onClick: () => controller.save(),
                         },
-                        (state.page === "home" || cachePrices) &&
-                            !state.saving &&
-                            state.selectedPreset
+                        state.page === "home" && !state.saving && state.selectedPreset
                             ? t("settingsSaveTo").replace(
                                   "{preset}",
                                   controller.preset()?.name || state.selectedPreset,
@@ -1966,9 +1820,13 @@ window.__ModuleLoader__.load({
         const short = (v, n = 120) => Array.from(text(v).replace(/\s+/g, " ")).slice(0, n).join("");
         const displayId = (value) => (storedId(value) || inputId(value) ? String(value) : "");
         const displayTokens = (value) => `${(value / 1000).toFixed(1)}k`;
-        const idsSummary = (ids) =>
-            list(ids).filter(inputId).slice(0, 3).map(displayId).join("、") +
-            (list(ids).length > 3 ? ` … +${ids.length - 3}` : "");
+        const idsSummary = (ids) => {
+            const valid = list(ids).filter(inputId);
+            return (
+                valid.slice(0, 3).map(displayId).join("、") +
+                (valid.length > 3 ? ` … +${valid.length - 3}` : "")
+            );
+        };
         function json(raw) {
             if (typeof raw !== "string" || raw.length > 4 * 1024 * 1024) return null;
             try {
@@ -2038,7 +1896,8 @@ window.__ModuleLoader__.load({
                 .filter((b) => b.type === "text")
                 .map((b) => b.text)
                 .join("\n");
-            const value = validResult(title, block.meta) ? block.meta : json(raw);
+            const metaValid = validResult(title, block.meta);
+            const value = metaValid ? block.meta : json(raw);
             const images = list(block.content).filter(
                 (b) => b.type === "image" && object(b.attachment),
             );
@@ -2060,7 +1919,7 @@ window.__ModuleLoader__.load({
                         text(block.error?.name) ||
                         raw,
                 };
-            const valid = validResult(title, value);
+            const valid = metaValid || validResult(title, value);
             if (!valid)
                 return {
                     ...base,
@@ -2155,7 +2014,7 @@ window.__ModuleLoader__.load({
 .fc-body{margin:9px 0 10px 24px;padding:12px 14px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);overflow-wrap:anywhere;min-width:0}
 .fc-body dl{display:grid;grid-template-columns:minmax(70px,max-content) minmax(0,1fr);gap:7px 16px;margin:0 0 12px}.fc-body dt{color:var(--dsw-alias-label-secondary)}.fc-body dd{margin:0;min-width:0}
 .fc-section{margin:12px 0 6px;font-size:12px;font-weight:500;color:var(--dsw-alias-label-secondary)}.fc-items{display:grid;gap:0}.fc-item{padding:8px 0;border-top:1px solid var(--dsw-alias-border-l1)}.fc-item:first-child{border-top:0}.fc-item-head{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}.fc-id{font-family:ui-monospace,monospace;white-space:nowrap}.fc-muted{color:var(--dsw-alias-label-secondary);font-size:12px}.fc-preview{margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}.fc-original{white-space:pre-wrap;overflow:auto;max-height:440px;margin:6px 0;font:12px/1.65 ui-monospace,monospace;tab-size:4}.fc-note{margin:10px 0 0;font-size:12px;color:var(--dsw-alias-label-secondary)}
-.fc-error{color:var(--dsw-alias-state-error-primary)}.fc-warn{color:var(--dsw-alias-state-warn-primary)}.fc-action{border:1px solid var(--dsw-alias-border-l1);border-radius:5px;color:inherit;background:var(--dsw-alias-bg-layer-2);padding:3px 8px;cursor:pointer;font:inherit;font-size:12px}.fc-actions{display:flex;gap:8px;margin-top:12px}.fc-image{display:block;max-width:100%;max-height:360px;object-fit:contain;margin-top:8px;border-radius:5px}.fc-live .fc-title{animation:fc-pulse 1.6s ease-in-out infinite}@keyframes fc-pulse{50%{opacity:.45}}@media(prefers-reduced-motion:reduce){.fc-live .fc-title{animation:none}.fc-row,.fc-icon-idle,.fc-chevron-hover{transition:none}}
+.fc-error{color:var(--dsw-alias-state-error-primary)}.fc-action{border:1px solid var(--dsw-alias-border-l1);border-radius:5px;color:inherit;background:var(--dsw-alias-bg-layer-2);padding:3px 8px;cursor:pointer;font:inherit;font-size:12px}.fc-actions{display:flex;gap:8px;margin-top:12px}.fc-image{display:block;max-width:100%;max-height:360px;object-fit:contain;margin-top:8px;border-radius:5px}.fc-live .fc-title{animation:fc-pulse 1.6s ease-in-out infinite}@keyframes fc-pulse{50%{opacity:.45}}@media(prefers-reduced-motion:reduce){.fc-live .fc-title{animation:none}.fc-row,.fc-icon-idle,.fc-chevron-hover{transition:none}}
 ` + releaseCss;
         function reportOf(event) {
             if (event.type !== "compaction/prune") return null;
@@ -2575,6 +2434,12 @@ window.__ModuleLoader__.load({
                                 : scheduling.reason === "active_compaction"
                                   ? "waitSummaryAction"
                                   : "continueAction";
+                    const finitePair = (a, b, format) =>
+                        Number.isFinite(a) && Number.isFinite(b)
+                            ? `${format(a)} / ${format(b)}`
+                            : null;
+                    const finiteUnit = (value, unitKey) =>
+                        Number.isFinite(value) ? `${displayTokens(value)} ${t(unitKey)}` : null;
                     return h(
                         React.Fragment,
                         null,
@@ -2594,58 +2459,40 @@ window.__ModuleLoader__.load({
                                 ["reason", scheduling.reason ? t(scheduling.reason) : null],
                                 [
                                     "unitCosts",
-                                    economics &&
-                                    Number.isFinite(economics.currentUnitCost) &&
-                                    Number.isFinite(economics.bestUnitCost)
-                                        ? Number(economics.currentUnitCost.toFixed(3)) +
-                                          " / " +
-                                          Number(economics.bestUnitCost.toFixed(3))
-                                        : null,
+                                    finitePair(
+                                        economics?.currentUnitCost,
+                                        economics?.bestUnitCost,
+                                        (n) => Number(n.toFixed(3)),
+                                    ),
                                 ],
                                 [
                                     "startWindow",
-                                    economics &&
-                                    Number.isFinite(economics.recommendedAtTokens) &&
-                                    Number.isFinite(economics.latestStartTokens)
-                                        ? displayTokens(economics.recommendedAtTokens) +
-                                          " / " +
-                                          displayTokens(economics.latestStartTokens)
-                                        : null,
+                                    finitePair(
+                                        economics?.recommendedAtTokens,
+                                        economics?.latestStartTokens,
+                                        displayTokens,
+                                    ),
                                 ],
                                 [
                                     "targetWindow",
-                                    limits &&
-                                    Number.isFinite(limits.thresholdTokens) &&
-                                    Number.isFinite(limits.safetyTokens)
-                                        ? displayTokens(limits.thresholdTokens) +
-                                          " / " +
-                                          displayTokens(limits.safetyTokens)
-                                        : null,
+                                    finitePair(
+                                        limits?.thresholdTokens,
+                                        limits?.safetyTokens,
+                                        displayTokens,
+                                    ),
                                 ],
                                 [
                                     "confidence",
                                     economics?.confidence ? t(economics.confidence) : null,
                                 ],
-                                [
-                                    "upfrontCost",
-                                    economics && Number.isFinite(economics.upfrontCost)
-                                        ? `${displayTokens(economics.upfrontCost)} ${t("costUnits")}`
-                                        : null,
-                                ],
+                                ["upfrontCost", finiteUnit(economics?.upfrontCost, "costUnits")],
                                 ["cacheBasis", economics ? t(economics.cacheBasis) : null],
                                 [
                                     "protectedInput",
-                                    limits && Number.isFinite(limits.minimumPromptTokens)
-                                        ? `${displayTokens(limits.minimumPromptTokens)} ${t("tokens")}`
-                                        : null,
+                                    finiteUnit(limits?.minimumPromptTokens, "tokens"),
                                 ],
                                 ["nextAction", diagnostic.nextAction ? t(actionKey) : null],
-                                [
-                                    "estimate",
-                                    Number.isFinite(plan.netSavingTokens)
-                                        ? `${displayTokens(plan.netSavingTokens)} ${t("tokens")}`
-                                        : null,
-                                ],
+                                ["estimate", finiteUnit(plan.netSavingTokens, "tokens")],
                                 [
                                     "lastSummary",
                                     v.lastSummary

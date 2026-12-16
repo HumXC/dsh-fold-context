@@ -15,11 +15,13 @@ export function allocationNoticeText(
         }
     }
     if (candidates.length > 0) {
-        lines.push("", "Context maintenance — action requested");
+        lines.push("", "Context maintenance — optional review");
         lines.push(`try_release: ${candidates.join(" ")}`);
         lines.push(
-            "In your next tool batch, review these candidates and mark consumed items with context_release. " +
-                "Keep anything still needed for the work ahead. Marking queues release; the plugin decides when to apply it.",
+            "Optional candidates for context_release. Mark only items you are completely done with; " +
+                "keep files you still plan to edit, compare, or verify, and skip if unsure. " +
+                "Recent marks may immediately become [released <id>] before the next request (and release reasons are pruned), " +
+                "so avoid releasing anything you might need to context_expand.",
         );
     }
     return lines.join("\n");

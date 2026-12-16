@@ -5,14 +5,14 @@ import type { ProjectionPolicy } from "./summary-policy.js";
 import { isSummaryControlNotice } from "./summary-evidence.js";
 import { SUMMARY_CONTROL_TOOLS } from "./protocol.js";
 
-export interface ReasoningOmission {
+interface ReasoningOmission {
     id: string;
     sourceSeq: number;
     currentSeq: number;
     blockIndex: number;
     characters: number;
 }
-export interface AttachmentProjection {
+interface AttachmentProjection {
     id: string;
     ownerId: string;
     sourceSeq: number;
@@ -27,7 +27,7 @@ export interface AttachmentProjection {
         | "marked-excluded"
         | "tool-pair-excluded";
 }
-export interface ProjectionReceipt {
+interface ProjectionReceipt {
     version: 2;
     reasoning: ProjectionPolicy["reasoning"];
     omittedReasoning: ReasoningOmission[];

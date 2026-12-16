@@ -5,7 +5,7 @@ import { Script } from "node:vm";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const target = process.argv[2] ? resolve(process.argv[2]) : resolve(root, "lib/client.js");
-const { POLICY_GROUPS, normalizePolicyOverrides, mergeModelPolicies } = await import(
+const { POLICY_GROUPS, normalizePolicyOverrides } = await import(
     pathToFileURL(resolve(dirname(target), "domain/settings-catalog.js"))
 );
 const { parseTokenCount } = await import(
@@ -32,7 +32,7 @@ if (original.split(releaseMarker).length !== 2)
     throw new Error("Expected one release views injection point");
 const policyClient = (
     await Promise.all(
-        ["client-policy.js", "client-scopes.js", "client-prompts.js", "client-cache-prices.js"].map((name) =>
+        ["client-policy.js", "client-scopes.js", "client-prompts.js"].map((name) =>
             readFile(resolve(root, "src", name), "utf8"),
         ),
     )
@@ -42,7 +42,7 @@ const source = original
     .replace(
         marker,
         () =>
-            `const POLICY_GROUPS = ${JSON.stringify(POLICY_GROUPS)};\nconst { ${Object.keys(promptConstants).join(", ")} } = ${JSON.stringify(promptConstants)};\nconst parseTokenCount = ${parseTokenCount.toString()};\nconst normalizePolicyOverrides = ${normalizePolicyOverrides.toString()};\nconst mergeModelPolicies = ${mergeModelPolicies.toString()};\n${policyClient}`,
+            `const POLICY_GROUPS = ${JSON.stringify(POLICY_GROUPS)};\nconst { ${Object.keys(promptConstants).join(", ")} } = ${JSON.stringify(promptConstants)};\nconst parseTokenCount = ${parseTokenCount.toString()};\nconst normalizePolicyOverrides = ${normalizePolicyOverrides.toString()};\n${policyClient}`,
     )
     .replace(releaseMarker, () => releaseClient);
 new Script(source, { filename: "dsh-fold-context/client.js" });

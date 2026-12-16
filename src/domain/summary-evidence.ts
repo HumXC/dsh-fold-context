@@ -13,7 +13,7 @@ export function isSummaryControlNotice(message: Message): boolean {
 }
 
 /** Snapshot candidates need history to distinguish regeneration from a real change. */
-export function isRegeneratedSnapshot(message: Message): boolean {
+function isRegeneratedSnapshot(message: Message): boolean {
     const source = message.source as { kind: string; baseline?: unknown; form?: unknown };
     return (
         (source.kind === "agent-instructions" &&

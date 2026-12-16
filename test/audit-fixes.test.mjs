@@ -425,12 +425,13 @@ test("releaseReminder suppresses conflicting reminders during session summary pr
         ],
         1,
     );
-    // Age 2 business steps so the user image attachment becomes reminder-eligible.
+    // Age 4 business steps so the user image attachment becomes reminder-eligible at low pressure.
     appendPrimaryAnswer(f, 2, "Analyzed part 1.");
     appendPrimaryAnswer(f, 3, "Analyzed part 2.");
+    appendPrimaryAnswer(f, 4, "Analyzed part 3.");
     // Mark prompt explicitly uncached so firstRequestSaving > 0 triggers "benefit" reminder.
     observePrimaryRequest(f);
-    appendPrimaryAnswer(f, 4, "Analyzed part 3.", {
+    appendPrimaryAnswer(f, 5, "Analyzed part 4.", {
         inputTokens: f.meter.measure(f.session).totalTokens,
         outputTokens: 10,
         cacheReadTokens: 0,

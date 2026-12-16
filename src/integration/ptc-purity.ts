@@ -32,7 +32,7 @@ function isNode(value: unknown): value is AnyNode {
     );
 }
 
-export interface PtcVerdict {
+interface PtcVerdict {
     readonly allowed: boolean;
     readonly reason?: string;
 }
@@ -92,7 +92,7 @@ interface RunState {
  * appears at runtime are rejected per sub-dispatch, without rolling back settled siblings.
  */
 export function registerPtcPurity(ctx: Context) {
-    const runs = new Map<ToolExecutionToken, RunState>();
+    const runs = new WeakMap<ToolExecutionToken, RunState>();
     ctx.tools.guard((exec) => {
         if (exec.name === PTC_TOOL && exec.parent === undefined) {
             const args = exec.arguments as { code?: unknown } | null | undefined;

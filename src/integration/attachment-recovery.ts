@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { Context } from "@deepseek-ai/cordis";
 import type { Agent } from "@deepseek-ai/dsh-agent";
 import { createUserMessage, type ContentBlock, type ContextFormed } from "@deepseek-ai/dsh-llm";
@@ -13,7 +14,7 @@ import type { LedgerState } from "../domain/ledger.js";
 import "@deepseek-ai/dsh-attachment";
 import { recoveryReleaseMetadata } from "../domain/release-metadata.js";
 
-export const ATTACHMENT_RECOVERY_SOURCE = "fold-context-attachment-recovery";
+const ATTACHMENT_RECOVERY_SOURCE = "fold-context-attachment-recovery";
 declare module "@deepseek-ai/dsh-llm" {
     interface MessageSourceMap {
         "fold-context-attachment-recovery": {
@@ -83,7 +84,7 @@ export async function expandAttachment(
         message.id !== owner?.messageId ||
         block === undefined ||
         !isAttachmentBlock(block) ||
-        JSON.stringify(attachmentBlockSchema.parse(block)) !== JSON.stringify(slot.block)
+        !isDeepStrictEqual(attachmentBlockSchema.parse(block), slot.block)
     )
         throw new Error(
             `fold-context: original attachment is missing or inconsistent for ${slot.id}`,

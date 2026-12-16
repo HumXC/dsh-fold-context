@@ -16,13 +16,13 @@ export interface PolicyField {
     perModel?: boolean;
     choices?: { value: string; label: Words }[];
 }
-export interface PolicyGroup {
+interface PolicyGroup {
     key: "compaction" | "summary" | "scheduling" | "reminders";
     label: Words;
     help: Words;
     fields: PolicyField[];
 }
-export interface PolicyValues {
+interface PolicyValues {
     compaction: FoldCompactionConfig;
     summary: SummaryPolicy;
     scheduling: SchedulingPolicy;
@@ -34,10 +34,14 @@ export type PolicyOverrides = { [K in keyof PolicyValues]: Partial<PolicyValues[
 type ModelPolicies = NonNullable<FoldCompactionConfig["modelPolicies"]>;
 
 /** An explicit empty list clears common model overrides; nonempty lists override by route and field. */
-export function mergeModelPolicies(common?: ModelPolicies, preset?: ModelPolicies): ModelPolicies | undefined {
+export function mergeModelPolicies(
+    common?: ModelPolicies,
+    preset?: ModelPolicies,
+): ModelPolicies | undefined {
     if (preset === undefined) return common;
     if (preset.length === 0 || common === undefined) return preset;
-    const routeKey = ({ provider, model }: ModelPolicies[number]) => JSON.stringify([provider, model]);
+    const routeKey = ({ provider, model }: ModelPolicies[number]) =>
+        JSON.stringify([provider, model]);
     const rows = new Map(common.map((row) => [routeKey(row), row]));
     for (const row of preset) {
         const key = routeKey(row);

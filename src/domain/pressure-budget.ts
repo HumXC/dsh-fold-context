@@ -1,4 +1,4 @@
-export interface PressureBudgetPolicy {
+interface PressureBudgetPolicy {
     readonly targetTokens?: number | undefined;
     readonly summaryMaxTokens?: number | undefined;
 }

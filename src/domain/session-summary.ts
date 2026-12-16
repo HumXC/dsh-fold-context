@@ -57,8 +57,7 @@ export const sessionSummaryPlanSchema = z.object({
             maxTokens: z.literal(true).optional(),
         })
         .passthrough()
-        .nullable()
-        .default(null),
+        .nullable(),
     promptBody: z.string().min(1).max(MAX_SUMMARY_PROMPT_BODY).optional(),
     manual: z.boolean(),
     sourceCommandId: z.string().nullable(),
@@ -117,9 +116,9 @@ const activeSchema = z.object({
     compactionId: z.string().nullable(),
     restorePending: z.boolean(),
     awaitingHeader: z.boolean(),
-    ownedHeaderSeq: seqSchema.nullable().default(null),
-    ownedConfigHash: z.string().nullable().default(null),
-    ownedToolsHash: z.string().nullable().default(null),
+    ownedHeaderSeq: seqSchema.nullable(),
+    ownedConfigHash: z.string().nullable(),
+    ownedToolsHash: z.string().nullable(),
 });
 const stateSchema = z.object({
     turn: seqSchema,
@@ -168,7 +167,7 @@ function acceptedSubmission(
 function isPending(state: SessionSummaryState): boolean {
     return state.active?.phase === "requested" || state.active?.phase === "submitted";
 }
-export function initialSessionSummaryState(): SessionSummaryState {
+function initialSessionSummaryState(): SessionSummaryState {
     return {
         turn: 0,
         cursor: -1,

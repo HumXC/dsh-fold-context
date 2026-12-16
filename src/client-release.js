@@ -179,7 +179,7 @@ function CompactReleaseIds({
             if (
                 !current.expanded &&
                 (focusedIndex >= nextLimit ||
-                    (current.selectedIndex >= nextLimit && rowRef.current.contains(focused)))
+                    (current.selectedIndex >= nextLimit && rowRef.current?.contains(focused)))
             )
                 focusMore.current = true;
             setLimit(nextLimit);

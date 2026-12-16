@@ -15,6 +15,7 @@ import {
     appendOne,
 } from "./protocol.js";
 import {
+    ALLOCATION_SOURCE,
     foldNumbering,
     initialNumbering,
     numberingSchema,
@@ -25,7 +26,6 @@ import {
 import { selectedExclusions } from "./exclusion.js";
 import { projectionReceipt } from "./summary-projection.js";
 import { readProjectionStamp } from "./summary-policy.js";
-import { ALLOCATION_SOURCE } from "./numbering.js";
 import { RELEASE_TARGET_KEY, RELEASE_REPORT_VERSION } from "./release-report.js";
 import { initialReminderState } from "./reminder.js";
 
@@ -74,8 +74,8 @@ const receiptSchema = z.object({
 const entrySchema = z.object({
     id: z.string().regex(ID_PATTERN),
     role: z.enum(["user", "assistant", "tool", "image", "file"]),
-    ownerId: z.string().nullable().default(null),
-    blockIndex: z.number().int().nonnegative().nullable().default(null),
+    ownerId: z.string().nullable(),
+    blockIndex: z.number().int().nonnegative().nullable(),
     sourceSeq: z.number().int().nonnegative(),
     currentSeq: z.number().int().nonnegative().nullable(),
     messageId: z.string(),
@@ -87,8 +87,8 @@ const entrySchema = z.object({
     releasedBlockIndex: z.number().int().nonnegative().nullable(),
     queuedAtBusinessStep: z.number().int().nonnegative().nullable(),
     reason: z.string().nullable(),
-    releaseMode: z.enum(["inline", "summary"]).default("summary"),
-    admittedAtBusinessStep: z.number().int().nonnegative().default(0),
+    releaseMode: z.enum(["inline", "summary"]),
+    admittedAtBusinessStep: z.number().int().nonnegative(),
 });
 export const intentSchema = z.object({
     version: z.union([z.literal(8), z.literal(9)]),
@@ -101,19 +101,18 @@ const summaryRequestSchema = z.object({
     seq: z.number().int().nonnegative(),
     status: z.enum(["queued", "applied", "failed"]),
     error: z.string().nullable(),
-    retryable: z.boolean().default(false),
+    retryable: z.boolean(),
 });
 export const ledgerSchema = z.object({
     entries: z.array(entrySchema),
     currentStep: z
         .object({ turn: z.number().int().nonnegative(), step: z.number().int().nonnegative() })
-        .nullable()
-        .default(null),
-    businessSteps: z.number().int().nonnegative().default(0),
-    pendingBusinessStep: z.boolean().default(false),
-    sessionSummaryId: z.string().nullable().default(null),
-    lastReleaseProgressSeq: z.number().int().nonnegative().default(0),
-    reminderState: reminderStateSchema.default(initialReminderState),
+        .nullable(),
+    businessSteps: z.number().int().nonnegative(),
+    pendingBusinessStep: z.boolean(),
+    sessionSummaryId: z.string().nullable(),
+    lastReleaseProgressSeq: z.number().int().nonnegative(),
+    reminderState: reminderStateSchema,
     pendingInlineRelease: z
         .object({
             pruneSeq: z.number().int().nonnegative(),
@@ -152,11 +151,6 @@ export const ledgerSchema = z.object({
         .nullable(),
 });
 export type LedgerState = z.infer<typeof ledgerSchema>;
-export function isOutstandingSummaryRequest(
-    request: LedgerState["summaryRequests"][number],
-): boolean {
-    return request.status === "queued" || (request.status === "failed" && request.retryable);
-}
 function intentReceipt(value: unknown): unknown {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
     return RECEIPT_KEY in value ? value[RECEIPT_KEY] : undefined;
@@ -167,7 +161,6 @@ function readResultIntent(event: Extract<SessionEvent, { type: "tool/result" }>,
     const parsed = intentSchema.safeParse(intentReceipt(event.data.meta));
     return parsed.success && parsed.data.version === 8 ? parsed.data : null;
 }
-const ptcReasonArgsSchema = z.object({ reason: z.string().trim().min(1).max(1000) });
 const pruneTargetSchema = z.object({
     shadowedSeqs: z.tuple([z.number().int().nonnegative()]),
     [RELEASE_TARGET_KEY]: z.object({
@@ -182,26 +175,6 @@ const pruneTargetSchema = z.object({
         ),
     }),
 });
-function readPtcIntent(event: Extract<SessionEvent, { type: "tool/ptc-dispatch" }>) {
-    if (event.data.name !== RELEASE_TOOL && event.data.name !== COMPACT_TOOL) return null;
-    if (event.data.isError !== false) return null;
-    // Historical v8 PTC logs carry the public receipt and take its omitted reason
-    // from arguments. V9 intents are committed from final metadata in an empty
-    // native developer record; the lossy dispatch body must never apply them again.
-    const block = event.data.content[0];
-    if (event.data.content.length !== 1 || block?.type !== "text") return null;
-    const args = ptcReasonArgsSchema.safeParse(event.data.arguments);
-    if (!args.success) return null;
-    let receipt: unknown;
-    try {
-        receipt = intentReceipt(JSON.parse(block.text));
-    } catch {
-        return null;
-    }
-    if (receipt === null || typeof receipt !== "object" || Array.isArray(receipt)) return null;
-    const parsed = intentSchema.safeParse({ ...receipt, reason: args.data.reason });
-    return parsed.success && parsed.data.version === 8 ? parsed.data : null;
-}
 function withAttachmentEntries(state: LedgerState, startIndex: number): LedgerState {
     const all = state.numbering.attachments;
     if (all.length <= startIndex) return state;
@@ -461,10 +434,6 @@ export const ledgerProjection: ProjectionDefinition<"contextCompression", Ledger
                                   : request,
                           ),
             };
-        }
-        if (event.type === "tool/ptc-dispatch") {
-            const intent = readPtcIntent(event);
-            return intent === null ? state : applyIntent(state, intent, event.seq);
         }
         if (event.surfaceOp === undefined) return state;
         const op = event.surfaceOp;

@@ -24,10 +24,52 @@ export { RELEASE_CLEANUP_SOURCE } from "../domain/release-controls.js";
 
 type Entry = LedgerState["entries"][number];
 
+type AttachmentEntry = LedgerState["numbering"]["attachments"][number];
+
 interface Replacement {
     event: SessionEvent<"tool/result" | "user/message">;
     content: ContentBlock[];
     releasedIds: string[];
+    whole: boolean;
+    blocks: { id: string; index: number }[];
+}
+
+function attachmentMap(state: LedgerState): Map<string, AttachmentEntry> {
+    return new Map(state.numbering.attachments.map((item) => [item.id, item]));
+}
+
+function matchedAttachmentIndex(
+    attachments: ReadonlyMap<string, AttachmentEntry>,
+    original: { readonly content: readonly ContentBlock[] },
+    seq: number,
+    id: string,
+): number | null {
+    const item = attachments.get(id);
+    if (item?.currentBlockIndex == null || item.currentSeq !== seq) return null;
+    const block = original.content[item.currentBlockIndex];
+    if (
+        (block?.type === "image" || block?.type === "file") &&
+        block.type === item.block.type &&
+        isDeepStrictEqual(block.attachment, item.block.attachment)
+    )
+        return item.currentBlockIndex;
+    return null;
+}
+
+function priceReplacement(
+    ctx: Context,
+    session: Session,
+    event: SessionEvent<"tool/result" | "user/message">,
+    content: ContentBlock[],
+    imagePrices?: ReadonlyMap<number, LlmImageRequestPrice>,
+) {
+    const original = event.type === "tool/result" ? event.data.message : event.data;
+    const derived = session.deriveEventMessage(event) ?? original;
+    return {
+        original,
+        beforeTokens: priceRouteMessage(ctx, derived, imagePrices),
+        afterTokens: priceRouteMessage(ctx, freezeMessage({ ...original, content }), imagePrices),
+    };
 }
 
 export function priceRouteMessage(
@@ -150,6 +192,7 @@ function planReplacements(
         entries.push(entry);
         groups.set(entry.currentSeq!, entries);
     }
+    const attachments = attachmentMap(state);
     const plans: Replacement[] = [];
     for (const [seq, entries] of groups) {
         const event = cut.events.get(seq);
@@ -162,6 +205,8 @@ function planReplacements(
             plans.push({
                 event,
                 content: inlineReleaseContent(whole.id),
+                whole: true,
+                blocks: [],
                 releasedIds: [
                     whole.id,
                     ...state.entries
@@ -176,25 +221,19 @@ function planReplacements(
             });
             continue;
         }
-        const blocks = new Map<number, string>();
+        const byIndex = new Map<number, string>();
         for (const entry of entries) {
-            const item = state.numbering.attachments.find((item) => item.id === entry.id);
-            if (item?.currentBlockIndex == null || item.currentSeq !== seq) continue;
-            const block = original.content[item.currentBlockIndex];
-            if (
-                (block?.type === "image" || block?.type === "file") &&
-                block.type === item.block.type &&
-                isDeepStrictEqual(block.attachment, item.block.attachment)
-            ) {
-                blocks.set(item.currentBlockIndex, entry.id);
-            }
+            const index = matchedAttachmentIndex(attachments, original, seq, entry.id);
+            if (index !== null) byIndex.set(index, entry.id);
         }
-        if (blocks.size > 0)
+        if (byIndex.size > 0)
             plans.push({
                 event,
-                releasedIds: [...blocks.values()],
+                whole: false,
+                blocks: [...byIndex.entries()].map(([index, id]) => ({ id, index })),
+                releasedIds: [...byIndex.values()],
                 content: original.content.flatMap((block, index) => {
-                    const id = blocks.get(index);
+                    const id = byIndex.get(index);
                     return id === undefined ? [block] : inlineReleaseContent(id);
                 }),
             });
@@ -202,7 +241,7 @@ function planReplacements(
     return plans;
 }
 
-export interface InlineReleaseEstimate {
+interface InlineReleaseEstimate {
     readonly revision: number;
     readonly replacementCount: number;
     readonly replacements: readonly {
@@ -227,30 +266,18 @@ export function estimateInlineReleases(
     if (!cut.current(session)) throw new Error("fold-context: release observation changed");
     const plans = state.activeStart === null ? planReplacements(session, state, cut, mode) : [];
     const imagePricesBySeq = surfaceImagePrices(ctx, session, cut);
-    const replacements = plans.map(({ event, content, releasedIds }) => {
-        const original = event.type === "tool/result" ? event.data.message : event.data;
-        const derived = session.deriveEventMessage(event) ?? original;
+    const replacements = plans.map(({ event, content, whole, blocks }) => {
         const imagePrices = imagePricesBySeq.get(Number(event.seq));
-        const beforeTokens = priceRouteMessage(ctx, derived, imagePrices);
-        const afterTokens = priceRouteMessage(
+        const { original, beforeTokens, afterTokens } = priceReplacement(
             ctx,
-            freezeMessage({ ...original, content }),
+            session,
+            event,
+            content,
             imagePrices,
-        );
-        const whole = state.entries.some(
-            (entry) => entry.role === "tool" && releasedIds.includes(entry.id),
-        );
-        const removed = new Set(
-            state.numbering.attachments.flatMap((item) =>
-                item.currentSeq === event.seq &&
-                item.currentBlockIndex !== null &&
-                releasedIds.includes(item.id)
-                    ? [item.currentBlockIndex]
-                    : [],
-            ),
         );
         let retainedTokens = 0;
         if (!whole) {
+            const removed = new Set(blocks.map((block) => block.index));
             const retainedContent: ContentBlock[] = [];
             const retainedImagePrices = new Map<number, LlmImageRequestPrice>();
             content.forEach((block, index) => {
@@ -311,32 +338,25 @@ export function estimateAvailableAttachmentReleases(
             canReleaseInline(state, entry),
     );
     if (eligible.length === 0) return result;
+    const attachments = attachmentMap(state);
     const imagePricesBySeq = surfaceImagePrices(ctx, session, cut);
     for (const entry of eligible) {
         const seq = entry.currentSeq!;
         const event = cut.events.get(seq);
         if (event?.type !== "tool/result" && event?.type !== "user/message") continue;
-        const derived = session.deriveEventMessage(event);
-        if (derived === null) continue;
+        if (session.deriveEventMessage(event) === null) continue;
         const original = event.type === "user/message" ? event.data : event.data.message;
-        const item = state.numbering.attachments.find((candidate) => candidate.id === entry.id);
-        if (item?.currentBlockIndex == null || item.currentSeq !== seq) continue;
-        const block = original.content[item.currentBlockIndex];
-        if (
-            (block?.type !== "image" && block?.type !== "file") ||
-            block.type !== item.block.type ||
-            !isDeepStrictEqual(block.attachment, item.block.attachment)
-        )
-            continue;
-        const imagePrices = imagePricesBySeq.get(seq);
-        const beforeTokens = priceRouteMessage(ctx, derived, imagePrices);
+        const blockIndex = matchedAttachmentIndex(attachments, original, seq, entry.id);
+        if (blockIndex === null) continue;
         const content = original.content.flatMap((candidate, index) =>
-            index === item.currentBlockIndex ? inlineReleaseContent(entry.id) : [candidate],
+            index === blockIndex ? inlineReleaseContent(entry.id) : [candidate],
         );
-        const afterTokens = priceRouteMessage(
+        const { beforeTokens, afterTokens } = priceReplacement(
             ctx,
-            freezeMessage({ ...original, content }),
-            imagePrices,
+            session,
+            event,
+            content,
+            imagePricesBySeq.get(seq),
         );
         result.set(entry.id, { seq, beforeTokens, afterTokens });
     }
@@ -372,18 +392,16 @@ export function commitInlineReleases(
         // Price each rewritten native message once, including route visual/file prices and placeholders.
         tokenEstimate: plans.reduce(
             (total, { event, content }) => {
-                const original = event.type === "tool/result" ? event.data.message : event.data;
-                const derived = session.deriveEventMessage(event) ?? original;
-                const imagePrices = imagePricesBySeq.get(Number(event.seq));
+                const { beforeTokens, afterTokens } = priceReplacement(
+                    ctx,
+                    session,
+                    event,
+                    content,
+                    imagePricesBySeq.get(Number(event.seq)),
+                );
                 return {
-                    beforeTokens: total.beforeTokens + priceRouteMessage(ctx, derived, imagePrices),
-                    afterTokens:
-                        total.afterTokens +
-                        priceRouteMessage(
-                            ctx,
-                            freezeMessage({ ...original, content }),
-                            imagePrices,
-                        ),
+                    beforeTokens: total.beforeTokens + beforeTokens,
+                    afterTokens: total.afterTokens + afterTokens,
                 };
             },
             { beforeTokens: 0, afterTokens: 0 },
@@ -391,7 +409,7 @@ export function commitInlineReleases(
     };
     signal.throwIfAborted();
     if (!cut.current(session)) return 0;
-    for (const [index, { event, content, releasedIds: targetIds }] of plans.entries()) {
+    for (const [index, { event, content, releasedIds: targetIds, blocks }] of plans.entries()) {
         const final = index === plans.length - 1;
         const seq = event.seq;
         const original = session.deriveEventMessage(event)!;
@@ -403,14 +421,7 @@ export function commitInlineReleases(
                 version: RELEASE_REPORT_VERSION,
                 sourceSeq: seq,
                 ids: targetIds,
-                blocks: state.numbering.attachments.flatMap((item) =>
-                    item.currentSeq === seq &&
-                    item.currentBlockIndex !== null &&
-                    targetIds.includes(item.id) &&
-                    !targetIds.includes(item.ownerId)
-                        ? [{ id: item.id, index: item.currentBlockIndex }]
-                        : [],
-                ),
+                blocks,
             },
             ...(final
                 ? {

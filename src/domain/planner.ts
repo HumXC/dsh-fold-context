@@ -7,9 +7,8 @@ import { pendingReleaseReason } from "./release.js";
 export interface ReleasePolicy {
     catalogLimit: number;
 }
-export const DEFAULT_RELEASE_POLICY: Readonly<ReleasePolicy> = Object.freeze({ catalogLimit: 32 });
 export function resolveReleasePolicy(config: Partial<ReleasePolicy> = {}): Readonly<ReleasePolicy> {
-    const value = { ...DEFAULT_RELEASE_POLICY, ...config };
+    const value = { catalogLimit: 32, ...config };
     if (
         !Number.isSafeInteger(value.catalogLimit) ||
         value.catalogLimit < 1 ||
@@ -137,39 +136,33 @@ export function catalog(
             .filter((entry) => entry.role !== "user" && entry.role !== "assistant")
             .map((entry) => entry.id),
     );
+    const entryStatus = new Map(state.entries.map((entry) => [entry.id, entry.status]));
     const numbers = numbered.slice(-limit).map(({ summaryShape: _shape, ...slot }) => ({
         ...slot,
-        releaseStatus: state.entries.find((entry) => entry.id === slot.id)?.status ?? null,
+        releaseStatus: entryStatus.get(slot.id) ?? null,
         releasable: releasable.has(slot.id),
     }));
+    const matchedAttachments = state.numbering.attachments.filter(
+        (item) => ids === undefined || ids.includes(item.id) || ids.includes(item.ownerId),
+    );
     return {
         summaryPolicy,
-        attachments: state.numbering.attachments
-            .filter(
-                (item) => ids === undefined || ids.includes(item.id) || ids.includes(item.ownerId),
-            )
-            .slice(-limit)
-            .map(({ block, ...item }) => ({
-                ...item,
-                attachment: {
-                    attachmentId: block.attachment.attachmentId,
-                    name:
-                        block.attachment.name === undefined
-                            ? null
-                            : Array.from(block.attachment.name).slice(0, 128).join(""),
-                    bytes: block.attachment.bytes,
-                    mediaType: block.type === "image" ? block.attachment.mediaType : null,
-                    width: block.type === "image" ? block.attachment.width : null,
-                    height: block.type === "image" ? block.attachment.height : null,
-                },
-                releaseStatus: state.entries.find((entry) => entry.id === item.id)?.status ?? null,
-            })),
-        attachmentsOmitted: Math.max(
-            0,
-            state.numbering.attachments.filter(
-                (item) => ids === undefined || ids.includes(item.id) || ids.includes(item.ownerId),
-            ).length - limit,
-        ),
+        attachments: matchedAttachments.slice(-limit).map(({ block, ...item }) => ({
+            ...item,
+            attachment: {
+                attachmentId: block.attachment.attachmentId,
+                name:
+                    block.attachment.name === undefined
+                        ? null
+                        : Array.from(block.attachment.name).slice(0, 128).join(""),
+                bytes: block.attachment.bytes,
+                mediaType: block.type === "image" ? block.attachment.mediaType : null,
+                width: block.type === "image" ? block.attachment.width : null,
+                height: block.type === "image" ? block.attachment.height : null,
+            },
+            releaseStatus: entryStatus.get(item.id) ?? null,
+        })),
+        attachmentsOmitted: Math.max(0, matchedAttachments.length - limit),
         numbers,
         numbersOmitted: Math.max(0, numbered.length - numbers.length),
         nextNumber: state.numbering.nextNumber,

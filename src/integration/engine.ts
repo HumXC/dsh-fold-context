@@ -373,17 +373,19 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         summary: string | null,
         signal: AbortSignal,
     ) {
-        using cut = await observeSessionCut(this.ctx, agent.session, signal);
-        if (!cut.current(agent.session))
-            throw new Error("fold-context: checkpoint observation changed");
-        const valid = validateSummaryRange(
-            agent.session,
-            this.state(agent.session).numbering,
-            plan.range,
-            cut,
-        );
-        if (!valid.valid)
-            throw new Error(`fold-context: checkpoint range changed: ${valid.reason}`);
+        {
+            using cut = await observeSessionCut(this.ctx, agent.session, signal);
+            if (!cut.current(agent.session))
+                throw new Error("fold-context: checkpoint observation changed");
+            const valid = validateSummaryRange(
+                agent.session,
+                this.state(agent.session).numbering,
+                plan.range,
+                cut,
+            );
+            if (!valid.valid)
+                throw new Error(`fold-context: checkpoint range changed: ${valid.reason}`);
+        }
         signal.throwIfAborted();
         if (this.state(agent.session).activeStart !== null)
             throw new Error("fold-context: another compaction transaction is active");
@@ -432,9 +434,12 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             return this.compactForFoldPressure(agent, signal, requested, budget);
         // Capture independent work BEFORE this batch. Its own replacements cannot
         // prove that the rebuild was already paid when reconsidering a summary.
-        using cut = await observeSessionCut(this.ctx, agent.session, signal);
-        if (!cut.current(agent.session)) return null;
-        const opportunity = this.rebuildEvidence(agent.session, cut);
+        let opportunity: ReturnType<ContextCompressionEngine["rebuildEvidence"]>;
+        {
+            using cut = await observeSessionCut(this.ctx, agent.session, signal);
+            if (!cut.current(agent.session)) return null;
+            opportunity = this.rebuildEvidence(agent.session, cut);
+        }
         // Rebuild credit is per candidate: an original after the invalidated point is
         // free to remove, while one before it still breaks a warm prefix.
         await this.releaseBatch(agent, signal, undefined, opportunity.rebuildStartSeq);
@@ -613,17 +618,14 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             rebuildStartSeq,
         };
     }
-    private releaseCandidates(
+    private buildCacheSuffixLookup(
         session: Session,
-        state: LedgerState,
         cut: SessionCut,
+        measurement: ReturnType<ContextCompressionEngine["measurement"]>,
         rebuildStartSeq: number | null,
-        mode: "queued" | "available_tools" = "queued",
-    ): ReleaseCandidate[] {
-        const estimate = estimateInlineReleases(this.ctx, session, state, cut, mode);
+    ) {
         const rebuildFrom = rebuildStartSeq == null ? -1 : cut.surface.indexOf(rebuildStartSeq);
         const surfacePositions = new Map(cut.surface.map((seq, index) => [seq, index]));
-        const measurement = this.measurement(session);
         const positions = new Map(
             measurement.nodes.map((node, index) => [Number(node.seq), index]),
         );
@@ -646,33 +648,55 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                 cacheSuffix += node.tokens;
             else if (cacheHits !== undefined) cacheSuffix += cacheHits.get(node.seq) ?? 0;
         }
+        return { positions, suffixes, cacheSuffixes, cacheHits, surfacePositions, rebuildFrom };
+    }
+
+    private buildReleaseCandidate(
+        session: Session,
+        measurement: ReturnType<ContextCompressionEngine["measurement"]>,
+        lookup: ReturnType<ContextCompressionEngine["buildCacheSuffixLookup"]>,
+        item: { seq: number; beforeTokens: number; afterTokens: number },
+    ): ReleaseCandidate | null {
+        const index = lookup.positions.get(item.seq);
+        if (index === undefined) return null;
+        const before = measurement.nodes[index]!.tokens;
+        const rawDelta = item.beforeTokens - item.afterTokens;
         const scale = measurement.densityScale;
+        const savingTokens =
+            rawDelta > 0 ? Math.max(0, Math.min(before, Math.round(rawDelta * scale))) : 0;
+        const replacementTokens =
+            rawDelta >= 0
+                ? Math.max(0, before - savingTokens)
+                : Math.max(0, before + Math.round(-rawDelta * scale));
+        return {
+            seq: item.seq,
+            savingTokens,
+            replacementTokens,
+            suffixTokens: lookup.suffixes[index]!,
+            cacheSuffixTokens: lookup.cacheSuffixes[index]!,
+            ...(lookup.cacheHits === undefined
+                ? {}
+                : { cacheableOriginalTokens: lookup.cacheHits.get(item.seq) ?? 0 }),
+            fresh: this.releaseFreshness.isFresh(session, item.seq),
+            rebuildPaid:
+                lookup.rebuildFrom >= 0 &&
+                (lookup.surfacePositions.get(item.seq) ?? -1) >= lookup.rebuildFrom,
+        };
+    }
+
+    private releaseCandidates(
+        session: Session,
+        state: LedgerState,
+        cut: SessionCut,
+        rebuildStartSeq: number | null,
+        mode: "queued" | "available_tools" = "queued",
+    ): ReleaseCandidate[] {
+        const estimate = estimateInlineReleases(this.ctx, session, state, cut, mode);
+        const measurement = this.measurement(session);
+        const lookup = this.buildCacheSuffixLookup(session, cut, measurement, rebuildStartSeq);
         return estimate.replacements.flatMap((item) => {
-            const index = positions.get(item.seq);
-            if (index === undefined) return [];
-            const before = measurement.nodes[index]!.tokens;
-            const rawDelta = item.beforeTokens - item.afterTokens;
-            const savingTokens =
-                rawDelta > 0 ? Math.max(0, Math.min(before, Math.round(rawDelta * scale))) : 0;
-            const replacementTokens =
-                rawDelta >= 0
-                    ? Math.max(0, before - savingTokens)
-                    : Math.max(0, before + Math.round(-rawDelta * scale));
-            return [
-                {
-                    seq: item.seq,
-                    savingTokens,
-                    replacementTokens,
-                    suffixTokens: suffixes[index]!,
-                    cacheSuffixTokens: cacheSuffixes[index]!,
-                    ...(cacheHits === undefined
-                        ? {}
-                        : { cacheableOriginalTokens: cacheHits.get(item.seq) ?? 0 }),
-                    fresh: this.releaseFreshness.isFresh(session, item.seq),
-                    rebuildPaid:
-                        rebuildFrom >= 0 && (surfacePositions.get(item.seq) ?? -1) >= rebuildFrom,
-                },
-            ];
+            const candidate = this.buildReleaseCandidate(session, measurement, lookup, item);
+            return candidate === null ? [] : [candidate];
         });
     }
     private releasePlan(
@@ -728,17 +752,20 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
     ) {
         signal.throwIfAborted();
         const session = agent.session;
-        using cut = await observeSessionCut(this.ctx, session, signal);
-        if (!cut.current(session)) return 0;
-        const permit = this.releasePlan(session, cut, opportunity, rebuildStartSeq);
-        const released = commitInlineReleases(
-            this.ctx,
-            session,
-            this.state(session),
-            signal,
-            permit,
-            cut,
-        );
+        let released = 0;
+        {
+            using cut = await observeSessionCut(this.ctx, session, signal);
+            if (!cut.current(session)) return 0;
+            const permit = this.releasePlan(session, cut, opportunity, rebuildStartSeq);
+            released = commitInlineReleases(
+                this.ctx,
+                session,
+                this.state(session),
+                signal,
+                permit,
+                cut,
+            );
+        }
         if (released > 0) {
             await this.ctx.sessions.flush(session);
             signal.throwIfAborted();
@@ -893,9 +920,12 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         requested: boolean,
         budget: NonNullable<Awaited<ReturnType<ContextCompressionEngine["pressureBudget"]>>>,
     ) {
-        using initialCut = await observeSessionCut(this.ctx, agent.session, signal);
-        if (!initialCut.current(agent.session)) return null;
-        let opportunity = this.rebuildEvidence(agent.session, initialCut);
+        let opportunity: ReturnType<ContextCompressionEngine["rebuildEvidence"]>;
+        {
+            using initialCut = await observeSessionCut(this.ctx, agent.session, signal);
+            if (!initialCut.current(agent.session)) return null;
+            opportunity = this.rebuildEvidence(agent.session, initialCut);
+        }
         let measured = this.measurement(agent.session);
         if ((await this.releaseBatch(agent, signal, "pressure")) > 0) {
             const refreshed = await this.pressureBudget(agent, signal);
@@ -944,22 +974,27 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
         let retain = this.retentionTokens(agent.session, budget.retain, budget.threshold);
         for (let attempt = 0; attempt <= budget.retries && safetyPressure(); attempt++) {
             signal.throwIfAborted();
-            using cut = await observeSessionCut(this.ctx, agent.session, signal);
-            if (!cut.current(agent.session)) return result;
-            measured = this.measurement(agent.session);
-            const range = this.pressureRange(agent.session, measured, retain, cut);
-            if (range === null) return result;
-            if (
-                !(requested && result === null) &&
-                !this.selectionHasBusinessEvidence(
-                    agent.session,
-                    SessionSeq(range.start),
-                    SessionSeq(range.end),
-                    cut,
+            let range: { start: number; end: number };
+            let before: number;
+            {
+                using cut = await observeSessionCut(this.ctx, agent.session, signal);
+                if (!cut.current(agent.session)) return result;
+                measured = this.measurement(agent.session);
+                const selected = this.pressureRange(agent.session, measured, retain, cut);
+                if (selected === null) return result;
+                if (
+                    !(requested && result === null) &&
+                    !this.selectionHasBusinessEvidence(
+                        agent.session,
+                        SessionSeq(selected.start),
+                        SessionSeq(selected.end),
+                        cut,
+                    )
                 )
-            )
-                return result;
-            const before = measured.totalTokens;
+                    return result;
+                range = selected;
+                before = measured.totalTokens;
+            }
             result = await this.compactSelectedRange(
                 SessionSeq(range.start),
                 SessionSeq(range.end),
@@ -1123,51 +1158,10 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             cut === null
                 ? new Map()
                 : estimateAvailableAttachmentReleases(this.ctx, session, state, cut);
-        let attachmentCacheLookup:
-            | {
-                  positions: Map<number, number>;
-                  suffixes: number[];
-                  cacheSuffixes: number[];
-                  cacheHits: Map<number, number> | undefined;
-                  surfacePositions: Map<number, number>;
-                  rebuildFrom: number;
-              }
-            | undefined;
-        if (cut !== null && attachmentReleases.size > 0) {
-            const rebuildFrom = rebuildStartSeq == null ? -1 : cut.surface.indexOf(rebuildStartSeq);
-            const surfacePositions = new Map(cut.surface.map((seq, index) => [seq, index]));
-            const positions = new Map(
-                measurement.nodes.map((node, index) => [Number(node.seq), index]),
-            );
-            const suffixes = new Array<number>(measurement.nodes.length);
-            const cacheSuffixes = new Array<number>(measurement.nodes.length);
-            const cacheHits = this.cacheHitEstimates(session, cut, rebuildStartSeq);
-            let suffix = 0;
-            let cacheSuffix = 0;
-            for (let index = measurement.nodes.length - 1; index >= 0; index--) {
-                const node = measurement.nodes[index]!;
-                suffixes[index] = suffix;
-                cacheSuffixes[index] = cacheSuffix;
-                suffix += node.tokens;
-                const surfaceIndex = surfacePositions.get(Number(node.seq)) ?? -1;
-                if (
-                    cacheHits === undefined &&
-                    (rebuildFrom < 0 || surfaceIndex < rebuildFrom) &&
-                    !this.releaseFreshness.isFresh(session, Number(node.seq))
-                )
-                    cacheSuffix += node.tokens;
-                else if (cacheHits !== undefined) cacheSuffix += cacheHits.get(node.seq) ?? 0;
-            }
-            attachmentCacheLookup = {
-                positions,
-                suffixes,
-                cacheSuffixes,
-                cacheHits,
-                surfacePositions,
-                rebuildFrom,
-            };
-        }
-        const scale = measurement.densityScale;
+        const attachmentCacheLookup =
+            cut !== null && attachmentReleases.size > 0
+                ? this.buildCacheSuffixLookup(session, cut, measurement, rebuildStartSeq)
+                : undefined;
         const candidates = state.entries.flatMap((entry) => {
             if (entry.status !== "available" || entry.currentSeq === null) return [];
             if (entry.role === "tool") {
@@ -1188,40 +1182,22 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             if ((entry.role === "image" || entry.role === "file") && attachmentCacheLookup) {
                 const priced = attachmentReleases.get(entry.id);
                 if (priced === undefined) return [];
-                const index = attachmentCacheLookup.positions.get(priced.seq);
-                if (index === undefined) return [];
-                const before = measurement.nodes[index]!.tokens;
-                const rawDelta = priced.beforeTokens - priced.afterTokens;
-                const savingTokens =
-                    rawDelta > 0 ? Math.max(0, Math.min(before, Math.round(rawDelta * scale))) : 0;
-                const replacementTokens = Math.max(0, before - savingTokens);
-                const candidate: ReleaseCandidate = {
-                    seq: priced.seq,
-                    savingTokens,
-                    replacementTokens,
-                    suffixTokens: attachmentCacheLookup.suffixes[index]!,
-                    cacheSuffixTokens: attachmentCacheLookup.cacheSuffixes[index]!,
-                    ...(attachmentCacheLookup.cacheHits === undefined
-                        ? {}
-                        : {
-                              cacheableOriginalTokens:
-                                  attachmentCacheLookup.cacheHits.get(priced.seq) ?? 0,
-                          }),
-                    fresh: this.releaseFreshness.isFresh(session, priced.seq),
-                    rebuildPaid:
-                        attachmentCacheLookup.rebuildFrom >= 0 &&
-                        (attachmentCacheLookup.surfacePositions.get(priced.seq) ?? -1) >=
-                            attachmentCacheLookup.rebuildFrom,
-                };
+                const candidate = this.buildReleaseCandidate(
+                    session,
+                    measurement,
+                    attachmentCacheLookup,
+                    priced,
+                );
+                if (candidate === null) return [];
                 return [
                     {
                         id: entry.id,
                         tool: entry.tool,
                         preview: entry.preview,
-                        tokens: savingTokens,
+                        tokens: candidate.savingTokens,
                         ageSteps: Math.max(0, state.businessSteps - entry.admittedAtBusinessStep),
                         lostCacheHitTokens: releaseCacheImpact(candidate).lostHits,
-                        seq: priced.seq,
+                        seq: candidate.seq,
                     },
                 ];
             }
@@ -1416,6 +1392,7 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             selection === null || firstSystemSeq === undefined
                 ? 0
                 : this.ctx.tokenMeter.estimateMessage(head!);
+        const toolsTokens = this.pressureState(session).toolsTokens;
         let images: "native" | "references" = "native";
         let summaryInput: SummaryInputEstimate | null = null;
         if (nativeAdmission === null) {
@@ -1447,15 +1424,12 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
                     execution: "independent",
                     historyTokens: projectedTokens - systemTokens,
                     systemTokens,
-                    toolsTokens: this.pressureState(session).toolsTokens,
+                    toolsTokens,
                     framingTokens,
-                    totalTokens:
-                        projectedTokens + this.pressureState(session).toolsTokens + framingTokens,
+                    totalTokens: projectedTokens + toolsTokens + framingTokens,
                 };
             }
-        }
-        if (nativeAdmission !== null) {
-            const toolsTokens = this.pressureState(session).toolsTokens;
+        } else {
             const framingTokens = Math.max(0, nativeAdmission.inputTokens - currentInputTokens);
             summaryInput = {
                 execution: "session",
@@ -1467,14 +1441,11 @@ export class ContextCompressionEngine extends BasicCompactionEngine {
             };
         }
         const cacheHits = this.cacheHitEstimates(session, cut, opportunity.rebuildStartSeq);
-        const firstChangedIndex = measurement.nodes.findIndex(
-            (node) => node.seq === selection?.start,
-        );
         const cacheableSuffixTokens =
-            cacheHits === undefined || firstChangedIndex < 0
+            cacheHits === undefined || start < 0
                 ? undefined
                 : measurement.nodes
-                      .slice(firstChangedIndex)
+                      .slice(start)
                       .reduce((total, node) => total + (cacheHits.get(node.seq) ?? 0), 0);
         const filterInputTokens = summaryInput?.totalTokens ?? 0;
         const usage = this.cacheEvidence(session, cut);

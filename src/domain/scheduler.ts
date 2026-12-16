@@ -20,12 +20,12 @@ export function resolveSchedulingPolicy(
     return Object.freeze(schedulingPolicySchema.parse(value));
 }
 
-export interface ScheduledSurfaceNode {
+interface ScheduledSurfaceNode {
     readonly seq: number;
     readonly tokens: number;
 }
 
-export interface ScheduledRangeInput {
+interface ScheduledRangeInput {
     readonly nodes: readonly ScheduledSurfaceNode[];
     readonly retainTokens: number;
     /** Supply only when the first surface node is a system message. */
@@ -110,13 +110,13 @@ export function selectScheduledRange(input: ScheduledRangeInput): ScheduledRange
     return { start: first.seq, end: last.seq };
 }
 
-export type ScheduledTrigger = "backlog" | "model_request";
-export type SchedulingSafetyReason = "pressure" | "overflow";
-export type SchedulingCacheState = "unknown" | "cached" | "uncached";
+type ScheduledTrigger = "backlog" | "model_request";
+type SchedulingSafetyReason = "pressure" | "overflow";
+type SchedulingCacheState = "unknown" | "cached" | "uncached";
 
 const SUMMARY_OUTPUT_PRICE_WEIGHT = 4;
 
-export interface ScheduledCompactionInput {
+interface ScheduledCompactionInput {
     readonly trigger: ScheduledTrigger;
     readonly totalTokens: number;
     readonly selectedTokens: number;
@@ -383,7 +383,7 @@ export function releaseCacheImpact(candidate: ReleaseCandidate) {
     return { originalHits, lostHits: originalHits + suffixHits };
 }
 
-export interface ReleaseBatchInput {
+interface ReleaseBatchInput {
     readonly revision: number;
     readonly totalTokens: number;
     readonly candidates: readonly ReleaseCandidate[];

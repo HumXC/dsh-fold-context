@@ -76,7 +76,7 @@ export function registerRecoveryTools(ctx: Context, engine: ContextCompressionEn
         defineTool({
             name: EXPAND_TOOL,
             description:
-                "Read bounded exact originals from this session. Attachment numbers restore verified images on image-capable routes or return verified file handles. Recovery does not undo release. Search forgotten numbers first.",
+                "Fallback recovery to read bounded exact originals from archived or summarized history when unexpectedly needed again. Avoid releasing active working context only to expand it back—prefer keeping originals until completely done. Attachment numbers restore verified images on image-capable routes or return verified file handles. Recovery does not undo release. Search forgotten numbers first.",
             parameters: {
                 id: {
                     type: "integer",

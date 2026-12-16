@@ -86,6 +86,9 @@ function pressureBand(pressure: number | null): number {
                 ? 1
                 : 0;
 }
+const NORMAL_MIN_AGE_STEPS = 4;
+const PRESSURE_MIN_AGE_STEPS = 2;
+
 /** Pure advisory planner: elapsed time and identity churn alone never rearm reminders. */
 export function planReleaseReminder(
     input: ReleaseReminderInput,
@@ -114,12 +117,14 @@ export function planReleaseReminder(
     const ratio = input.cacheReadRatio ?? 0.1;
     if (!Number.isFinite(ratio) || ratio < 0 || ratio > 1)
         throw new RangeError("fold-context reminder: invalid cacheReadRatio");
+    const band = pressureBand(input.pressure);
+    const minAgeSteps = band > 0 ? PRESSURE_MIN_AGE_STEPS : NORMAL_MIN_AGE_STEPS;
     const ready = input.candidates.filter(
         (candidate) =>
             Number.isFinite(candidate.tokens) &&
             candidate.tokens > 0 &&
             Number.isFinite(candidate.ageSteps) &&
-            candidate.ageSteps >= 2,
+            candidate.ageSteps >= minAgeSteps,
     );
     const ids = new Set<string>();
     let candidateTokens = 0;
@@ -145,7 +150,7 @@ export function planReleaseReminder(
         (left, right) =>
             benefit(right) - benefit(left) ||
             right.tokens - left.tokens ||
-            right.seq - left.seq ||
+            left.seq - right.seq ||
             compareIds(left.id, right.id),
     );
     const candidates = ready.slice(0, 5);
@@ -154,7 +159,8 @@ export function planReleaseReminder(
         target === undefined ? 16000 : Math.max(2048, Math.min(16000, Math.ceil(target * 0.05)));
     const pressureFloor =
         target === undefined ? 2048 : Math.max(512, Math.min(2048, Math.ceil(target * 0.01)));
-    const band = pressureBand(input.pressure);
+    const benefitFloor =
+        target === undefined ? 4096 : Math.max(2048, Math.min(4096, Math.ceil(target * 0.03)));
     const hasProgress = input.progressSeq > previous.lastProgressSeq;
     const hasSummary = !input.activeCompaction && (input.summarySeq ?? 0) > previous.lastSummarySeq;
     const previousBand =
@@ -193,7 +199,7 @@ export function planReleaseReminder(
     const reason =
         band > 0 && candidateTokens >= pressureFloor
             ? "pressure"
-            : ready.some((candidate) => candidate.tokens >= 2048 && benefit(candidate) > 0)
+            : ready.some((candidate) => candidate.tokens >= benefitFloor && benefit(candidate) > 0)
               ? "benefit"
               : candidateTokens >= massFloor
                 ? "backlog"

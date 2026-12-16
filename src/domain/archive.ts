@@ -7,7 +7,7 @@ export const DEFAULT_EXPAND_CHARACTERS = 4000;
 export const MAX_EXPAND_CHARACTERS = 16000;
 export const DEFAULT_SEARCH_LIMIT = 8;
 export const MAX_SEARCH_LIMIT = 20;
-export const SEARCH_SNIPPET_CHARACTERS = 160;
+const SEARCH_SNIPPET_CHARACTERS = 160;
 export type ArchiveRole = "user" | "assistant" | "tool";
 
 /** Resolve the original event, never the current surface replacement. */

@@ -22,7 +22,6 @@ const session = {
     compactionId,
     checkpointId,
 };
-const historical = { reasoning: "preserve", images: "native", compactionId };
 const stamp = (version, value) => `[fold-context-projection:${version} ${JSON.stringify(value)}]`;
 function currentPayload(text) {
     const prefix = "[fold-context-projection:3 ";
@@ -37,12 +36,6 @@ function rejects(text, expectedId = compactionId) {
 
 for (const reasoning of ["preserve", "omit-from-summary"]) {
     for (const images of ["native", "references"]) {
-        test(`historical v2 ${reasoning}/${images} remains policy-only`, () => {
-            const text = stamp(2, { reasoning, images, compactionId });
-            assert.deepEqual(readProjectionStamp(text, compactionId), { reasoning, images });
-            assert.equal(readSessionSummaryIdentity(text, compactionId), null);
-            rejects(text, "different");
-        });
         test(`independent writers use v3 for ${reasoning}/${images} with or without a checkpoint`, () => {
             for (const checkpoint of [undefined, checkpointId]) {
                 const text = projectionStamp({ reasoning }, compactionId, images, checkpoint);
@@ -109,7 +102,7 @@ test("malformed and unknown projection versions are rejected by both readers", (
         "[fold-context-projection:3 {]",
         stamp(3, independent).slice(0, -1),
         `${stamp(3, independent)} trailing`,
-        ...[0, 1, 4, "03", "3.0", "future"].map((version) => stamp(version, independent)),
+        ...[0, 1, 2, 4, "03", "3.0", "future"].map((version) => stamp(version, independent)),
         ...[null, [], 1, "policy"].map((value) => stamp(3, value)),
     ])
         rejects(text);
@@ -150,19 +143,6 @@ for (const execution of ["independent", "session"]) {
 for (const [name, value] of invalidCurrent)
     test(`v3 rejects ${name} without accepting a checkpoint identity`, () =>
         rejects(stamp(3, value)));
-
-test("historical v2 cannot smuggle execution, checkpoint or unknown fields", () => {
-    for (const value of [
-        { ...historical, execution: "independent" },
-        { ...historical, checkpointId },
-        { ...historical, execution: "session", checkpointId },
-        { ...historical, version: 2 },
-        { ...historical, reasoning: "auto" },
-        { ...historical, images: "auto" },
-        { ...historical, compactionId: "" },
-    ])
-        rejects(stamp(2, value));
-});
 
 test("writers reject invalid identities and recipes instead of emitting invalid stamps", () => {
     for (const id of ["", " \n", undefined, null, 0]) {

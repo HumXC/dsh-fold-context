@@ -2,7 +2,7 @@ import z from "@deepseek-ai/schemastery";
 import { summaryModelSchema, type SummaryModel } from "./domain/summary-models.js";
 
 /** User policy; native engine execution options are derived separately. */
-export interface FoldCompactionPolicy {
+interface FoldCompactionPolicy {
     targetTokens?: number;
     cacheReadRatio?: number;
 }

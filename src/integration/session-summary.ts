@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { Context, FiberState } from "@deepseek-ai/cordis";
 // Cordis publishes these lifecycle values as an ambient const enum, so use typed
 // literals rather than a runtime enum import under verbatimModuleSyntax.
@@ -60,7 +61,7 @@ export function hasSessionDriver(agent: object): agent is Agent {
         typeof agent.whenIdle === "function"
     );
 }
-export function summaryControlMessage(control: SessionSummaryControl, text: string): UserMessage {
+function summaryControlMessage(control: SessionSummaryControl, text: string): UserMessage {
     return createUserMessage({
         source: {
             kind: SESSION_SUMMARY_SOURCE,
@@ -71,7 +72,7 @@ export function summaryControlMessage(control: SessionSummaryControl, text: stri
         content: [{ type: "text", text }],
     });
 }
-export function sessionSummaryInstruction(plan: SessionSummaryPlan): UserMessage {
+function sessionSummaryInstruction(plan: SessionSummaryPlan): UserMessage {
     const target = {
         messageIds: plan.range.messages.map((message) => Number(message.id)),
         attachments: plan.range.attachments.map((item) => ({
@@ -141,11 +142,11 @@ function rememberBounded(set: Set<string>, id: string): void {
 
 /** Owns preparation between steps; only the engine's commit method opens a transaction. */
 export class SessionSummaryCoordinator {
-    private readonly drafts = new Map<Session, SessionSummaryPlan>();
-    private readonly admissions = new Map<Session, SessionSummaryPlan>();
+    private readonly drafts = new WeakMap<Session, SessionSummaryPlan>();
+    private readonly admissions = new WeakMap<Session, SessionSummaryPlan>();
     private readonly retired = new Set<string>();
     private readonly cancelledPlans = new Set<string>();
-    private readonly notices = new Map<Session, UserMessage[]>();
+    private readonly notices = new WeakMap<Session, UserMessage[]>();
     private readonly waiters = new Map<string, Waiter>();
     private readonly claims = new Map<string, string>();
     private readonly plans = new Map<Agent, SessionSummaryPlan>();
@@ -705,9 +706,6 @@ export class SessionSummaryCoordinator {
             waiter.reject(error);
         }
         this.waiters.clear();
-        this.drafts.clear();
-        this.admissions.clear();
-        this.notices.clear();
         this.claims.clear();
         this.plans.clear();
         this.controllers.clear();
@@ -845,7 +843,7 @@ export class SessionSummaryCoordinator {
                 ? { adapterDefaults: defaults }
                 : {}),
         };
-        if (JSON.stringify(restored) !== JSON.stringify(header)) {
+        if (!isDeepStrictEqual(restored, header)) {
             agent.session.append("request/header", {
                 header: restored,
                 reason: "change",
@@ -939,7 +937,6 @@ export class SessionSummaryCoordinator {
         const requestHeader = agent.session.requestHeader();
         const header = requestHeader?.config;
         if (!header) return null;
-        const headerIdentity = JSON.stringify(requestHeader);
         const previous = this.state(agent.session).active;
         const restoring =
             previous &&
@@ -1013,7 +1010,7 @@ export class SessionSummaryCoordinator {
                 throw new ManualCompactionError("cancelled", "checkpoint owner disposed");
             if (
                 !validationCut.current(agent.session) ||
-                JSON.stringify(agent.session.requestHeader()) !== headerIdentity
+                !isDeepStrictEqual(agent.session.requestHeader(), requestHeader)
             )
                 return null;
             if (plan === null) {

@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const summaryPolicySchema = z.object({
+const summaryPolicySchema = z.object({
     reasoning: z.enum(["preserve", "omit-from-summary"]).default("omit-from-summary"),
     images: z.enum(["auto", "references"]).default("auto"),
 });
@@ -28,16 +28,12 @@ export function characterCount(text: string): number {
     return len - surrogates;
 }
 const projectionPrefix = "[fold-context-projection:";
-const legacyProjectionPrefix = `${projectionPrefix}2 `;
 const currentProjectionPrefix = `${projectionPrefix}3 `;
 const projectionIdentitySchema = z.string().regex(/\S/, "Expected a non-empty projection identity");
 const projectionRecipeFields = {
     reasoning: z.enum(["preserve", "omit-from-summary"]),
     images: z.enum(["native", "references"]),
 };
-const legacyProjectionSchema = z
-    .object({ ...projectionRecipeFields, compactionId: projectionIdentitySchema })
-    .strict();
 const currentProjectionSchema = z.discriminatedUnion("execution", [
     z
         .object({
@@ -94,25 +90,15 @@ export function sessionSummaryStamp(compactionId: string, checkpointId: string):
     });
 }
 
-/** Decode once for both policy and checkpoint identity; v2 is historical policy only. */
+/** Decode once for both policy and checkpoint identity. */
 function parseProjectionStamp(
     text: string | undefined,
     compactionId: string,
 ): ParsedProjectionStamp | null | undefined {
     if (!text?.startsWith(projectionPrefix)) return undefined;
-    const version3 = text.startsWith(currentProjectionPrefix);
-    const prefix = version3 ? currentProjectionPrefix : legacyProjectionPrefix;
-    if (!text.startsWith(prefix) || !text.endsWith("]")) return null;
+    if (!text.startsWith(currentProjectionPrefix) || !text.endsWith("]")) return null;
     try {
-        const value: unknown = JSON.parse(text.slice(prefix.length, -1));
-        if (!version3) {
-            const parsed = legacyProjectionSchema.safeParse(value);
-            if (!parsed.success || parsed.data.compactionId !== compactionId) return null;
-            return {
-                policy: { reasoning: parsed.data.reasoning, images: parsed.data.images },
-                identity: null,
-            };
-        }
+        const value: unknown = JSON.parse(text.slice(currentProjectionPrefix.length, -1));
         const parsed = currentProjectionSchema.safeParse(value);
         if (!parsed.success || parsed.data.compactionId !== compactionId) return null;
         const { reasoning, images, execution, checkpointId } = parsed.data;

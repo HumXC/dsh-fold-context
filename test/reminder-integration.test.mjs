@@ -82,7 +82,7 @@ test("reminder uses the same net savings and cache impact as its release plan", 
     t.after(f.close);
     f.session.append("turn/start", { turn: 1 });
     f.appendUser("Investigate the archive.");
-    const result = f.toolRound("read_archive", "Evidence. ".repeat(1000));
+    const result = f.toolRound("read_archive", "Evidence. ".repeat(1500));
     const id = f.idFor(result);
     f.appendUser("Keep this working context. ".repeat(1500));
     businessSteps(f, 4);
@@ -210,7 +210,7 @@ async function commit(f, decision, reply = false) {
 
 function readyEvidence(f, label) {
     const event = f.toolRound("read", body(label));
-    businessSteps(f, 2);
+    businessSteps(f, 4);
     return { event, id: f.idFor(event) };
 }
 
@@ -275,14 +275,14 @@ test("candidate age counts completed business steps, not unfinished work", async
     const id = f.idFor(event);
     assert.equal(entryFor(f, id).admittedAtBusinessStep, 1);
     assert.deepEqual((await preview(f)).candidates, []);
-    businessStep(f);
+    businessSteps(f, 3);
     const step = beginAssistantStep(f, [{ type: "text", text: "Work in progress" }]);
-    assert.equal(stateOf(f).businessSteps, 2);
+    assert.equal(stateOf(f).businessSteps, 4);
     assert.deepEqual((await preview(f)).candidates, []);
     f.session.append("step/end", { turn: 1, step });
     const plan = await preview(f);
     assert.equal(plan.decision, "remind");
-    assert.equal(plan.candidates[0].ageSteps, 2);
+    assert.equal(plan.candidates[0].ageSteps, 4);
     assert.equal(plan.candidateTokens, netToolTokens(f, event.seq, id));
 });
 
@@ -384,7 +384,7 @@ test("small backlog never becomes reminder-worthy merely by aging", async (t) =>
     const f = await fixture();
     t.after(f.close);
     const event = f.toolRound("read", "Small consumed evidence. ".repeat(20));
-    businessSteps(f, 2);
+    businessSteps(f, 4);
     const first = await preview(f);
     assert.equal(first.reason, "below_threshold");
     await commit(f, await propose(f));
@@ -450,7 +450,7 @@ test("queued release leaves candidate pool; recovery does not reauthorize it", a
     t.after(f.close);
     const old = f.toolRound("read", body("First evidence"));
     const kept = f.toolRound("grep", body("Keep evidence"));
-    businessSteps(f, 2);
+    businessSteps(f, 4);
     const id = f.idFor(old);
     const keptId = f.idFor(kept);
     assert.equal(
@@ -505,7 +505,7 @@ test("unknown or invalid capacity does not invent pressure urgency", async (t) =
     const f = await fixture();
     t.after(f.close);
     f.toolRound("read", "Small evidence. ".repeat(30));
-    businessSteps(f, 2);
+    businessSteps(f, 4);
     for (const context of [
         undefined,
         {},
@@ -532,7 +532,7 @@ test("candidate estimates use pruned visible body, not archived original", async
     t.after(f.close);
     const original = "HEAD\n" + "ORIGINAL_MIDDLE_EVIDENCE ".repeat(4000) + "\nTAIL";
     const event = f.toolRound("read", original);
-    businessSteps(f, 2);
+    businessSteps(f, 4);
     const before = await preview(f);
     assert.equal(before.decision, "remind");
     assert.equal(f.ctx.toolResultPruner.pruneSession(f.session).pruned.length, 1);
@@ -580,7 +580,7 @@ test("notices contain bounded numeric IDs, with previews confined to status", as
     const marker = "PREVIEW_SUFFIX";
     const original = "p".repeat(80) + marker + " remaining evidence".repeat(1000);
     const events = Array.from({ length: 7 }, () => f.toolRound("read", original));
-    businessSteps(f, 2);
+    businessSteps(f, 4);
     const before = JSON.stringify(stateOf(f));
     const plan = await preview(f);
     assert.equal(plan.decision, "remind");
@@ -600,10 +600,11 @@ test("notices contain bounded numeric IDs, with previews confined to status", as
         text.split("\n").find((line) => line.startsWith("try_release:")),
         `try_release: ${plan.candidates.map((c) => c.id).join(" ")}`,
     );
-    assert.match(text, /\n\nContext maintenance — action requested\ntry_release:/);
-    assert.match(text, /In your next tool batch, review these candidates/);
-    assert.match(text, /Keep anything still needed for the work ahead/);
-    assert.match(text, /Marking queues release; the plugin decides when to apply it/);
+    assert.match(text, /\n\nContext maintenance — optional review\ntry_release:/);
+    assert.match(text, /Optional candidates for context_release/);
+    assert.match(text, /keep files you still plan to edit, compare, or verify, and skip if unsure/);
+    assert.match(text, /\[released <id>\]/);
+    assert.match(text, /avoid releasing anything you might need to context_expand/);
     assert.equal(JSON.stringify(stateOf(f)), before);
 });
 

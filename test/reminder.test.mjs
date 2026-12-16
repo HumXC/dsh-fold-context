@@ -11,7 +11,7 @@ const candidate = (overrides = {}) => ({
     tool: "read",
     preview: "consumed evidence",
     tokens: 16000,
-    ageSteps: 2,
+    ageSteps: 4,
     seq: 1,
     ...overrides,
 });
@@ -106,7 +106,9 @@ test("ready evidence remains age-gated and invalid/nonpositive estimates are exc
     const plan = planReleaseReminder(
         input({
             candidates: [
-                candidate({ id: "young", ageSteps: 1 }),
+                candidate({ id: "young-1", ageSteps: 1 }),
+                candidate({ id: "young-2", ageSteps: 2 }),
+                candidate({ id: "young-3", ageSteps: 3 }),
                 candidate({ id: "zero", tokens: 0 }),
                 candidate({ id: "negative", tokens: -1 }),
                 candidate({ id: "nan", tokens: NaN }),
@@ -116,6 +118,23 @@ test("ready evidence remains age-gated and invalid/nonpositive estimates are exc
     assert.equal(plan.reason, "empty");
     assert.equal(plan.candidateTokens, 0);
     assert.deepEqual(plan.candidates, []);
+
+    const underPressure = planReleaseReminder(
+        input({
+            pressure: 0.95,
+            targetTokens: 100000,
+            candidates: [
+                candidate({ id: "too-fresh", ageSteps: 1, tokens: 4000 }),
+                candidate({ id: "pressure-ready", ageSteps: 2, tokens: 4000 }),
+            ],
+        }),
+    );
+    assert.equal(underPressure.decision, "remind");
+    assert.equal(underPressure.reason, "pressure");
+    assert.deepEqual(
+        underPressure.candidates.map((item) => item.id),
+        ["pressure-ready"],
+    );
 });
 test("a large ready pool can prompt review without knowing model capacity", () => {
     const plan = planReleaseReminder(input());
@@ -130,9 +149,9 @@ test("small unchanged backlog never becomes urgent just because time passes", ()
     assert.equal(later.reason, "below_threshold");
     assert.equal(later.state.lastReminderStep, null);
 });
-test("benefit and suffix position prefer recent cheap releases, without authorizing them", () => {
-    const recent = candidate({ id: "recent", tokens: 4000, lostCacheHitTokens: 4020 });
-    const old = candidate({ id: "old", tokens: 6000, lostCacheHitTokens: 106000 });
+test("benefit and suffix position prefer cheap releases, while equal-benefit ties prefer older evidence", () => {
+    const recent = candidate({ id: "recent", tokens: 4500, lostCacheHitTokens: 4520, seq: 10 });
+    const old = candidate({ id: "old", tokens: 6000, lostCacheHitTokens: 106000, seq: 2 });
     const plan = planReleaseReminder(input({ candidates: [old, recent] }));
     assert.equal(plan.reason, "benefit");
     assert.equal(plan.candidates[0].id, "recent");
@@ -145,6 +164,26 @@ test("benefit and suffix position prefer recent cheap releases, without authoriz
         planReleaseReminder(input({ candidates: [old], cacheReadRatio: 1 })).decision,
         "remind",
     );
+    // Small benefit candidates below benefitFloor wait at low pressure.
+    assert.equal(
+        planReleaseReminder(
+            input({
+                candidates: [candidate({ id: "small", tokens: 2500, lostCacheHitTokens: 0 })],
+            }),
+        ).reason,
+        "below_threshold",
+    );
+    // When benefit and token size tie, recommend older history before freshly read items.
+    const tied = planReleaseReminder(
+        input({
+            candidates: [
+                candidate({ id: "newer", tokens: 16000, seq: 20 }),
+                candidate({ id: "older", tokens: 16000, seq: 5 }),
+            ],
+        }),
+    );
+    assert.equal(tied.decision, "remind");
+    assert.equal(tied.candidates[0].id, "older");
 });
 test("pressure and pool thresholds scale to the soft target", () => {
     const candidates = [candidate({ tokens: 1000 })];

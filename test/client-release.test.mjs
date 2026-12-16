@@ -359,14 +359,9 @@ test("release grouping preserves exact reasons, first appearance and pending dis
 });
 
 for (const language of ["zh", "en"]) {
-    test(`release reports retain historical pending semantics and localize new and legacy reasons (${language})`, () => {
+    test(`release reports retain historical pending semantics and localize reasons (${language})`, () => {
         const h = harness({ language });
-        const reasons = [
-            "cache_cost",
-            "no_net_saving",
-            "awaiting_evaluation",
-            "awaiting_step_boundary",
-        ];
+        const reasons = ["cache_cost", "no_net_saving", "awaiting_evaluation"];
         const report = {
             version: 8,
             released: [record(100)],
@@ -383,27 +378,22 @@ for (const language of ["zh", "en"]) {
             node: { data: report },
             useDisclosure: () => ({ expanded: false, toggle() {} }),
         });
-        assert.ok(h.text().includes(`5 ${pendingLabel}`));
+        assert.ok(h.text().includes(`4 ${pendingLabel}`));
         h.report(report);
         assert.match(
             h.text(),
             language === "zh" ? /历史快照.*不代表实时状态/ : /historical snapshot.*not live status/,
         );
         const labels = h.nodes((node) => node.props.className === "fc-release-label");
-        assert.equal(labels.length, 6);
+        assert.equal(labels.length, 5);
         assert.equal(
             labels.filter((node) => node.props.children[0].startsWith(pendingLabel)).length,
-            5,
+            4,
         );
         for (const reason of reasons) assert.ok(!h.text().includes(reason));
         for (const expected of language === "zh"
-            ? [/缓存重建成本/, /预计无净节省/, /等待调度评估/, /旧记录/]
-            : [
-                  /cache rebuild cost/,
-                  /no estimated net saving/,
-                  /Awaiting scheduling evaluation/,
-                  /legacy record/,
-              ])
+            ? [/缓存重建成本/, /预计无净节省/, /等待调度评估/]
+            : [/cache rebuild cost/, /no estimated net saving/, /Awaiting scheduling evaluation/])
             assert.match(h.text(), expected);
         assert.doesNotMatch(h.text(), /下一处理边界|next step boundary/i);
         h.click(

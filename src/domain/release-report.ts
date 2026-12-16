@@ -21,6 +21,7 @@ export function releaseReport(
             "transcript",
         ).map((entry) => entry.id),
     );
+    const entryById = new Map(state.entries.map((entry) => [entry.id, entry]));
     const item = (entry: LedgerState["entries"][number], released: boolean) => ({
         id: entry.id,
         tool: entry.tool,
@@ -29,7 +30,7 @@ export function releaseReport(
         preview: Array.from(entry.preview).slice(0, 120).join(""),
         reason:
             entry.reason ??
-            state.entries.find((owner) => owner.id === entry.ownerId)?.reason ??
+            (entry.ownerId !== null ? entryById.get(entry.ownerId)?.reason : null) ??
             null,
         pendingReason: released
             ? null

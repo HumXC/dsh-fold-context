@@ -362,13 +362,13 @@ test("search/status use structured lists and unknown old results remain inspecta
                     {
                         id: "2",
                         status: "queued",
-                        pendingReason: "awaiting_step_boundary",
+                        pendingReason: "awaiting_evaluation",
                         preview: "evidence",
                     },
                 ],
                 scheduling: { decision: "wait", reason: "min_interval" },
             },
-            /当时等待调度评估（旧记录）/,
+            /等待调度评估/,
         ],
     ])
         assert.match(

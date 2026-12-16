@@ -95,9 +95,8 @@ function renderSettingsNavigation(controller, state, t, id) {
             go("home", "policyTitle"),
             go("models", "settingsSharedModels"),
             go("prompts", "promptTab"),
-            go("cache-prices", "cachePricesTab"),
         ),
-        !["home", "cache-prices"].includes(state.page)
+        state.page !== "home"
             ? null
             : h(
                   "div",

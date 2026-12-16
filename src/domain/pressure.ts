@@ -70,7 +70,7 @@ export const pressureStateSchema = z.object({
 });
 export type PressureState = z.infer<typeof pressureStateSchema>;
 type Route = z.infer<typeof routeSchema>;
-export interface NativeMeasurement {
+interface NativeMeasurement {
     readonly totalTokens: number;
     readonly nodes: readonly { readonly seq: number; readonly tokens: number }[];
 }

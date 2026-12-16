@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { ContextFormed, Message, UserMessage } from "@deepseek-ai/dsh-llm";
 import type { SessionEvent } from "@deepseek-ai/dsh-session";
@@ -656,8 +657,7 @@ export function replaceNumberedSurface(
                   if (owner?.currentSeq === event.seq && message !== null) {
                       const matches = owner.summaryShape.flatMap((shape, index) =>
                           shape.attachment?.type === item.block.type &&
-                          JSON.stringify(shape.attachment.attachment) ===
-                              JSON.stringify(item.block.attachment) &&
+                          isDeepStrictEqual(shape.attachment.attachment, item.block.attachment) &&
                           !used.has(`${owner.id}:${index}`)
                               ? [index]
                               : [],

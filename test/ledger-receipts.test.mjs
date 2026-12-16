@@ -128,24 +128,6 @@ async function ptcWorld(t, tool = RELEASE_TOOL) {
     return { f, id, original, events, receipt };
 }
 
-async function legacyPtcWorld(t, tool = RELEASE_TOOL) {
-    const world = await ptcWorld(t, tool);
-    const events = json(world.events);
-    for (const event of events) {
-        if (
-            event.type === "developer/message" &&
-            event.data.message.source.kind === PTC_INTENT_SOURCE
-        )
-            event.data.message.source = { kind: "fold-context-release-cleanup" };
-    }
-    const dispatch = receiptEvent(world, events);
-    delete dispatch.data.meta;
-    changePtcReceipt(dispatch, (receipt) => {
-        receipt.version = 8;
-    });
-    return { ...world, events, receipt: dispatch };
-}
-
 for (const tool of [RELEASE_TOOL, COMPACT_TOOL]) {
     test(`ordinary ${tool} uses meta ahead of a forged opposite-kind body and replays JSON`, async (t) => {
         const w = await ordinaryWorld(t, tool);
@@ -241,179 +223,24 @@ for (const tool of [RELEASE_TOOL, COMPACT_TOOL]) {
         assertIntent(replay(w.f, events).state, tool, w.id, reason);
         assert.equal(JSON.parse(dispatch.data.content[0].text)[RECEIPT_KEY].version, 9);
     });
-    test(`historical v8 PTC ${tool} reads its canonical public receipt and argument reason`, async (t) => {
-        const w = await legacyPtcWorld(t, tool);
+    test(`PTC ${tool} dispatch body alone never applies without a v9 intent record`, async (t) => {
+        const w = await ptcWorld(t, tool);
         const events = json(w.events);
+        for (const event of events) {
+            if (
+                event.type === "developer/message" &&
+                event.data.message.source.kind === PTC_INTENT_SOURCE
+            )
+                event.data.message.source = { kind: "fold-context-release-cleanup" };
+        }
         const dispatch = receiptEvent(w, events);
-        dispatch.data.arguments.reason = "  Actual dispatch reason  ";
+        delete dispatch.data.meta;
         changePtcReceipt(dispatch, (receipt) => {
-            receipt.reason = "Forged public reason";
+            receipt.version = 8;
         });
-        assertIntent(replay(w.f, events).state, tool, w.id, "Actual dispatch reason");
+        assertNoIntent(replay(w.f, events).state, w.id);
     });
 }
-
-test("historical v8 PTC rejects unsuccessful dispatches, invalid arguments and receipts, and noncanonical content", async (t) => {
-    const w = await legacyPtcWorld(t);
-    const corruptReceipt = (change) => (event) => changePtcReceipt(event, change);
-    const cases = [
-        [
-            "error outcome",
-            (event) => {
-                event.data.isError = true;
-            },
-        ],
-        [
-            "missing success marker",
-            (event) => {
-                delete event.data.isError;
-            },
-        ],
-        [
-            "unrelated tool",
-            (event) => {
-                event.data.name = "context_status";
-            },
-        ],
-        [
-            "null arguments",
-            (event) => {
-                event.data.arguments = null;
-            },
-        ],
-        [
-            "string arguments",
-            (event) => {
-                event.data.arguments = "reason";
-            },
-        ],
-        [
-            "missing reason",
-            (event) => {
-                event.data.arguments = {};
-            },
-        ],
-        [
-            "numeric reason",
-            (event) => {
-                event.data.arguments.reason = 42;
-            },
-        ],
-        [
-            "blank reason",
-            (event) => {
-                event.data.arguments.reason = " \n ";
-            },
-        ],
-        [
-            "overlong reason",
-            (event) => {
-                event.data.arguments.reason = "x".repeat(1001);
-            },
-        ],
-        [
-            "obsolete receipt",
-            corruptReceipt((receipt) => {
-                receipt.version = 7;
-            }),
-        ],
-        [
-            "future receipt",
-            corruptReceipt((receipt) => {
-                receipt.version = 9;
-            }),
-        ],
-        [
-            "invalid kind",
-            corruptReceipt((receipt) => {
-                receipt.kind = "unknown";
-            }),
-        ],
-        [
-            "invalid IDs",
-            corruptReceipt((receipt) => {
-                receipt.ids = ["0"];
-            }),
-        ],
-        [
-            "missing session identity",
-            corruptReceipt((receipt) => {
-                delete receipt.sessionId;
-            }),
-        ],
-        [
-            "empty blocks",
-            (event) => {
-                event.data.content = [];
-            },
-        ],
-        [
-            "malformed JSON",
-            (event) => {
-                event.data.content[0].text = "{";
-            },
-        ],
-        [
-            "array envelope",
-            (event) => {
-                event.data.content[0].text = "[]";
-            },
-        ],
-        [
-            "null receipt",
-            (event) => {
-                event.data.content[0].text = JSON.stringify({ [RECEIPT_KEY]: null });
-            },
-        ],
-        [
-            "split JSON document",
-            (event) => {
-                const text = event.data.content[0].text;
-                event.data.content = [
-                    { type: "text", text: text.slice(0, 10) },
-                    { type: "text", text: text.slice(10) },
-                ];
-            },
-        ],
-        [
-            "extra whitespace block",
-            (event) => {
-                event.data.content.push({ type: "text", text: " " });
-            },
-        ],
-        [
-            "nontext sibling",
-            (event) => {
-                event.data.content.push({
-                    type: "image",
-                    attachment: {
-                        attachmentId: "extra",
-                        mediaType: "image/png",
-                        bytes: 1,
-                        width: 1,
-                        height: 1,
-                    },
-                });
-            },
-        ],
-        [
-            "meta cannot rescue malformed body",
-            (event) => {
-                const value = JSON.parse(event.data.content[0].text);
-                value[RECEIPT_KEY].reason = reason;
-                event.data.meta = value;
-                event.data.content[0].text = "{";
-            },
-        ],
-    ];
-    for (const [label, change] of cases) {
-        await t.test(label, () => {
-            const events = json(w.events);
-            change(receiptEvent(w, events));
-            assertNoIntent(replay(w.f, events).state, w.id);
-        });
-    }
-});
 
 test("historical ordinary body-only intent cannot queue, but confirmed native release and archive remain", async (t) => {
     const w = await ordinaryWorld(t);
