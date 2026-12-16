@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { ContextFormed } from "@deepseek-ai/dsh-llm";
 import type { ProjectionDefinition } from "@deepseek-ai/dsh-session-projection";
+import type {} from "@deepseek-ai/dsh-tool-registry-ptc";
 import type { SessionEvent } from "@deepseek-ai/dsh-session";
 import type { FrozenSummaryRange } from "./summary-range.js";
 import { readSessionSummaryIdentity } from "./summary-policy.js";

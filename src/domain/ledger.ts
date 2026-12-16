@@ -1,7 +1,6 @@
 import { z } from "zod";
 import type { ProjectionDefinition } from "@deepseek-ai/dsh-session-projection";
 import type { SessionEvent } from "@deepseek-ai/dsh-session";
-import type {} from "@deepseek-ai/dsh-tool-executor-ptc/types";
 import {
     COMPACT_TOOL,
     CONTROL_TOOLS,

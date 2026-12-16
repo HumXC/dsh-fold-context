@@ -1,10 +1,11 @@
 import { tmpdir } from "node:os";
 import { Context } from "@deepseek-ai/cordis";
-import { SessionStore } from "@deepseek-ai/dsh-session";
+import { SessionStore } from "@deepseek-ai/dsh-session-store";
+import { PersistedSessionDataService } from "@deepseek-ai/dsh-session-data-persisted";
 import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
 import { TokenMeter } from "@deepseek-ai/dsh-token-meter";
 import { ToolsService } from "@deepseek-ai/dsh-tools";
-import { apply as mountNativeExecutor } from "@deepseek-ai/dsh-tool-executor-native";
+import { apply as mountNativeExecutor } from "@deepseek-ai/dsh-tool-registry-native";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import {
     createAssistantMessage,
@@ -39,6 +40,7 @@ export async function executeTool(executor, input) {
 /** Fresh Cordis world, RAM sessions and mock stream only: no network, storage backend, profile or Web. */
 export async function fixture(options = {}) {
     const ctx = new Context();
+    await ctx.plugin(PersistedSessionDataService).await();
     await ctx.plugin(SessionStore).await();
     await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(LocalSessionQuery).await();
@@ -84,8 +86,10 @@ export async function fixture(options = {}) {
     ctx.provide("llm", llm);
     await ctx.plugin(SystemPrompt).await();
     await ctx.plugin(ToolsService).await();
-    mountNativeExecutor(ctx);
-    const ptc = options.ptc === undefined ? undefined : installPtcStub(ctx, options.ptc, tmpdir());
+    const ptc =
+        options.ptc === undefined
+            ? (mountNativeExecutor(ctx), undefined)
+            : installPtcStub(ctx, options.ptc, tmpdir());
     if (options.pruner !== undefined) {
         const { ToolResultPruner } = await import("@deepseek-ai/dsh-compaction-tool-result-pruner");
         await ctx.plugin(ToolResultPruner, options.pruner).await();

@@ -103,7 +103,7 @@ export function registerPtcPurity(ctx: Context) {
             runs.set(exec.token, { release: false, other: false });
             return;
         }
-        const state = exec.parent === undefined ? undefined : runs.get(exec.parent);
+        const state = exec.parent === undefined ? undefined : runs.get(exec.parent.token);
         if (state === undefined) return;
         // Reserve synchronously at admission, before concurrent siblings can dispatch.
         // A later failure does not turn a mixed program into a pure one.

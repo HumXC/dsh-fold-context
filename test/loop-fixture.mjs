@@ -3,13 +3,15 @@ import { lstat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { Context } from "@deepseek-ai/cordis";
-import { SessionStore, SessionId } from "@deepseek-ai/dsh-session";
+import { SessionId } from "@deepseek-ai/dsh-session";
+import { SessionStore } from "@deepseek-ai/dsh-session-store";
+import { PersistedSessionDataService } from "@deepseek-ai/dsh-session-data-persisted";
 import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
 import { AgentRegistry } from "@deepseek-ai/dsh-agent";
 import { AgentLoop } from "@deepseek-ai/dsh-agent-loop";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { ToolsService, defineTool } from "@deepseek-ai/dsh-tools";
-import { apply as mountNativeExecutor } from "@deepseek-ai/dsh-tool-executor-native";
+import { apply as mountNativeExecutor } from "@deepseek-ai/dsh-tool-registry-native";
 import {
     LlmRuntime,
     LlmAdapter,
@@ -47,6 +49,7 @@ export async function loopFixture(root, options = {}) {
     const requests = [];
     const summaries = [];
     const responses = [...(options.responses ?? [])];
+    await ctx.plugin(PersistedSessionDataService).await();
     await ctx.plugin(SessionStore).await();
     await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(AgentRegistry).await();

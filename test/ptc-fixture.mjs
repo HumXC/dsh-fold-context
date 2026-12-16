@@ -1,4 +1,4 @@
-import { PtcExecutor } from "@deepseek-ai/dsh-tool-executor-ptc";
+import { PtcToolRegistry } from "@deepseek-ai/dsh-tool-registry-ptc";
 
 /** Supply the real PTC executor with a deterministic, in-process program runtime. */
 export function installPtcStub(ctx, program, cwd) {
@@ -19,5 +19,7 @@ export function installPtcStub(ctx, program, cwd) {
             return { logs: [], ...(await program(tools, spec)) };
         },
     });
-    return new PtcExecutor(ctx);
+    const registry = new PtcToolRegistry(ctx, { name: "run_code" });
+    registry.mountRoot();
+    return registry;
 }
