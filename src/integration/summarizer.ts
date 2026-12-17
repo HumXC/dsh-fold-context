@@ -9,7 +9,11 @@ import {
     type ReasoningEffortId,
     type ToolSchema,
 } from "@deepseek-ai/dsh-llm";
-import type { SummaryModel, SummaryRoute } from "../domain/summary-models.js";
+import {
+    resolveModelReasoningEffort,
+    type SummaryCandidate,
+    type SummaryRoute,
+} from "../domain/summary-models.js";
 import { DEFAULT_SUMMARY_PROMPT } from "../domain/summary-prompts.js";
 
 export interface SummaryInput {
@@ -50,7 +54,7 @@ export async function requestSummary(
     ctx: Context,
     input: SummaryInput,
     agent: Agent,
-    target: SummaryModel,
+    target: SummaryCandidate,
     maxTokens: number,
     signal?: AbortSignal,
     promptBody?: string,
@@ -58,12 +62,14 @@ export async function requestSummary(
     signal?.throwIfAborted();
     const info = await ctx.llm.resolveModelInfo(target.provider, target.model, signal);
     signal?.throwIfAborted();
-    const reasoningEffort = target.reasoningEffort;
-    if (
-        reasoningEffort !== undefined &&
-        !info.reasoning?.efforts.some((effort) => effort.id === reasoningEffort)
-    )
-        throw new SummaryModelFailure(`unsupported reasoning effort: ${reasoningEffort}`);
+    const resolvedEffort = resolveModelReasoningEffort(
+        target.reasoningEffort,
+        info.reasoning?.efforts,
+        undefined,
+        { allowInherit: false },
+    );
+    if (!resolvedEffort.ok) throw new SummaryModelFailure(resolvedEffort.reason);
+    const reasoningEffort = resolvedEffort.effort;
     const options: GenerateOptions = {
         provider: target.provider,
         model: target.model,

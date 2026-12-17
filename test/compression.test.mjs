@@ -1,11 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fixture } from "./fixture.mjs";
-import { Session } from "@deepseek-ai/dsh-session";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { ledgerProjection } from "../lib/domain/ledger.js";
 import { catalog, planRelease } from "../lib/domain/planner.js";
-import { entryId } from "../lib/domain/protocol.js";
+import { typedId } from "../lib/domain/protocol.js";
 import { commitForcedReleases } from "./release-batch-fixture.mjs";
 
 const longText = (label) => `${label} `.repeat(1500);
@@ -21,9 +20,8 @@ test("v8 queued release settles in a manual checkpoint transaction and remains r
     f.appendUser("Keep the historical task objective in the summary.");
     f.appendUser(longText("CURRENT_TAIL"));
     const id = f.idFor(result);
-    const receipt = (
-        await f.invoke("context_release", { ids: [Number(id)], reason: "Consumed evidence" })
-    ).meta;
+    const receipt = (await f.invoke("context_release", { ids: [id], reason: "Consumed evidence" }))
+        .meta;
     assert.equal(receipt.dshContextCompression.version, 8);
     assert.equal(f.engine.state(f.session).entries[0].status, "queued");
     const surface = [...f.session.surface.nodes];
@@ -57,12 +55,12 @@ test("v8 queued release settles in a manual checkpoint transaction and remains r
         false,
     );
     const settled = await f.invoke("context_release", {
-        ids: [Number(id)],
+        ids: [id],
         reason: "Already consumed",
     });
     assert.deepEqual(settled.value.settled, [id]);
     // Snapshot before application still replays the queued intent without volatile plugin state.
-    const replay = Session.create(f.session.id, savedBeforeRelease, f.session.header);
+    const replay = await f.restoreSession(f.session.id, savedBeforeRelease, f.session.header);
     assert.equal(f.engine.state(replay).entries[0].status, "queued");
 });
 
@@ -75,7 +73,7 @@ test("queued IDs outside an explicit summary range remain live until a covering 
     const firstId = f.idFor(first);
     const outsideId = f.idFor(outside);
     await f.invoke("context_release", {
-        ids: [Number(firstId), Number(outsideId)],
+        ids: [firstId, outsideId],
         reason: "Done",
     });
     const owner = f.engine
@@ -102,7 +100,7 @@ test("invalid ID rejects the complete plan without marking a valid subset", asyn
     t.after(f.close);
     const result = f.toolRound("read", longText("KEEP"));
     const receipt = await f.invoke("context_release", {
-        ids: [Number(f.idFor(result)), 999999],
+        ids: [f.idFor(result), "t999999"],
         reason: "Done",
     });
     assert.equal(receipt.isError, false);
@@ -117,7 +115,7 @@ test("stable IDs survive official summaries and repeated provider call IDs", asy
     f.session.append("turn/start", { turn: 1 });
     const a = f.toolRound("read", longText("A"), "reused-call");
     const b = f.toolRound("grep", longText("B"), "reused-call");
-    await f.invoke("context_release", { ids: [Number(f.idFor(a))], reason: "Done" });
+    await f.invoke("context_release", { ids: [f.idFor(a)], reason: "Done" });
     const owner = f.engine
         .state(f.session)
         .numbering.slots.find((slot) => slot.id === f.idFor(a)).reservationSeq;
@@ -140,7 +138,7 @@ test("official manual summary filters marked bodies, retains pairing and exact o
     f.appendUser(longText("User goal must survive"));
     const result = f.toolRound("read", longText("DISCARD_ME"));
     f.toolRound("grep", longText("KEEP_ME"));
-    await f.invoke("context_release", { ids: [Number(f.idFor(result))], reason: "Consumed" });
+    await f.invoke("context_release", { ids: [f.idFor(result)], reason: "Consumed" });
     f.appendUser("Latest tail");
     const compact = await f.engine.compactNow(f.agent, signal());
     assert.ok(compact);
@@ -223,7 +221,7 @@ test("a failed summary retains settled releases and exact recovery evidence whil
     f.appendUser(longText("GOAL"));
     const result = f.toolRound("read", longText("QUEUED_ON_FAILURE"));
     const id = f.idFor(result);
-    await f.invoke("context_release", { ids: [Number(id)], reason: "Consumed" });
+    await f.invoke("context_release", { ids: [id], reason: "Consumed" });
     await f.invoke("context_compact", { reason: "Checkpoint" });
     f.appendUser("Continue the next milestone after the pending checkpoint. ".repeat(100));
     const before = [...f.session.surface.nodes];
@@ -264,7 +262,7 @@ test("manual summary cancellation preserves queued evidence and exact originals"
     f.appendUser(longText("GOAL"));
     const result = f.toolRound("read", longText("QUEUED_ON_CANCEL"));
     const id = f.idFor(result);
-    await f.invoke("context_release", { ids: [Number(id)], reason: "Consumed" });
+    await f.invoke("context_release", { ids: [id], reason: "Consumed" });
     const before = [...f.session.surface.nodes];
     await assert.rejects(
         f.engine.compactNow(f.agent, controller.signal),
@@ -293,17 +291,17 @@ test("sessions are isolated and status queries are bounded with targeted retriev
     const result = f.toolRound("read", longText("LOCAL"));
     const second = f.toolRound("grep", longText("NEXT"));
     await f.invoke("context_release", {
-        ids: [Number(f.idFor(result)), Number(f.idFor(second))],
+        ids: [f.idFor(result), f.idFor(second)],
         reason: "Consumed evidence",
     });
-    const unrelated = f.sessions.create();
+    const unrelated = await f.createSession();
     assert.deepEqual(f.engine.state(unrelated).entries, []);
     const small = await f.invoke("context_status", { limit: 1 });
     assert.equal(small.value.entries.length, 1);
     assert.equal(small.value.omitted, 1);
     assert.equal(Object.hasOwn(small.value.scheduling.releaseBatch, "pendingReasons"), false);
     assert.ok(small.value.entries[0].pendingReason);
-    const targeted = await f.invoke("context_status", { ids: [Number(f.idFor(result))] });
+    const targeted = await f.invoke("context_status", { ids: [f.idFor(result)] });
     assert.equal(targeted.value.entries[0].id, f.idFor(result));
     assert.equal(Object.hasOwn(targeted.value.scheduling.releaseBatch, "pendingReasons"), false);
     assert.ok(targeted.value.entries[0].pendingReason);
@@ -314,7 +312,7 @@ test("real PTC receipts queue v8 releases without turning sub-dispatches into mo
     let id;
     const f = await fixture({
         ptc: async (tools) => {
-            await tools.context_release({ ids: [Number(id)], reason: "Done" });
+            await tools.context_release({ ids: [id], reason: "Done" });
             return {};
         },
     });
@@ -331,7 +329,7 @@ test("real PTC receipts queue v8 releases without turning sub-dispatches into mo
         .snapshotEvents()
         .filter((event) => event.type === "tool/ptc-dispatch");
     assert.equal(dispatches.length, 1);
-    assert.deepEqual(dispatches[0].data.arguments, { ids: [Number(id)], reason: "Done" });
+    assert.deepEqual(dispatches[0].data.arguments, { ids: [id], reason: "Done" });
     assert.equal(
         f.engine
             .state(f.session)
@@ -362,7 +360,7 @@ test("ledger fold checkpoint is pure JSON and deterministic from the full event 
     const f = await fixture();
     t.after(f.close);
     const result = f.toolRound("read", longText("LOG"));
-    await f.invoke("context_release", { ids: [Number(f.idFor(result))], reason: "Done" });
+    await f.invoke("context_release", { ids: [f.idFor(result)], reason: "Done" });
     await commitForcedReleases(f);
     let state = ledgerProjection.init(f.session.header, 0);
     for (const event of f.session.snapshotEvents()) state = ledgerProjection.apply(state, event);
@@ -371,10 +369,10 @@ test("ledger fold checkpoint is pure JSON and deterministic from the full event 
     assert.equal(ledgerProjection.stateSchema.safeParse(state).success, true);
 });
 
-test("the full plugin registers its tools and admits one plain notice with no runtime ledger", async (t) => {
+test("the full plugin registers its tools and emits no routine notice on ordinary steps", async (t) => {
     const f = await fixture();
     t.after(f.close);
-    const result = f.toolRound("read", longText("DISCOVERABLE"));
+    f.toolRound("read", longText("DISCOVERABLE"));
     const assembly = await f.ctx.systemPrompt.assemble({ scope: f.agent });
     assert.deepEqual(assembly.tools.map((tool) => tool.name).sort(), [
         "context_compact",
@@ -397,15 +395,12 @@ test("the full plugin registers its tools and admits one plain notice with no ru
             turn: 1,
             step: 100,
             signal: signal(),
+            modelSelection: { provider: "test", model: "fixture" },
         },
         async () => ({ kind: "enter", messages: [input] }),
     );
-    assert.equal(decision.messages.length, 2);
+    assert.equal(decision.messages.length, 1);
     assert.equal(decision.messages[0], input);
-    const notice = decision.messages[1];
-    assert.equal(notice.source.kind, "fold-context-allocation");
-    assert.ok(notice.source.allocation.announcedIds.includes(f.idFor(result)));
-    assert.match(notice.content[0].text, /^prev: [1-9]\d*(?: [1-9]\d*)*\nnext: [1-9]\d*/);
 });
 
 test("resume and fork seed boundaries abandon orphan summary locks and allow queued releases", async (t) => {
@@ -413,7 +408,7 @@ test("resume and fork seed boundaries abandon orphan summary locks and allow que
     t.after(f.close);
     const result = f.toolRound("read", longText("RECOVERABLE"));
     const id = f.idFor(result);
-    await f.invoke("context_release", { ids: [Number(id)], reason: "Done" });
+    await f.invoke("context_release", { ids: [id], reason: "Done" });
     await f.invoke("context_compact", { reason: "Checkpoint" });
     f.toolRound("read_unmarked", longText("UNMARKED_RESUME_EVIDENCE"));
     f.session.append("compaction/start", { compactionId: "interrupted", turn: null });
@@ -423,14 +418,19 @@ test("resume and fork seed boundaries abandon orphan summary locks and allow que
         f.session.header,
         { ...f.session.header, id: "fork-session", isSeeded: true, parentSession: f.session.id },
     ]) {
-        const recovered = Session.create(header.id, log, header, header.isSeeded ? log.length : 0);
+        const recovered = await f.restoreSession(
+            header.id,
+            log,
+            header,
+            header.isSeeded ? log.length : 0,
+        );
         const restored = f.engine.state(recovered);
         assert.equal(restored.activeStart, null);
         assert.equal(restored.summaryRequests[0].status, "failed");
         assert.match(restored.summaryRequests[0].error, /interrupted/);
         assert.equal(f.engine.state(recovered).entries[0].status, "queued");
         // Official manual checkpoints require a session owned by the RAM store for flushes.
-        const live = f.sessions.create(`live-${header.id}`, {
+        const live = await f.createSession(`live-${header.id}`, {
             seed: log,
             inheritedEventCount: header.isSeeded ? log.length : 0,
             meta: {
@@ -451,7 +451,7 @@ test("cancellation before a boundary preserves queued intent and never rewrites 
     const f = await fixture();
     t.after(f.close);
     const result = f.toolRound("read", longText("CANCEL"));
-    await f.invoke("context_release", { ids: [Number(f.idFor(result))], reason: "Done" });
+    await f.invoke("context_release", { ids: [f.idFor(result)], reason: "Done" });
     const before = f.session.seq;
     await assert.rejects(f.engine.compactIfNeeded(f.agent, "pressure", AbortSignal.abort()), {
         name: "AbortError",
@@ -464,7 +464,7 @@ test("the committer reports exact placeholder cost even for a tiny original unde
     const f = await fixture();
     t.after(f.close);
     const result = f.toolRound("read", "ok");
-    await f.invoke("context_release", { ids: [Number(f.idFor(result))], reason: "Done" });
+    await f.invoke("context_release", { ids: [f.idFor(result)], reason: "Done" });
     const before = f.session.seq;
     assert.equal(await commitForcedReleases(f), 1);
     assert.ok(f.session.seq > before);
@@ -480,7 +480,7 @@ test("the committer reports exact placeholder cost even for a tiny original unde
 test("large summary coverage stays bounded and exact IDs remain queryable", async (t) => {
     const f = await fixture();
     t.after(f.close);
-    const ids = Array.from({ length: 5000 }, (_, index) => entryId(index + 1));
+    const ids = Array.from({ length: 5000 }, (_, index) => typedId("t", index + 1));
     const excludedIds = ids.slice(1000, 4000);
     const state = { ...f.engine.state(f.session), lastSummary: { seq: 6000, ids, excludedIds } };
     const policy = { catalogLimit: 32 };

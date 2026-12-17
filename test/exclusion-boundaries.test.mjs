@@ -19,7 +19,7 @@ async function compactSurface(f) {
 }
 
 test("ambiguous native call IDs stay paired through modern release intent and summary filtering", async (t) => {
-    const f = await fixture({ scheduling: { releasePreference: 100 } });
+    const f = await fixture({ scheduling: { attentionBalance: 100 } });
     t.after(f.close);
     f.session.append("turn/start", { turn: 1 });
     f.appendUser("Earlier evidence suitable for consolidation. ".repeat(200));
@@ -51,7 +51,7 @@ test("ambiguous native call IDs stay paired through modern release intent and su
                 step: 1,
                 message: createToolResultMessage({
                     callId: block.id,
-                    content: [{ type: "text", text: block.name + " evidence" }],
+                    content: [{ type: "text", text: (block.name + " evidence. ").repeat(20) }],
                     isError: false,
                 }),
             },
@@ -70,7 +70,7 @@ test("ambiguous native call IDs stay paired through modern release intent and su
     assert.equal(
         parsed(
             await f.invoke("context_release", {
-                ids: tools.map((entry) => Number(entry.id)),
+                ids: tools.map((entry) => entry.id),
                 reason: "completed ambiguous tools",
             }),
         ).accepted,
@@ -91,9 +91,9 @@ test("ambiguous native call IDs stay paired through modern release intent and su
         summaryRecords(projected)
             .filter((record) => record.role === "tool")
             .map((record) => record.text),
-        ["read evidence", "grep evidence"],
+        ["read evidence. ".repeat(20), "grep evidence. ".repeat(20)],
     );
-    const status = parsed(await f.invoke("context_status", { ids: [Number(tools[0].id)] }));
+    const status = parsed(await f.invoke("context_status", { ids: [tools[0].id] }));
     assert.equal(status.entries[0].status, "queued");
     assert.equal(status.entries[0].pendingReason, "scheduled_at_boundary");
     await compactSurface(f);
@@ -130,7 +130,7 @@ test("obsolete user release receipt and same-identity replacement cannot create 
     assert.equal(
         parsed(
             await f.invoke("context_release", {
-                ids: [Number(id)],
+                ids: [id],
                 reason: "unsupported user release",
             }),
         ).accepted,
@@ -164,7 +164,7 @@ test("obsolete user release receipt and same-identity replacement cannot create 
             .map(({ type, text }) => ({ type, text })),
         replacement.data.content,
     );
-    const status = parsed(await f.invoke("context_status", { ids: [Number(id)] }));
+    const status = parsed(await f.invoke("context_status", { ids: [id] }));
     assert.equal(status.entries[0].status, "available");
     assert.equal(status.entries[0].pendingReason, null);
     await compactSurface(f);

@@ -15,6 +15,7 @@ import {
 } from "./protocol.js";
 import {
     ALLOCATION_SOURCE,
+    attachmentById,
     foldNumbering,
     initialNumbering,
     numberingSchema,
@@ -22,6 +23,7 @@ import {
     slotById,
     slotBySourceSeq,
 } from "./numbering.js";
+import { applySurfaceOp } from "./surface.js";
 import { selectedExclusions } from "./exclusion.js";
 import { projectionReceipt } from "./summary-projection.js";
 import { readProjectionStamp } from "./summary-policy.js";
@@ -29,13 +31,13 @@ import { RELEASE_TARGET_KEY, RELEASE_REPORT_VERSION } from "./release-report.js"
 import { initialReminderState } from "./reminder.js";
 
 const reminderStateSchema = z.object({
-    backlogSinceStep: z.number().int().nonnegative().nullable(),
-    lastReminderStep: z.number().int().nonnegative().nullable(),
-    lastFingerprint: z.string().max(64).nullable(),
-    ignoredCount: z.number().int().nonnegative(),
-    tokensAtLastReminder: z.number().int().nonnegative(),
+    lastEmittedStep: z.number().int().nonnegative().nullable(),
+    lastEmittedIds: z.array(z.string()),
+    lastEmittedTokens: z.number().int().nonnegative(),
+    lastEmittedPressureBand: z.number().int().nonnegative(),
     lastProgressSeq: z.number().int().nonnegative(),
-    lastSummarySeq: z.number().int().nonnegative().default(0),
+    lastSummarySeq: z.number().int().nonnegative(),
+    ignores: z.number().int().nonnegative(),
 });
 const receiptSchema = z.object({
     version: z.literal(2),
@@ -210,7 +212,7 @@ function withAttachmentEntries(state: LedgerState, startIndex: number): LedgerSt
 }
 export const ledgerProjection: ProjectionDefinition<"contextCompression", LedgerState> = {
     key: "contextCompression",
-    stateVersion: 20,
+    stateVersion: 22,
     stateSchema: ledgerSchema,
     init: () => ({
         entries: [],
@@ -243,12 +245,14 @@ export const ledgerProjection: ProjectionDefinition<"contextCompression", Ledger
             event.data.source.kind === "fold-context-session-summary"
         ) {
             const control = event.data.source.control;
-            if (control.phase === "request") sessionSummaryId = control.plan.checkpointId;
-            else if (
-                (control.phase === "cancelled" || control.phase === "failed") &&
+            if (control?.phase === "request" && typeof control.plan?.checkpointId === "string") {
+                sessionSummaryId = control.plan.checkpointId;
+            } else if (
+                (control?.phase === "cancelled" || control?.phase === "failed") &&
                 control.checkpointId === sessionSummaryId
-            )
+            ) {
                 sessionSummaryId = null;
+            }
         }
         if (event.type === "turn/end") sessionSummaryId = null;
         if (event.type === "step/start") {
@@ -501,16 +505,12 @@ export const ledgerProjection: ProjectionDefinition<"contextCompression", Ledger
             }
             return next;
         }
-        const start = state.surface.indexOf(op.startSeq);
-        const end = state.surface.indexOf(op.endSeq);
-        if (start < 0 || end < start)
-            throw new Error("fold-context: replacement span missing during replay");
-        const removed = state.surface.slice(start, end + 1);
-        const surface = [
-            ...state.surface.slice(0, start),
+        const { surface, removed } = applySurfaceOp(
+            state.surface,
             event.seq,
-            ...state.surface.slice(end + 1),
-        ];
+            op,
+            "fold-context: replacement span missing during replay",
+        );
         const removedSet = new Set(removed);
         const affected = state.entries.filter(
             (entry) => entry.currentSeq !== null && removedSet.has(entry.currentSeq),
@@ -587,9 +587,7 @@ export const ledgerProjection: ProjectionDefinition<"contextCompression", Ledger
             if (confirmedInline && entry.status === "released" && entry.releasedBlockIndex !== null)
                 return { ...entry, currentSeq: event.seq };
             if (!checkpoint && (entry.role === "image" || entry.role === "file")) {
-                const attachment = updatedNumbering.attachments.find(
-                    (item) => item.id === entry.id,
-                );
+                const attachment = attachmentById(updatedNumbering, entry.id);
                 if (attachment?.currentSeq != null)
                     return {
                         ...entry,

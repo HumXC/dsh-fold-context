@@ -12,7 +12,6 @@ import { estimateInlineReleases } from "../lib/integration/inline-release.js";
 import { withSessionCut } from "../lib/integration/session-cut.js";
 import { RELEASE_REPORT_KEY } from "../lib/domain/release-report.js";
 import { planScheduledCompaction } from "../lib/domain/scheduler.js";
-import { normalizePolicyOverrides } from "../lib/domain/settings-catalog.js";
 
 const signal = () => new AbortController().signal;
 
@@ -52,14 +51,14 @@ function appendPrimaryAnswer(f, step, text, usage, extraBlocks = []) {
 test("implicit-caching providers (no cacheWriteTokens) protect the sent turn as warm cache", async (t) => {
     const f = await fixture({
         compaction: { auto: false, targetTokens: 100000, cacheReadRatio: 0.1 },
-        scheduling: { releasePreference: 0 },
+        scheduling: { attentionBalance: 0 },
     });
     t.after(f.close);
     f.session.append("turn/start", { turn: 1 });
     f.appendUser("Objective.");
-    const older = f.toolRound("read_old", "Old evidence. ".repeat(300));
+    const older = f.toolRound("read_old", "Old evidence. ".repeat(100));
     const olderId = f.idFor(older);
-    f.appendUser("Large trailing work sent on request 1. ".repeat(1500));
+    f.appendUser("Large trailing work sent on request 1. ".repeat(3000));
     observePrimaryRequest(f);
     const sentTokens = f.meter.measure(f.session).totalTokens;
     // DeepSeek/OpenAI/Gemini style: cacheReadTokens=0, cacheWriteTokens=undefined, inputTokens=sentTokens.
@@ -68,17 +67,17 @@ test("implicit-caching providers (no cacheWriteTokens) protect the sent turn as 
         outputTokens: 16,
         cacheReadTokens: 0,
     });
-    await f.invoke("context_release", { ids: [Number(olderId)], reason: "Done with old file" });
+    await f.invoke("context_release", { ids: [olderId], reason: "Done with old file" });
     const { releaseBatch } = await f.engine.schedulingStatus(f.agent);
     assert.equal(releaseBatch.decision, "wait");
     assert.equal(releaseBatch.reason, "cache_cost");
-    assert.ok(releaseBatch.evaluated.inputCost.lostCacheHitTokens > sentTokens * 0.5);
+    assert.ok(releaseBatch.evaluated[0].lostCacheHitTokens > sentTokens * 0.5);
 });
 
 test("route visual token pricing is used for image release economics and release report", async (t) => {
     const f = await attachmentFixture(t, {
         compaction: { auto: false, targetTokens: 100000, cacheReadRatio: 0.1 },
-        scheduling: { releasePreference: 50 },
+        scheduling: { attentionBalance: 50 },
     });
     f.llm.imageRequestPricing = () => ({
         priceImages: (images) => images.map(() => ({ visualTokens: 1600, text: "[image]" })),
@@ -96,7 +95,7 @@ test("route visual token pricing is used for image release economics and release
         { type: "image", attachment: ref },
     ]);
     const imageId = attachmentSlots(f)[0].id;
-    await f.invoke("context_release", { ids: [Number(imageId)], reason: "Screenshot analyzed" });
+    await f.invoke("context_release", { ids: [imageId], reason: "Screenshot analyzed" });
     const { estimate, plan } = await withSessionCut(f.ctx, f.session, (cut) => ({
         estimate: estimateInlineReleases(f.ctx, f.session, f.engine.state(f.session), cut),
         plan: f.engine.releasePlan(f.session, cut),
@@ -104,13 +103,10 @@ test("route visual token pricing is used for image release economics and release
     assert.ok(estimate.beforeTokens >= 1600, `expected >=1600, got ${estimate.beforeTokens}`);
     assert.ok(estimate.beforeTokens - estimate.afterTokens >= 1500);
     assert.equal(plan.decision, "execute");
+    assert.ok(plan.savingTokens >= 1500, `expected savingTokens >= 1500, got ${plan.savingTokens}`);
     assert.ok(
-        plan.releaseTokens >= 1500,
-        `expected releaseTokens >= 1500, got ${plan.releaseTokens}`,
-    );
-    assert.ok(
-        plan.rebuildTokens < 200,
-        `placeholder should not inherit visual tokens: ${plan.rebuildTokens}`,
+        plan.lostCacheHitTokens < 200,
+        `placeholder should not inherit visual tokens: ${plan.lostCacheHitTokens}`,
     );
     assert.equal(await f.engine.compactIfNeeded(f.agent, "pressure", signal()), null);
     const prune = f.session
@@ -167,7 +163,7 @@ test("density calibration separates CJK/code underestimation from fixed header o
 
 test("observedGrowth works in the first compaction cycle and ignores control-only steps and compaction transitions", async (t) => {
     const f = await fixture({
-        compaction: { auto: true, targetTokens: 50000 },
+        compaction: { auto: true, targetTokens: 4000 },
     });
     t.after(f.close);
     f.llm.resolveModelInfo = async () => ({ context: { contextWindow: 128000 } });
@@ -178,10 +174,10 @@ test("observedGrowth works in the first compaction cycle and ignores control-onl
     appendPrimaryAnswer(f, 2, "Step 2 complete.", { inputTokens: 6000, outputTokens: 50 });
     f.toolRound("read_b", "File B content. ".repeat(500));
     appendPrimaryAnswer(f, 3, "Step 3 complete.", { inputTokens: 10000, outputTokens: 50 });
-    // Before any compaction, growth should already be observed_growth (~4000/step).
+    // Before any compaction, growth should already be observed (~4000/step).
     const status = await f.engine.schedulingStatus(f.agent);
-    assert.equal(status.plan.confidence, "observed_growth");
-    assert.equal(status.plan.growthTokens, 4000);
+    assert.equal(status.plan.confidence, "observed");
+    assert.equal(f.engine.observedGrowth(f.session), 4000);
 
     // Step 3 -> Step 4 includes real business work (+4000), while Step 4 itself is a
     // control-only call (context_status). Step 4 -> Step 5 (+50 control chatter) must not dilute growth.
@@ -225,14 +221,13 @@ test("observedGrowth works in the first compaction cycle and ignores control-onl
     );
     f.session.append("step/end", { turn: 1, step: 4 });
     appendPrimaryAnswer(f, 5, "Resumed after status.", { inputTokens: 14050, outputTokens: 20 });
-    const afterControl = await f.engine.schedulingStatus(f.agent);
-    assert.equal(afterControl.plan.growthTokens, 4000);
+    assert.equal(f.engine.observedGrowth(f.session), 4000);
 });
 
 test("compactPressure preserves explicit context_compact when release clears safety pressure", async (t) => {
     const f = await fixture({
         compaction: { auto: false, targetTokens: 20000, cacheReadRatio: 1 },
-        scheduling: { releasePreference: 0 },
+        scheduling: { attentionBalance: 0 },
     });
     t.after(f.close);
     f.llm.resolveModelInfo = async () => ({ context: { contextWindow: 30000 } });
@@ -240,7 +235,7 @@ test("compactPressure preserves explicit context_compact when release clears saf
     f.appendUser("Historical evidence to summarize. ".repeat(1200));
     const big = f.toolRound("read_big", "RELEASABLE_BIG_RESULT ".repeat(3000));
     const bigId = f.idFor(big);
-    await f.invoke("context_release", { ids: [Number(bigId)], reason: "Consumed" });
+    await f.invoke("context_release", { ids: [bigId], reason: "Consumed" });
     await f.invoke("context_compact", { reason: "Explicit model checkpoint request" });
     f.appendUser("Current active task. ".repeat(400));
     observePrimaryRequest(f);
@@ -289,7 +284,7 @@ test("safety pressure does not open a doomed transaction when only session-only 
 test("delayed release-control cleanup defers when buried under warm KV cache", async (t) => {
     const f = await fixture({
         compaction: { auto: false, targetTokens: 100000, cacheReadRatio: 0.1 },
-        scheduling: { releasePreference: 0 },
+        scheduling: { attentionBalance: 0 },
     });
     t.after(f.close);
     f.session.append("turn/start", { turn: 1 });
@@ -310,7 +305,7 @@ test("delayed release-control cleanup defers when buried under warm KV cache", a
                         type: "tool-call",
                         id: "rel-1",
                         name: "context_release",
-                        arguments: JSON.stringify({ ids: [Number(id)], reason: "Done" }),
+                        arguments: JSON.stringify({ ids: [id], reason: "Done" }),
                     },
                 ],
             }),
@@ -322,11 +317,11 @@ test("delayed release-control cleanup defers when buried under warm KV cache", a
         step: 5,
         callId: "rel-1",
         name: "context_release",
-        arguments: JSON.stringify({ ids: [Number(id)], reason: "Done" }),
+        arguments: JSON.stringify({ ids: [id], reason: "Done" }),
     });
     const outcome = await f.execute({
         name: "context_release",
-        arguments: { ids: [Number(id)], reason: "Done" },
+        arguments: { ids: [id], reason: "Done" },
         callId: "rel-1",
         agent: f.agent,
         signal: signal(),
@@ -402,7 +397,7 @@ test("releaseReminder suppresses conflicting reminders during session summary pr
         summaryModels: [{ provider: "test", model: "fixture", useSessionAgent: true }],
     });
     f.llm.imageRequestPricing = () => ({
-        priceImages: (images) => images.map(() => ({ visualTokens: 3000, text: "[image]" })),
+        priceImages: (images) => images.map(() => ({ visualTokens: 5000, text: "[image]" })),
     });
     Object.assign(f.agent, { steer() {}, inject() {}, whenIdle() {} });
     f.llm.prepareCall = async (config) => ({
@@ -439,10 +434,10 @@ test("releaseReminder suppresses conflicting reminders during session summary pr
     });
     const reminder = await f.engine.releaseReminder(f.agent, signal());
     const imageId = attachmentSlots(f)[0].id;
-    assert.equal(reminder.decision, "remind");
+    assert.equal(reminder.shouldEmit, true);
     assert.ok(
-        reminder.candidates.some((c) => c.id === imageId && c.tokens >= 2500),
-        `expected user image ${imageId} in reminder candidates: ${JSON.stringify(reminder.candidates)}`,
+        reminder.anchors.some((c) => c.id === imageId && c.tokens >= 4500),
+        `expected user image ${imageId} in reminder anchors: ${JSON.stringify(reminder.anchors)}`,
     );
 
     // Now start session summary preparation: reminder must be suppressed with active_compaction.
@@ -454,7 +449,7 @@ test("releaseReminder suppresses conflicting reminders during session summary pr
     );
     assert.ok(prepared);
     const duringPrep = await f.engine.releaseReminder(f.agent, signal());
-    assert.equal(duringPrep.decision, "wait");
+    assert.equal(duringPrep.shouldEmit, false);
     assert.equal(duringPrep.reason, "active_compaction");
 });
 
@@ -490,15 +485,21 @@ test("SessionSummaryCoordinator.admit uses calibrated engine measurement rather 
 });
 
 test("context_status isolates pinned session policy from concurrent idle session refreshes", async (t) => {
-    const profile = {
-        summaryModels: [{ provider: "test", model: "fixture" }],
-        policy: normalizePolicyOverrides({
-            compaction: { auto: false },
-            summary: { reasoning: "preserve", images: "auto" },
-            reminders: { enabled: true },
-        }),
+    const settings = {
+        defaults: {
+            auto: false,
+            reminders: true,
+            summary: {
+                mode: "other",
+                models: [{ provider: "test", model: "fixture", reasoningEffort: "auto" }],
+                inputReasoning: "preserve",
+                inputImages: "auto",
+            },
+        },
+        models: [],
+        prompts: [],
     };
-    const f = await fixture({ profileSettings: profile, presetPolicy: {} });
+    const f = await fixture({ settings });
     t.after(f.close);
     f.session.append("turn/start", { turn: 1 });
     const start = f.appendUser("Historical evidence. ".repeat(200));
@@ -515,9 +516,9 @@ test("context_status isolates pinned session policy from concurrent idle session
     const pending = f.engine.compactRegion(start.seq, start.seq, f.agent, signal());
     try {
         await entered.promise;
-        profile.policy.summary.reasoning = "omit-from-summary";
-        profile.policy.reminders.enabled = false;
-        const second = f.sessions.create();
+        settings.defaults.summary.inputReasoning = "omit-from-summary";
+        settings.defaults.reminders = false;
+        const second = await f.createSession();
         second.append("request/header", {
             header: { config: { provider: "test", model: "fixture", maxTokens: 1024 } },
             reason: "initial",
@@ -586,30 +587,29 @@ test("empty developer/message records price at zero tokens and failed attempts d
     assert.equal(f.engine.pressureStatus(f.session).effect.status, "awaiting_usage");
 });
 
-test("session execution summary call cost accounts for cache read plus uncached framing and output", () => {
+test("session execution summary lowers EOQ cycle capacity vs uncached independent call", () => {
     const base = {
-        trigger: "model_request",
+        trigger: "backlog",
         totalTokens: 50000,
-        targetTokens: 100000,
-        safetyTokens: 140000,
+        safetyTokens: 200000,
         selectedTokens: 25000,
-        summarySourceTokens: 25000,
         prefixTokens: 5000,
-        filterInputTokens: 52000,
         markedIds: [],
+        cacheState: "cached",
+        auto: true,
         growthTokens: 2000,
     };
     const independent = planScheduledCompaction(
         { ...base, summaryExecution: "independent" },
-        { cacheReadRatio: 0.1 },
+        { cacheReadRatio: 0.1, attentionBalance: 0 },
     );
     const session = planScheduledCompaction(
         { ...base, summaryExecution: "session", summaryFramingTokens: 600 },
-        { cacheReadRatio: 0.1 },
+        { cacheReadRatio: 0.1, attentionBalance: 0 },
     );
-    assert.ok(session.summaryCallCost > 0);
+    assert.ok(session.optimalCapacity > 0);
     assert.ok(
-        session.summaryCallCost < independent.summaryCallCost,
-        "session execution reuses warm KV cache so its call cost is lower than uncached independent call",
+        session.optimalCapacity < independent.optimalCapacity,
+        "session execution reuses warm KV cache so its fixed summary cost and EOQ capacity are lower",
     );
 });

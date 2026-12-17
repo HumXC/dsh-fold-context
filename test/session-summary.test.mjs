@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { interruptedTurnClosers } from "@deepseek-ai/dsh-session";
 import { assertTestRoot, call, loopFixture } from "./loop-fixture.mjs";
+import { forkLiveSession } from "./fixture.mjs";
 import {
     SESSION_SUMMARY_SOURCE,
     SUBMIT_SUMMARY_TOOL,
@@ -851,7 +852,7 @@ for (const variant of [
             const controls = await f.ctx.sessionProjections.register(
                 sessionSummaryControlsProjection,
             );
-            const fork = f.ctx.sessions.fork(handle.agent.session);
+            const fork = await forkLiveSession(f.ctx, handle.agent.session);
             await f.ctx.sessions.flush(fork);
             assert.deepEqual(fork.deriveMessages(), handle.agent.session.deriveMessages());
             assert.deepEqual(controls.stateOf(fork), controls.stateOf(handle.agent.session));

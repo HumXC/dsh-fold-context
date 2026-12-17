@@ -100,9 +100,15 @@ export function registerSessionSummaryCleanup(
                 changed = true;
             };
             // Removing notices first can expose a safely paired control-only group.
+            // Clean every settled notice (committed, cancelled, or failed); only protect an active pending checkpoint.
+            const activePendingId =
+                summary.active !== null &&
+                (summary.active.phase === "requested" || summary.active.phase === "submitted")
+                    ? summary.active.plan.checkpointId
+                    : null;
             for (const notice of [...controls.notices].reverse()) {
                 if (
-                    committed.has(notice.checkpointId) &&
+                    notice.checkpointId !== activePendingId &&
                     session.surface.nodes.includes(SessionSeq(notice.seq))
                 )
                     prune([notice.seq]);

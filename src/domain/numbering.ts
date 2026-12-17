@@ -2,40 +2,21 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { ContextFormed, Message, UserMessage } from "@deepseek-ai/dsh-llm";
 import type { SessionEvent } from "@deepseek-ai/dsh-session";
-import { entryId, ID_PATTERN, CONTROL_TOOLS, appendOne } from "./protocol.js";
+import { typedId, ID_PATTERN, CONTROL_TOOLS, appendOne, type ContextIdPrefix } from "./protocol.js";
 import { characterCount } from "./summary-policy.js";
 import {
     attachmentBlockSchema,
     attachmentSlotSchema,
     isAttachmentBlock,
 } from "./attachment-numbering.js";
-import { unannouncedMessages, attachmentOrdinal } from "./message-labels.js";
 
 export const ALLOCATION_SOURCE = "fold-context-allocation";
 const idSchema = z.string().regex(ID_PATTERN);
-export const allocationSchema = z.object({
-    version: z.literal(1),
-    turn: z.number().int().positive(),
-    step: z.number().int().positive(),
-    inputs: z.array(z.object({ messageId: z.string(), id: idSchema })),
-    announcedIds: z.array(idSchema),
-    assistantId: idSchema,
-    attachments: z.array(
-        z.object({
-            id: idSchema,
-            ownerId: idSchema,
-            blockIndex: z.number().int().nonnegative(),
-            ordinal: z.number().int().positive(),
-        }),
-    ),
-});
-export type AllocationPlan = z.infer<typeof allocationSchema>;
 export interface AllocationNoticeExtras {}
 declare module "@deepseek-ai/dsh-llm" {
     interface MessageSourceMap {
         "fold-context-allocation": {
             kind: typeof ALLOCATION_SOURCE;
-            allocation: AllocationPlan;
         } & ContextFormed &
             AllocationNoticeExtras;
     }
@@ -67,6 +48,10 @@ const slotSchema = z.object({
 });
 export const numberingSchema = z.object({
     nextNumber: z.number().int().positive().safe(),
+    nextToolNumber: z.number().int().positive().safe(),
+    nextAttachmentNumber: z.number().int().positive().safe(),
+    nextUserNumber: z.number().int().positive().safe(),
+    nextAssistantNumber: z.number().int().positive().safe(),
     slots: z.array(slotSchema),
     attachments: z.array(attachmentSlotSchema),
 });
@@ -74,9 +59,18 @@ export type NumberingState = z.infer<typeof numberingSchema>;
 export type NumberSlot = z.infer<typeof slotSchema>;
 export const initialNumbering = (): NumberingState => ({
     nextNumber: 1,
+    nextToolNumber: 1,
+    nextAttachmentNumber: 1,
+    nextUserNumber: 1,
+    nextAssistantNumber: 1,
     slots: [],
     attachments: [],
 });
+function rolePrefix(role: NumberSlot["role"]): ContextIdPrefix {
+    if (role === "tool") return "t";
+    if (role === "user") return "u";
+    return "m";
+}
 export function isNumberedInput(message: UserMessage): boolean {
     return ![
         ALLOCATION_SOURCE,
@@ -152,6 +146,14 @@ export function slotBySourceSeq(state: NumberingState, seq: number): NumberSlot 
     return idx === undefined ? undefined : state.slots[idx];
 }
 
+export function attachmentById(
+    state: NumberingState,
+    id: string,
+): NumberingState["attachments"][number] | undefined {
+    const idx = getNumberingIndex(state).attachmentIndexById.get(id);
+    return idx === undefined ? undefined : state.attachments[idx];
+}
+
 function shapeOf(message: Message): NumberSlot["summaryShape"] {
     return message.content.map((block) => ({
         type: block.type,
@@ -175,6 +177,7 @@ function bindAttachmentsForSlot(
         }
     }
     if (!hasAttachment) return state;
+    let nextAttachmentNumber = state.nextAttachmentNumber;
     let nextNumber = state.nextNumber;
     let existingBlocks: Set<number> | null = null;
     if (state.attachments.length > 0) {
@@ -190,8 +193,10 @@ function bindAttachmentsForSlot(
     for (let blockIndex = 0; blockIndex < owner.summaryShape.length; blockIndex++) {
         const shape = owner.summaryShape[blockIndex]!;
         if (shape.attachment === null || existingBlocks?.has(blockIndex)) continue;
-        const id = entryId(nextNumber++);
-        if (!Number.isSafeInteger(nextNumber)) throw new Error("fold-context: numbering exhausted");
+        const id = typedId("a", nextAttachmentNumber++);
+        nextNumber += 1;
+        if (!Number.isSafeInteger(nextAttachmentNumber) || !Number.isSafeInteger(nextNumber))
+            throw new Error("fold-context: numbering exhausted");
         if (added === null) added = [];
         added.push({
             id,
@@ -204,7 +209,7 @@ function bindAttachmentsForSlot(
             currentBlockIndex: blockIndex,
             status: "bound" as const,
             block: shape.attachment,
-            declared: false,
+            declared: true,
         });
     }
     if (added === null) return state;
@@ -213,7 +218,7 @@ function bindAttachmentsForSlot(
     for (let i = 0; i < len; i++) attachments[i] = state.attachments[i]!;
     for (let i = 0; i < added.length; i++) attachments[len + i] = added[i]!;
     const base = len;
-    const next: NumberingState = { ...state, nextNumber, attachments };
+    const next: NumberingState = { ...state, nextNumber, nextAttachmentNumber, attachments };
     if (index !== undefined && index.owner === state) {
         transferNumberingIndex(state, next, index);
         for (let i = 0; i < added.length; i++) {
@@ -221,48 +226,6 @@ function bindAttachmentsForSlot(
         }
     }
     return next;
-}
-/** Preview consumes nothing; the independent committed notice reserves the assistant. */
-export function planAllocation(
-    state: NumberingState,
-    messages: readonly UserMessage[],
-    turn: number,
-    step: number,
-): AllocationPlan {
-    let number = state.nextNumber;
-    const inputs: AllocationPlan["inputs"] = [];
-    const attachments = state.attachments
-        .filter((item) => !item.declared && item.currentSeq !== null)
-        .map((item) => ({
-            id: item.id,
-            ownerId: item.ownerId,
-            blockIndex: item.currentBlockIndex!,
-            ordinal: attachmentOrdinal(state, item.ownerId, item.currentBlockIndex!),
-        }));
-    for (const message of messages.filter(isNumberedInput)) {
-        const id = entryId(number++);
-        inputs.push({ messageId: message.id, id });
-        message.content.forEach((block, blockIndex) => {
-            if (isAttachmentBlock(block))
-                attachments.push({
-                    id: entryId(number++),
-                    ownerId: id,
-                    blockIndex,
-                    ordinal: message.content.slice(0, blockIndex + 1).filter(isAttachmentBlock)
-                        .length,
-                });
-        });
-    }
-    const previous = unannouncedMessages(state);
-    return {
-        version: 1,
-        turn,
-        step,
-        inputs,
-        attachments,
-        announcedIds: [...previous, ...inputs.map((item) => item.id)],
-        assistantId: entryId(number),
-    };
 }
 const imageOffloadSchema = z.object({
     targets: z.array(
@@ -279,7 +242,7 @@ function makeReservedSlot(
         Partial<Pick<NumberSlot, "callId" | "tool" | "declared" | "replayProtected" | "callSeq">>,
 ): NumberSlot {
     return {
-        id: entryId(number),
+        id: typedId(rolePrefix(values.role), number),
         status: "reserved",
         reservationSeq: event.seq,
         sourceSeq: null,
@@ -298,6 +261,7 @@ function bind(slot: NumberSlot, event: SessionEvent, message: Message): NumberSl
     return {
         ...slot,
         status: "bound",
+        declared: true,
         sourceSeq: event.seq,
         currentSeq: event.seq,
         messageId: message.id,
@@ -372,80 +336,12 @@ export function foldNumbering(state: NumberingState, event: SessionEvent): Numbe
             (slot) => slot.turn === event.data.turn && slot.step === event.data.step,
         );
     if (event.surfaceOp === "append" && event.type === "user/message") {
-        if (event.data.source.kind === ALLOCATION_SOURCE) {
-            const plan = allocationSchema.parse(event.data.source.allocation);
-            const idx = getNumberingIndex(state);
-            for (let i = 0; i < plan.inputs.length; i++) {
-                const input = plan.inputs[i]!;
-                const slotIndex = idx.slotIndexById.get(input.id);
-                const slot = slotIndex === undefined ? undefined : state.slots[slotIndex];
-                if (
-                    slot === undefined ||
-                    slot.messageId !== input.messageId ||
-                    slot.role !== "user"
-                )
-                    throw new Error("fold-context: allocation does not match admitted inputs");
-            }
-            if (plan.assistantId !== entryId(state.nextNumber))
-                throw new Error("fold-context: allocation does not match admitted content");
-            for (let i = 0; i < plan.attachments.length; i++) {
-                const item = plan.attachments[i]!;
-                const attIndex = idx.attachmentIndexById.get(item.id);
-                const actual = attIndex === undefined ? undefined : state.attachments[attIndex];
-                if (
-                    actual === undefined ||
-                    actual.ownerId !== item.ownerId ||
-                    actual.currentBlockIndex !== item.blockIndex
-                )
-                    throw new Error("fold-context: allocation does not match admitted content");
-            }
-            if (!Number.isSafeInteger(state.nextNumber + 1))
-                throw new Error("fold-context: numbering exhausted");
-            const reserved = makeReservedSlot(state.nextNumber, event, {
-                role: "assistant",
-                turn: plan.turn,
-                step: plan.step,
-                declared: true,
-            });
-            const newSlotIndex = state.slots.length;
-            const slots = appendOne(state.slots, reserved);
-            for (let i = 0; i < plan.announcedIds.length; i++) {
-                const slotIndex = idx.slotIndexById.get(plan.announcedIds[i]!);
-                if (slotIndex !== undefined) {
-                    const slot = slots[slotIndex]!;
-                    if (!slot.declared) slots[slotIndex] = { ...slot, declared: true };
-                }
-            }
-            let attachments = state.attachments;
-            if (plan.attachments.length > 0) {
-                let copied = false;
-                for (let i = 0; i < plan.attachments.length; i++) {
-                    const attIndex = idx.attachmentIndexById.get(plan.attachments[i]!.id);
-                    if (attIndex !== undefined && !attachments[attIndex]!.declared) {
-                        if (!copied) {
-                            attachments = attachments.slice();
-                            copied = true;
-                        }
-                        attachments[attIndex] = { ...attachments[attIndex]!, declared: true };
-                    }
-                }
-            }
-            const next: NumberingState = {
-                nextNumber: state.nextNumber + 1,
-                slots,
-                attachments,
-            };
-            transferNumberingIndex(state, next, idx);
-            idx.slotIndexById.set(reserved.id, newSlotIndex);
-            idx.reservedSlots.add(newSlotIndex);
-            return next;
-        }
         if (!isNumberedInput(event.data)) return state;
         if (!Number.isSafeInteger(state.nextNumber + 1))
             throw new Error("fold-context: numbering exhausted");
         const idx = getNumberingIndex(state);
         const bound = bind(
-            makeReservedSlot(state.nextNumber, event, { role: "user", turn: 0, step: 0 }),
+            makeReservedSlot(state.nextUserNumber, event, { role: "user", turn: 0, step: 0 }),
             event,
             event.data,
         );
@@ -454,6 +350,7 @@ export function foldNumbering(state: NumberingState, event: SessionEvent): Numbe
         const next: NumberingState = {
             ...state,
             nextNumber: state.nextNumber + 1,
+            nextUserNumber: state.nextUserNumber + 1,
             slots,
         };
         transferNumberingIndex(state, next, idx);
@@ -464,46 +361,35 @@ export function foldNumbering(state: NumberingState, event: SessionEvent): Numbe
     if (event.surfaceOp === "append" && event.type === "assistant/message") {
         const { turn, step, message } = event.data;
         const idx = getNumberingIndex(state);
-        let slotIndex = -1;
-        for (const candidateIndex of idx.reservedSlots) {
-            const slot = state.slots[candidateIndex]!;
-            if (slot.role === "assistant" && slot.turn === turn && slot.step === step) {
-                if (candidateIndex > slotIndex) slotIndex = candidateIndex;
-            }
-        }
         let toolCallCount = 0;
         for (let i = 0; i < message.content.length; i++) {
             if (message.content[i]!.type === "tool-call") toolCallCount++;
         }
-        const neededNumbers = (slotIndex < 0 ? 1 : 0) + toolCallCount;
-        if (neededNumbers > 0 && !Number.isSafeInteger(state.nextNumber + neededNumbers))
+        const neededNumbers = 1 + toolCallCount;
+        if (!Number.isSafeInteger(state.nextNumber + neededNumbers))
             throw new Error("fold-context: numbering exhausted");
         let nextNumber = state.nextNumber;
+        let nextAssistantNumber = state.nextAssistantNumber;
+        let nextToolNumber = state.nextToolNumber;
         const prevLen = state.slots.length;
         const slots = new Array<NumberSlot>(prevLen + neededNumbers);
         for (let i = 0; i < prevLen; i++) slots[i] = state.slots[i]!;
         let writeIndex = prevLen;
-        const wasReserved = slotIndex >= 0;
-        let bound: NumberSlot;
-        if (slotIndex < 0) {
-            bound = bind(
-                makeReservedSlot(nextNumber++, event, { role: "assistant", turn, step }),
-                event,
-                message,
-            );
-            slotIndex = writeIndex++;
-            slots[slotIndex] = bound;
-        } else {
-            bound = bind(slots[slotIndex]!, event, message);
-            slots[slotIndex] = bound;
-        }
+        const bound = bind(
+            makeReservedSlot(nextAssistantNumber++, event, { role: "assistant", turn, step }),
+            event,
+            message,
+        );
+        nextNumber += 1;
+        const slotIndex = writeIndex++;
+        slots[slotIndex] = bound;
         const addedToolIndices: number[] = [];
         if (toolCallCount > 0) {
             const replayProtected = message.source.replayState !== undefined;
             for (let i = 0; i < message.content.length; i++) {
                 const block = message.content[i]!;
                 if (block.type === "tool-call") {
-                    const toolSlot = makeReservedSlot(nextNumber++, event, {
+                    const toolSlot = makeReservedSlot(nextToolNumber++, event, {
                         role: "tool",
                         turn,
                         step,
@@ -511,16 +397,22 @@ export function foldNumbering(state: NumberingState, event: SessionEvent): Numbe
                         tool: block.name,
                         replayProtected,
                     });
+                    nextNumber += 1;
                     const toolIdx = writeIndex++;
                     slots[toolIdx] = toolSlot;
                     addedToolIndices.push(toolIdx);
                 }
             }
         }
-        const next: NumberingState = { ...state, nextNumber, slots };
+        const next: NumberingState = {
+            ...state,
+            nextNumber,
+            nextAssistantNumber,
+            nextToolNumber,
+            slots,
+        };
         transferNumberingIndex(state, next, idx);
-        if (wasReserved) idx.reservedSlots.delete(slotIndex);
-        else idx.slotIndexById.set(bound.id, slotIndex);
+        idx.slotIndexById.set(bound.id, slotIndex);
         idx.slotIndexBySourceSeq.set(event.seq, slotIndex);
         for (let i = 0; i < addedToolIndices.length; i++) {
             const toolIdx = addedToolIndices[i]!;
@@ -549,10 +441,11 @@ export function foldNumbering(state: NumberingState, event: SessionEvent): Numbe
             throw new Error("fold-context: numbering exhausted");
         let slots: NumberSlot[];
         let nextNumber = state.nextNumber;
+        let nextToolNumber = state.nextToolNumber;
         let created = false;
         if (slotIndex < 0) {
             created = true;
-            const slot = makeReservedSlot(nextNumber++, event, {
+            const slot = makeReservedSlot(nextToolNumber++, event, {
                 role: "tool",
                 turn,
                 step,
@@ -560,13 +453,14 @@ export function foldNumbering(state: NumberingState, event: SessionEvent): Numbe
                 tool: name,
                 callSeq: event.seq,
             });
+            nextNumber += 1;
             slotIndex = state.slots.length;
             slots = appendOne(state.slots, slot);
         } else {
             slots = state.slots.slice();
             slots[slotIndex] = { ...slots[slotIndex]!, callSeq: event.seq };
         }
-        const next: NumberingState = { ...state, nextNumber, slots };
+        const next: NumberingState = { ...state, nextNumber, nextToolNumber, slots };
         transferNumberingIndex(state, next, idx);
         if (created) {
             idx.slotIndexById.set(slots[slotIndex]!.id, slotIndex);

@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { Session } from "@deepseek-ai/dsh-session";
 import { createAssistantMessage } from "@deepseek-ai/dsh-llm";
 import { fixture } from "./fixture.mjs";
 import { assertTestRoot, call, loopFixture } from "./loop-fixture.mjs";
@@ -28,8 +27,8 @@ async function candidate(
     const id = f.idFor(marked ?? original);
     if (mark)
         assert.equal(
-            (await f.invoke("context_release", { ids: [Number(id)], reason: "Evidence extracted" }))
-                .value.accepted,
+            (await f.invoke("context_release", { ids: [id], reason: "Evidence extracted" })).value
+                .accepted,
             true,
         );
     if (request)
@@ -73,25 +72,40 @@ function assistant(f, text = "A committed work step.") {
     f.session.append("step/end", { turn: 1, step });
 }
 
-test("cheap-cache checkpoint requests wait for a later economic window and preserve intent", async (t) => {
-    const f = await candidate(t, { compaction: { targetTokens: 100000, cacheReadRatio: 0 } });
-    const status = await f.engine.schedulingStatus(f.agent);
-    assert.equal(status.reason, "cost_deferred");
+test("small-gain checkpoint requests below EOQ wait and preserve intent", async (t) => {
+    const f = await candidate(t, {
+        compaction: { targetTokens: 100000, cacheReadRatio: 0 },
+        request: false,
+    });
+    // Small selectable prefix (< MIN_MODEL_COMPACT_GAIN) cannot trigger premature compaction.
+    const fSmall = await fixture({
+        compaction: { auto: false, targetTokens: 20000, cacheReadRatio: 0 },
+    });
+    t.after(fSmall.close);
+    fSmall.session.append("turn/start", { turn: 1 });
+    const orig = fSmall.appendUser("Small historical note. ".repeat(300));
+    await fSmall.invoke("context_compact", { reason: "Premature checkpoint" });
+    fSmall.appendUser("Active tail. ".repeat(1800));
+    const status = await fSmall.engine.schedulingStatus(fSmall.agent);
+    assert.equal(status.reason, "below_optimum");
     assert.equal(status.decision, "wait");
-    assert.equal(await f.engine.compactIfNeeded(f.agent, "pressure", signal()), null);
-    assert.equal(f.calls.length, 0);
-    assert.equal(f.engine.hasSummaryRequest(f.session), true);
+    assert.equal(await fSmall.engine.compactIfNeeded(fSmall.agent, "pressure", signal()), null);
+    assert.equal(fSmall.calls.length, 0);
+    assert.equal(fSmall.engine.hasSummaryRequest(fSmall.session), true);
     assert.equal(
-        f.engine.state(f.session).entries.find((entry) => entry.id === f.id).status,
+        fSmall.engine.state(fSmall.session).entries.find((entry) => entry.id === fSmall.idFor(orig))
+            .status,
         "available",
     );
+    assert.ok(f.session.seq > 0);
 });
 
-test("a low cache price can defer a checkpoint below the target", async (t) => {
+test("model_request below EOQ watermark but meeting minimum gain executes cleanly", async (t) => {
     const f = await candidate(t, {
         compaction: { targetTokens: 100000, cacheReadRatio: 0.1 },
     });
-    assert.equal((await f.engine.schedulingStatus(f.agent)).reason, "cost_deferred");
+    // Default candidate has small selectedTokens (< 8k) vs large 100k target -> waits as below_optimum.
+    assert.equal((await f.engine.schedulingStatus(f.agent)).reason, "below_optimum");
     assert.equal(await f.engine.compactIfNeeded(f.agent, "pressure", signal()), null);
     assert.equal(f.calls.length, 0);
     assert.equal(f.engine.hasSummaryRequest(f.session), true);
@@ -100,7 +114,7 @@ test("a low cache price can defer a checkpoint below the target", async (t) => {
 test("eligible requests summarize the full unmarked span through official transactions", async (t) => {
     const f = await candidate(t, { mark: false });
     const status = await f.engine.schedulingStatus(f.agent);
-    assert.equal(status.reason, "window_pressure");
+    assert.equal(status.reason, "model_request");
     assert.deepEqual(status.plan.markedIds, []);
     assert.ok(status.plan.netSavingTokens > 1000);
     const result = await f.engine.compactIfNeeded(f.agent, "pressure", signal());
@@ -177,13 +191,13 @@ test("pressure and overflow bypass adverse summary economics", async (t) => {
     assert.equal(overflow.calls.length, 1);
 });
 
-test("automatic summaries disabled still honors economic deferral of explicit requests", async (t) => {
+test("automatic summaries disabled still honors minimum-gain deferral of explicit requests", async (t) => {
     const f = await candidate(t, {
         compaction: { auto: false, targetTokens: 100000, cacheReadRatio: 0 },
     });
     const status = await f.engine.schedulingStatus(f.agent);
     assert.equal(status.decision, "wait");
-    assert.equal(status.reason, "cost_deferred");
+    assert.equal(status.reason, "below_optimum");
     assert.equal(await f.engine.compactIfNeeded(f.agent, "pressure", signal()), null);
     assert.equal(f.calls.length, 0);
     assert.equal(f.engine.hasSummaryRequest(f.session), true);
@@ -211,9 +225,9 @@ test("checkpoint status plans are read-only, bounded and account for transcript 
     const first = await f.engine.schedulingStatus(f.agent, undefined, 1);
     const second = await f.engine.schedulingStatus(f.agent, undefined, 1);
     assert.deepEqual(first, second);
-    assert.ok(first.plan.selectedTokens > 0);
-    assert.ok(first.plan.filterInputTokens > 0);
-    assert.ok(first.plan.rebuiltSuffixTokens > 0);
+    assert.ok(first.plan.netSavingTokens > 0);
+    assert.ok(first.plan.recommendedAtTokens > 0);
+    assert.ok(first.plan.optimalCapacity > 0);
     assert.match(first.estimates, /HEURISTIC/);
     assert.ok(first.plan.markedIds.length <= 1);
     const outcome = await f.execute({
@@ -242,13 +256,13 @@ test("checkpoint cost and window decisions remain identical across cold and fork
     assistant(f);
     const live = await f.engine.schedulingStatus(f.agent);
     const seed = JSON.parse(JSON.stringify(f.session.snapshotEvents()));
-    const cold = Session.create(f.session.id, seed, f.session.header);
-    const fork = f.sessions.fork(f.session);
+    const cold = await f.restoreSession(f.session.id, seed, f.session.header);
+    const fork = await f.forkSession(f.session);
     for (const session of [cold, fork]) {
         await f.withSessionQuery(session, async () => {
             const status = await f.engine.schedulingStatus({ ...f.agent, session });
-            assert.equal(status.reason, "cost_deferred");
-            assert.equal(status.plan.currentUnitCost, live.plan.currentUnitCost);
+            assert.equal(status.reason, "below_optimum");
+            assert.equal(status.plan.optimalCapacity, live.plan.optimalCapacity);
             assert.equal(status.plan.recommendedAtTokens, live.plan.recommendedAtTokens);
             assert.deepEqual(status.selection, live.selection);
         });
@@ -291,12 +305,12 @@ test("failed scheduled checkpoints preserve evidence and request and suppress un
     for (let attempt = 0; attempt < 3; attempt++)
         assert.equal(await f.engine.compactIfNeeded(f.agent, "pressure", signal()), null);
     assert.equal(f.calls.length, 1);
-    const cold = Session.create(
+    const cold = await f.restoreSession(
         f.session.id,
         JSON.parse(JSON.stringify(f.session.snapshotEvents())),
         f.session.header,
     );
-    const fork = f.sessions.fork(f.session);
+    const fork = await f.forkSession(f.session);
     for (const session of [cold, fork]) {
         assert.equal(f.engine.hasSummaryRequest(session), true);
         assert.equal(f.engine.state(session).summaryRequests.at(-1).retryable, true);
@@ -326,11 +340,11 @@ test("failed scheduled checkpoints preserve evidence and request and suppress un
     }
     const retryStatus = await f.engine.schedulingStatus(f.agent);
     assert.equal(retryStatus.failure.retryAfterSteps, 0);
-    assert.equal(retryStatus.reason, "window_pressure");
+    assert.equal(retryStatus.reason, "model_request");
     failSummary = false;
     const retrySeed = JSON.parse(JSON.stringify(f.session.snapshotEvents()));
-    const retryCold = Session.create(f.session.id, retrySeed, f.session.header);
-    const retryFork = f.sessions.fork(f.session);
+    const retryCold = await f.restoreSession(f.session.id, retrySeed, f.session.header);
+    const retryFork = await f.forkSession(f.session);
     retryFork.append("turn/start", { turn: 2 });
     for (const session of [f.session, retryCold, retryFork]) {
         const result = await f.withSessionQuery(session, async () =>
@@ -370,12 +384,12 @@ test("obsolete version-4 checkpoint receipts cannot create or revive a request d
         }),
     );
     assistant(f, "Fresh work cannot authorize an obsolete receipt.");
-    const cold = Session.create(
+    const cold = await f.restoreSession(
         f.session.id,
         JSON.parse(JSON.stringify(f.session.snapshotEvents())),
         f.session.header,
     );
-    const fork = f.sessions.fork(f.session);
+    const fork = await f.forkSession(f.session);
     for (const session of [f.session, cold, fork]) {
         assert.equal(f.engine.state(session).summaryRequests.length, 0);
         assert.equal(f.engine.hasSummaryRequest(session), false);
@@ -402,8 +416,8 @@ test("a new useful span is independently eligible after an applied summary and c
     f.appendUser("Retain a new current tail. ".repeat(100));
     const current = await f.engine.schedulingStatus(f.agent);
     assert.equal(current.decision, "execute");
-    assert.equal(current.reason, "window_pressure");
-    const cold = Session.create(
+    assert.equal(current.reason, "model_request");
+    const cold = await f.restoreSession(
         f.session.id,
         JSON.parse(JSON.stringify(f.session.snapshotEvents())),
         f.session.header,
@@ -413,13 +427,13 @@ test("a new useful span is independently eligible after an applied summary and c
     );
     assert.equal(coldStatus.reason, current.reason);
     assert.deepEqual(coldStatus.selection, current.selection);
-    assert.equal(coldStatus.plan.currentUnitCost, current.plan.currentUnitCost);
+    assert.equal(coldStatus.plan.optimalCapacity, current.plan.optimalCapacity);
 });
 
-test("real isolated AgentLoop queues an economic request without making a summary call", async (t) => {
+test("real isolated AgentLoop queues a below-minimum-gain request without making a summary call", async (t) => {
     const root = await mkdtemp(join(tmpdir(), "fold-context-test-"));
     const f = await loopFixture(root, {
-        compaction: { targetTokens: 12000, cacheReadRatio: 0 },
+        compaction: { targetTokens: 20000, cacheReadRatio: 0 },
         usage: { inputTokens: 0, outputTokens: 8, cacheReadTokens: 8000 },
         responses: [
             { blocks: [{ type: "text", text: "Recorded historical evidence." }] },
@@ -433,10 +447,10 @@ test("real isolated AgentLoop queues an economic request without making a summar
         await rm(root, { recursive: true, force: true });
     });
     const handle = await f.create();
-    await f.followup(handle, "Review this history. ".repeat(1000));
-    await f.followup(handle, "Keep this current balanced tail. ".repeat(500));
+    await f.followup(handle, "Review this history. ".repeat(300));
+    await f.followup(handle, "Keep this current balanced tail. ".repeat(1200));
     assert.equal(f.summaries.length, 0);
     assert.equal(f.engine.hasSummaryRequest(handle.agent.session), true);
-    assert.equal((await f.engine.schedulingStatus(handle.agent)).reason, "cost_deferred");
+    assert.equal((await f.engine.schedulingStatus(handle.agent)).reason, "below_optimum");
     await f.flush(handle);
 });

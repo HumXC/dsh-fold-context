@@ -66,6 +66,7 @@ export async function admit(f, content, step = 1) {
             turn: 1,
             step,
             signal: new AbortController().signal,
+            modelSelection: { provider: "test", model: "fixture" },
         },
         async () => ({ kind: "enter", messages: [input] }),
     );

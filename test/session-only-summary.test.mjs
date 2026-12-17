@@ -3,63 +3,35 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Config } from "../lib/backend.js";
-import { resolveSummaryModels, summaryCandidates } from "../lib/domain/summary-models.js";
 import { fixture } from "./fixture.mjs";
 import { assertTestRoot, call, loopFixture } from "./loop-fixture.mjs";
 
 const signal = () => new AbortController().signal;
-const route = { provider: "test", model: "fixture" };
-const only = { ...route, onlyWhenSessionMatches: true };
 const failureText = (error) => `${error.message} ${error.cause ? failureText(error.cause) : ""}`;
 
-test("session-only configuration defaults and mutual exclusion agree across schemas", () => {
-    for (const parse of [
-        (row) => resolveSummaryModels([row])[0],
-        (row) => Config({ summaryModels: [row] }).summaryModels.get()[0],
-    ]) {
-        const strict = parse(only);
-        assert.equal(strict.onlyWhenSessionMatches, true);
-        assert.equal(strict.preferWhenSessionMatches, false);
-        assert.equal(strict.useSessionAgent, false);
-        assert.equal(parse(route).onlyWhenSessionMatches, false);
-        assert.equal(parse(route).preferWhenSessionMatches, true);
-        assert.throws(
-            () => parse({ ...only, preferWhenSessionMatches: true }),
-            /mutually exclusive/,
-        );
-        assert.throws(() => parse({ ...only, useSessionAgent: true }), /mutually exclusive/);
-    }
-});
-
-test("session-only candidates require both provider and model and never restore an empty filtered list", () => {
-    const models = resolveSummaryModels([
-        { provider: "test", model: "fallback" },
-        only,
-        { ...only, provider: "another" },
-    ]);
-    assert.deepEqual(
-        summaryCandidates(models, route).map((row) => row.model),
-        ["fixture", "fallback"],
-    );
-    assert.equal(
-        summaryCandidates(resolveSummaryModels([only]), { ...route, model: "other" }).length,
-        0,
-    );
-    assert.equal(
-        summaryCandidates(resolveSummaryModels([only]), { ...route, provider: "other" }).length,
-        0,
-    );
-    assert.equal(summaryCandidates([], route).length, 1);
-});
-
-async function world(t, { matches = true, fallback = false, admission = "missing-driver" } = {}) {
+async function world(t, { fallback = "none", admission = "missing-driver" } = {}) {
     const f = await fixture({
-        compaction: { auto: false, targetTokens: 100000 },
-        summaryModels: [
-            { ...only, model: matches ? "fixture" : "another" },
-            ...(fallback ? [{ provider: "test", model: "fallback" }] : []),
-        ],
+        settings: {
+            defaults: {
+                auto: false,
+                targetTokens: 100000,
+                summaryMaxTokens: 1024,
+                summary: {
+                    mode: "session",
+                    reasoningEffort: "low",
+                    fallback,
+                    ...(fallback === "models"
+                        ? {
+                              models: [
+                                  { provider: "test", model: "fallback", reasoningEffort: "auto" },
+                              ],
+                          }
+                        : {}),
+                },
+            },
+            models: [],
+            prompts: [],
+        },
     });
     t.after(f.close);
     if (admission !== "missing-driver") {
@@ -81,15 +53,15 @@ async function world(t, { matches = true, fallback = false, admission = "missing
 }
 
 for (const admission of ["missing-driver", "failed-prepare", "small-window"]) {
-    test(`session-only ${admission} waits and refuses independent fallback`, async (t) => {
-        const f = await world(t, { admission });
+    test(`session-only (fallback=none) ${admission} waits and refuses independent fallback`, async (t) => {
+        const f = await world(t, { fallback: "none", admission });
         const status = await f.engine.schedulingStatus(f.agent);
         assert.equal(status.decision, "wait");
         assert.equal(status.reason, "session_summary_unavailable");
         f.session.append("turn/end", { turn: 1, reason: { kind: "completed" } });
         const before = [...f.session.surface.nodes];
         await assert.rejects(f.engine.compactNow(f.agent, signal()), (error) => {
-            assert.match(failureText(error), /session-only summary unavailable/);
+            assert.match(failureText(error), /independent fallback is disabled/);
             return true;
         });
         assert.equal(f.calls.length, 0);
@@ -98,34 +70,32 @@ for (const admission of ["missing-driver", "failed-prepare", "small-window"]) {
     });
 }
 
-test("nonmatching session-only list reports no match without implicit current-model fallback", async (t) => {
-    const f = await world(t, { matches: false });
+test("session mode with fallback=self falls back to standalone current model when session admission is unavailable", async (t) => {
+    const f = await world(t, { fallback: "self", admission: "missing-driver" });
     const status = await f.engine.schedulingStatus(f.agent);
-    assert.equal(status.reason, "no_matching_summary_model");
+    assert.equal(status.summaryInput.execution, "independent");
     f.session.append("turn/end", { turn: 1, reason: { kind: "completed" } });
-    await assert.rejects(f.engine.compactNow(f.agent, signal()), (error) => {
-        assert.match(failureText(error), /no summary model matches/);
-        return true;
-    });
-    assert.equal(f.calls.length, 0);
+    assert.ok(await f.engine.compactNow(f.agent, signal()));
+    assert.deepEqual(
+        f.calls.map((request) => request.model),
+        ["fixture"],
+    );
 });
 
-for (const matches of [false, true]) {
-    test(`skipped session-only model uses the configured independent fallback (matches=${matches})`, async (t) => {
-        const f = await world(t, { matches, fallback: true });
-        const status = await f.engine.schedulingStatus(f.agent);
-        assert.equal(status.summaryInput.execution, "independent");
-        f.session.append("turn/end", { turn: 1, reason: { kind: "completed" } });
-        assert.ok(await f.engine.compactNow(f.agent, signal()));
-        assert.deepEqual(
-            f.calls.map((request) => request.model),
-            ["fallback"],
-        );
-    });
-}
+test("session mode with fallback=models falls back to the configured external model list", async (t) => {
+    const f = await world(t, { fallback: "models", admission: "missing-driver" });
+    const status = await f.engine.schedulingStatus(f.agent);
+    assert.equal(status.summaryInput.execution, "independent");
+    f.session.append("turn/end", { turn: 1, reason: { kind: "completed" } });
+    assert.ok(await f.engine.compactNow(f.agent, signal()));
+    assert.deepEqual(
+        f.calls.map((request) => request.model),
+        ["fallback"],
+    );
+});
 
 test("session-only admission retains native pricing without starting a transaction", async (t) => {
-    const f = await world(t, { admission: "ready" });
+    const f = await world(t, { fallback: "none", admission: "ready" });
     const seq = f.session.seq;
     const status = await f.engine.schedulingStatus(f.agent);
     assert.equal(status.summaryInput.execution, "session");
@@ -134,7 +104,7 @@ test("session-only admission retains native pricing without starting a transacti
     assert.equal(f.calls.length, 0);
 });
 
-test("session-only model completes the real Agent submission and official checkpoint transaction", async (t) => {
+test("default session mode completes the real Agent submission with low reasoning effort", async (t) => {
     const root = await mkdtemp(join(tmpdir(), "fold-context-test-"));
     let f;
     t.after(async () => {
@@ -144,10 +114,18 @@ test("session-only model completes the real Agent submission and official checkp
     });
     let handle;
     f = await loopFixture(root, {
-        summaryModels: [{ provider: "test", model: "mock", onlyWhenSessionMatches: true }],
+        settings: { defaults: { auto: false, summaryMaxTokens: 128 }, models: [], prompts: [] },
+        modelReasoning: {
+            defaultEffort: "high",
+            efforts: [
+                { id: "low", name: "Low" },
+                { id: "high", name: "High" },
+            ],
+        },
         responses: [
             { blocks: [{ type: "text", text: "Verified the initial evidence." }] },
-            (_request, world) => {
+            (request, world) => {
+                assert.equal(request.reasoningEffort, "low");
                 const active = world.engine.sessionSummaryState(handle.agent.session).active;
                 return call(
                     "context_submit_summary",

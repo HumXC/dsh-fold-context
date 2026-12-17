@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Session } from "@deepseek-ai/dsh-session";
 import { createAssistantMessage } from "@deepseek-ai/dsh-llm";
 import { imageOffloadProjection } from "@deepseek-ai/dsh-compaction-image-offload/projection";
 import { planRelease } from "../lib/domain/planner.js";
@@ -37,7 +36,8 @@ test("logged image offload produces a reference receipt in live state and cold r
     const state = f.engine.state(f.session);
     assert.equal(state.lastSummary.projection.attachments[0].action, "reference-only");
     assert.deepEqual(folded(f.session), state);
-    const outcome = await f.invoke("context_expand", { id: 2 });
+    const attId = state.numbering.attachments[0].id;
+    const outcome = await f.invoke("context_expand", { id: attId });
     assert.equal(outcome.isError, false);
     assert.deepEqual(
         outcome.content.find((block) => block.type === "image"),
@@ -97,7 +97,11 @@ test("same-owner replacement exposes its new attachment immediately and cannot r
         "summarized",
     );
     assert.deepEqual(folded(f.session), f.engine.state(f.session));
-    const restored = Session.create(f.session.id, f.session.snapshotEvents(), f.session.header);
+    const restored = await f.restoreSession(
+        f.session.id,
+        f.session.snapshotEvents(),
+        f.session.header,
+    );
     assert.equal(
         f.engine.state(restored).entries.find((entry) => entry.id === item.id).status,
         "summarized",

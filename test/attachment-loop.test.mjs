@@ -39,7 +39,7 @@ test("real AgentLoop releases only selected attachment occurrences before recove
                 const occurrences = state.numbering.attachments;
                 assert.deepEqual(
                     occurrences.map((item) => item.id),
-                    ["2", "3", "4", "5"],
+                    ["a1", "a2", "a3", "a4"],
                 );
                 ids = [occurrences[0].id, occurrences[2].id];
                 siblings = [occurrences[1], occurrences[3]];
@@ -47,7 +47,7 @@ test("real AgentLoop releases only selected attachment occurrences before recove
                     .snapshotEvents()
                     .find((event) => event.seq === occurrences[0].sourceSeq);
                 return call("context_release", {
-                    ids: ids.map(Number),
+                    ids,
                     reason: "both attachments consumed",
                 });
             },
@@ -92,7 +92,7 @@ test("real AgentLoop releases only selected attachment occurrences before recove
                     ),
                     JSON.stringify(originalInput),
                 );
-                return call("context_expand", { id: Number(ids[0]) });
+                return call("context_expand", { id: ids[0] });
             },
             call("nested_file"),
             (request, current) => {
@@ -126,7 +126,9 @@ test("real AgentLoop releases only selected attachment occurrences before recove
             },
         ],
     });
-    const pipeline = new ToolExecutionPipeline(world.ctx);
+    const pipeline = new ToolExecutionPipeline(world.ctx, {
+        get: (name, scope) => world.ctx.tools.get(name, scope),
+    });
     world.ctx.tools.register(
         defineTool({
             name: "nested_file",
@@ -139,7 +141,7 @@ test("real AgentLoop releases only selected attachment occurrences before recove
             execute: async (_args, exec) => {
                 const prepared = await pipeline.prepare({
                     name: "context_expand",
-                    arguments: { id: Number(ids[1]) },
+                    arguments: { id: ids[1] },
                     callId: `${exec.callId}:child`,
                     rootCallId: exec.rootCallId,
                     agent: exec.agent,
@@ -211,7 +213,7 @@ test("a released tool body and its child image remain archived after a covering 
                     .snapshotEvents()
                     .find((event) => event.seq === entry.sourceSeq);
                 return call("context_release", {
-                    ids: [Number(target)],
+                    ids: [target],
                     reason: "visual result consumed",
                 });
             },
@@ -262,7 +264,7 @@ test("a released tool body and its child image remain archived after a covering 
                         .entries.find((entry) => entry.id === child.id).status,
                     "released",
                 );
-                return call("context_expand", { id: Number(child.id) });
+                return call("context_expand", { id: child.id });
             },
         ],
     });

@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createAssistantMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
-import { Session } from "@deepseek-ai/dsh-session";
 import { fixture } from "./fixture.mjs";
 import { withSessionCut } from "../lib/integration/session-cut.js";
 import { recordLegacyRelease } from "./legacy-release-fixture.mjs";
@@ -87,7 +86,7 @@ test("the independent summary writer commits v3 without a checkpoint identity", 
     assert.ok(report);
     assert.equal(report.projection.reasoning, "omit-from-summary");
     assert.equal(report.projection.images, "references");
-    const restored = Session.create(f.session.id, events, f.session.header);
+    const restored = await f.restoreSession(f.session.id, events, f.session.header);
     assert.deepEqual(f.engine.state(restored).lastSummary, report);
 });
 
@@ -126,7 +125,7 @@ test("default transcript omits signed assistant reasoning, records it separately
         { id, sourceSeq: source.seq, currentSeq: source.seq, blockIndex: 0, characters: 3 },
     ]);
     assert.deepEqual(source.data.message.content, content);
-    const restored = Session.create(f.session.id, f.session.snapshotEvents());
+    const restored = await f.restoreSession(f.session.id, f.session.snapshotEvents());
     assert.deepEqual(f.engine.state(restored).lastSummary, report);
     // Current config does not reinterpret the historical strategy.
     assert.equal(
@@ -266,7 +265,7 @@ test("historical omission report is independently bounded and exact-ID discovera
             images: "references",
             attachments: [],
             omittedReasoning: Array.from({ length: 5000 }, (_, i) => ({
-                id: String(i + 1),
+                id: `m${i + 1}`,
                 sourceSeq: i,
                 currentSeq: i,
                 blockIndex: 0,
@@ -280,8 +279,9 @@ test("historical omission report is independently bounded and exact-ID discovera
     assert.equal(view.lastSummary.projection.omittedReasoningCharacters, 15000);
     assert.equal(JSON.stringify(view).length < 1800, true);
     assert.equal(
-        catalog(state, { catalogLimit: 1 }, 1, ["1"]).lastSummary.projection.omittedReasoning[0].id,
-        "1",
+        catalog(state, { catalogLimit: 1 }, 1, ["m1"]).lastSummary.projection.omittedReasoning[0]
+            .id,
+        "m1",
     );
 });
 

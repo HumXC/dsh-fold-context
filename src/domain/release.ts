@@ -1,4 +1,5 @@
 import type { LedgerState } from "./ledger.js";
+import { attachmentById, slotById } from "./numbering.js";
 
 type Entry = LedgerState["entries"][number];
 /** Inline edits preserve assistant provider replay records and all conversation text. */
@@ -6,8 +7,8 @@ export function canReleaseInline(state: LedgerState, entry: Entry): boolean {
     if (entry.currentSeq === null || !state.surface.includes(entry.currentSeq)) return false;
     if (entry.role === "tool") return true;
     if (entry.role !== "image" && entry.role !== "file") return false;
-    const owner = state.numbering.slots.find((slot) => slot.id === entry.ownerId);
-    const attachment = state.numbering.attachments.find((item) => item.id === entry.id);
+    const owner = entry.ownerId === null ? undefined : slotById(state.numbering, entry.ownerId);
+    const attachment = attachmentById(state.numbering, entry.id);
     return (
         owner !== undefined &&
         owner.role !== "assistant" &&

@@ -1,4 +1,5 @@
 import type { LedgerState } from "./ledger.js";
+import { attachmentById, slotById } from "./numbering.js";
 
 /** Pure selection shared by request filtering and replay-time commit settlement. */
 export function selectedExclusions(
@@ -7,7 +8,6 @@ export function selectedExclusions(
     cutoff: number,
     mode: "native" | "transcript" = "native",
 ) {
-    const slots = new Map(state.numbering.slots.map((slot) => [slot.id, slot]));
     const owners = new Map(
         state.numbering.slots
             .filter((slot) => slot.role === "assistant")
@@ -27,8 +27,11 @@ export function selectedExclusions(
             return false;
         if (entry.role === "image" || entry.role === "file") {
             if (mode !== "transcript") return false;
-            const attachment = state.numbering.attachments.find((item) => item.id === entry.id);
-            const owner = attachment === undefined ? undefined : slots.get(attachment.ownerId);
+            const attachment = attachmentById(state.numbering, entry.id);
+            const owner =
+                attachment === undefined
+                    ? undefined
+                    : slotById(state.numbering, attachment.ownerId);
             const shape =
                 attachment?.currentBlockIndex == null
                     ? undefined
@@ -39,7 +42,7 @@ export function selectedExclusions(
                 shape.attachment.attachmentId === attachment.block.attachment.attachmentId
             );
         }
-        const slot = slots.get(entry.id);
+        const slot = slotById(state.numbering, entry.id);
         if (mode === "native" && slot?.replayProtected) return false;
         if (entry.role !== "tool")
             return slot?.summaryShape.some((block) => block.type === "text") ?? false;
@@ -62,7 +65,7 @@ export function selectedExclusions(
     const toolsByOwner = new Map<number, typeof eligible>();
     for (const entry of eligible) {
         if (entry.role !== "tool") continue;
-        const ownerSeq = slots.get(entry.id)!.reservationSeq;
+        const ownerSeq = slotById(state.numbering, entry.id)!.reservationSeq;
         const group = toolsByOwner.get(ownerSeq) ?? [];
         group.push(entry);
         toolsByOwner.set(ownerSeq, group);

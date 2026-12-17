@@ -54,16 +54,13 @@ test("real AgentLoop declares IDs before stream and reserves tool results before
                 request.messages.some(
                     (message) => message.source.kind === "fold-context-allocation",
                 ),
-                true,
+                false,
             );
             const input = request.messages.find((message) => message.source.kind === "user");
             assert.equal(input.content[0].text, "A real-loop test input without an ID prefix.");
-            const notice = request.messages.find(
-                (message) => message.source.kind === "fold-context-allocation",
-            );
-            assert.equal(notice.content[0].text, "prev: 1\nnext: 2");
+            assert.equal(input.content[1].text, '<ctx-ref id="u1"/>');
             const agentSession = world.sessions.list()[0];
-            assert.ok(
+            assert.equal(
                 agentSession
                     .snapshotEvents()
                     .some(
@@ -71,11 +68,7 @@ test("real AgentLoop declares IDs before stream and reserves tool results before
                             event.type === "user/message" &&
                             event.data.source.kind === "fold-context-allocation",
                     ),
-            );
-            assert.ok(
-                world.engine
-                    .state(agentSession)
-                    .numbering.slots.some((slot) => slot.id === "2" && slot.status === "reserved"),
+                false,
             );
             checkedRequest = true;
         },
@@ -141,7 +134,7 @@ test("real inline release replaces only the tool body before recovery without an
                             event.data.callId === originalEvent.data.message.toolCallId,
                     );
                 beforeRelease = JSON.parse(JSON.stringify(request.messages));
-                return call("context_release", { ids: [Number(entry.id)], reason: "Consumed" });
+                return call("context_release", { ids: [entry.id], reason: "Consumed" });
             },
             (request, world) => {
                 const session = world.sessions.list()[0];
@@ -172,7 +165,7 @@ test("real inline release replaces only the tool body before recovery without an
                         JSON.stringify(event),
                     );
                 }
-                return call("context_expand", { id: Number(entry.id), limit: 64 });
+                return call("context_expand", { id: entry.id, limit: 64 });
             },
         ],
     });

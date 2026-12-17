@@ -16,6 +16,7 @@ function client() {
         useId: () => `test-${++counter}`,
         useSyncExternalStore: (_subscribe, get) => get(),
         useState: (initial) => [initial, () => {}],
+        useCallback: (fn) => fn,
         useEffect: () => {},
         useLayoutEffect: () => {},
         useRef: (initial) => ({ current: initial }),
@@ -37,13 +38,29 @@ function client() {
         },
     });
     const views = new Map();
+    const registrations = [];
     const definitions = [];
     const dictionaries = new Map();
+    const rpcCalls = [];
     let language = "zh";
+    const listSlots = new Set(["conversation.session.header.utilities"]);
+    const keyedSlots = new Set([
+        "plugins.bundle.config",
+        "tool.call.toolview",
+        "conversation.chat.node",
+    ]);
     plugin.apply({
         effect: (callback) => callback(),
         inject(_dependencies, callback) {
             return callback(this);
+        },
+        connection: {
+            rpc: {
+                call: async (channel, endpoint, payload) => {
+                    rpcCalls.push({ channel, endpoint, payload });
+                    return { ok: true, value: null };
+                },
+            },
         },
         remote: { $on: () => () => {}, settings: {}, session: {} },
         on: () => () => {},
@@ -64,7 +81,29 @@ function client() {
                 if (out?.next) [...out];
             },
             register: (options, component) => {
-                views.set(options.key, component);
+                if (listSlots.has(options.name)) {
+                    assert.equal(
+                        typeof options.id,
+                        "string",
+                        `list slot "${options.name}" requires options.id`,
+                    );
+                    assert.equal(
+                        options.key,
+                        undefined,
+                        `list slot "${options.name}" must use options.id, not options.key`,
+                    );
+                    views.set(options.id, component);
+                } else if (keyedSlots.has(options.name)) {
+                    assert.equal(
+                        typeof options.key,
+                        "string",
+                        `keyed slot "${options.name}" requires options.key`,
+                    );
+                    views.set(options.key, component);
+                } else {
+                    throw new Error(`unexpected slot "${options.name}"`);
+                }
+                registrations.push(options);
                 return () => {};
             },
         },
@@ -88,6 +127,8 @@ function client() {
     return {
         plugin,
         views,
+        registrations,
+        rpcCalls,
         definitions,
         render,
         visibleText,
@@ -110,13 +151,14 @@ const outcome = (toolName, args, value, extra = {}) => ({
         ...extra,
     },
 });
-const queued = { accepted: true, queued: ["2"], settled: [], unknown: [], unsupported: [] };
+const queued = { accepted: true, queued: ["t2"], settled: [], unknown: [], unsupported: [] };
 const normalize = (value) => JSON.parse(JSON.stringify(value));
 
-test("five tool seats, release node and bundle settings mount without private Client imports", () => {
+test("five tool seats, release node, savings utility and bundle settings mount without private Client imports", () => {
     const c = client();
-    assert.equal(c.views.size, 7);
+    assert.equal(c.views.size, 8);
     assert.ok(c.views.has("dsh-fold-context"));
+    assert.ok(c.views.has("dsh-fold-context-savings"));
     assert.deepEqual(c.definitions.map(({ kind }) => kind).sort(), [
         "fold-context-chat-maintenance",
         "fold-context-release",
@@ -222,10 +264,10 @@ test("only empty Fold cleanup replacements are hidden", () => {
 
 test("real wire argument and result shapes retain queued versus applied semantics", () => {
     const { plugin } = client();
-    const request = outcome("context_release", { ids: [2], reason: "Evidence used" }, queued);
+    const request = outcome("context_release", { ids: ["t2"], reason: "Evidence used" }, queued);
     assert.equal(plugin.toolModel(request).label, "queued");
-    assert.equal(plugin.toolModel(request).summary, "2");
-    assert.deepEqual(normalize(plugin.toolModel(request).args.ids), [2]);
+    assert.equal(plugin.toolModel(request).summary, "t2");
+    assert.deepEqual(normalize(plugin.toolModel(request).args.ids), ["t2"]);
     const orphan = plugin.toolModel({ ...request, block: { ...request.block, call: null } });
     assert.equal(orphan.state, "result");
     assert.equal(orphan.summary, "");
@@ -237,7 +279,7 @@ test("real wire argument and result shapes retain queued versus applied semantic
         plugin.toolModel({
             ...request,
             phase: "start",
-            block: { argsRaw: JSON.stringify({ ids: [2] }) },
+            block: { argsRaw: JSON.stringify({ ids: ["t2"] }) },
         }).label,
         "running",
     );
@@ -251,7 +293,7 @@ test("valid presentation metadata wins; unrecognized metadata falls back to reco
     const { plugin } = client();
     const props = outcome("context_release", {}, queued, { meta: { unrelated: true } });
     assert.equal(plugin.toolModel(props).state, "result");
-    props.block.meta = { ...queued, queued: [], settled: ["2"] };
+    props.block.meta = { ...queued, queued: [], settled: ["t2"] };
     assert.equal(plugin.toolModel(props).label, "settled");
     props.block.isError = true;
     props.block.error = { reason: "Recorded failure" };
@@ -263,8 +305,8 @@ test("release cards show compact outcome categories and the shared reason in bot
     const c = client();
     const props = outcome(
         "context_release",
-        { ids: [2], reason: "Evidence used" },
-        { ...queued, unknown: ["999"] },
+        { ids: ["t2"], reason: "Evidence used" },
+        { ...queued, unknown: ["t999"] },
     );
     const view = c.views.get("context_release");
     const zh = c.visibleText(c.render({ type: view, props }));
@@ -273,8 +315,8 @@ test("release cards show compact outcome categories and the shared reason in bot
     assert.match(zh, /编号不存在/);
     assert.match(zh, /Evidence used/);
     assert.doesNotMatch(zh, /"accepted"/);
-    assert.match(zh, /\b2\b/);
-    assert.match(zh, /999/);
+    assert.match(zh, /\bt2\b/);
+    assert.match(zh, /\bt999\b/);
     assert.doesNotMatch(zh, /§|\b[UATIF]\d+R?\b/);
     c.setLanguage("en");
     assert.match(c.visibleText(c.render({ type: view, props })), /Mark context for release/);
@@ -284,9 +326,9 @@ test("text, image and file recovery keep released status and original paging", (
     const c = client();
     const textProps = outcome(
         "context_expand",
-        { id: 2 },
+        { id: "t2" },
         {
-            id: "2",
+            id: "t2",
             status: "found",
             text: "original 🧠 prev: 99 next: 100",
             offset: 0,
@@ -299,16 +341,16 @@ test("text, image and file recovery keep released status and original paging", (
         c.render({ type: c.views.get("context_expand"), props: textProps }),
     );
     assert.match(rendered, /original 🧠 prev: 99 next: 100/);
-    assert.equal(c.plugin.toolModel(textProps).summary, "2");
-    assert.equal(c.plugin.toolModel(textProps).args.id, 2);
+    assert.equal(c.plugin.toolModel(textProps).summary, "t2");
+    assert.equal(c.plugin.toolModel(textProps).args.id, "t2");
     assert.match(rendered, /已释放/);
     assert.match(rendered, /下一页偏移 10/);
     assert.match(rendered, /不会撤销释放状态/);
     const attachment = { attachmentId: "one", mediaType: "image/png", bytes: 1 };
     const imageProps = outcome(
         "context_expand",
-        { id: 3 },
-        { id: "3", status: "found", representation: "native-image" },
+        { id: "a3" },
+        { id: "a3", status: "found", representation: "native-image" },
     );
     imageProps.block.content.push({ type: "image", attachment });
     assert.deepEqual(normalize(c.plugin.toolModel(imageProps).images), [
@@ -318,9 +360,9 @@ test("text, image and file recovery keep released status and original paging", (
     const fileProps = {
         ...outcome(
             "context_expand",
-            { id: 4 },
+            { id: "a4" },
             {
-                id: "4",
+                id: "a4",
                 status: "found",
                 representation: "file-handle",
                 path: "/evidence.txt",
@@ -350,7 +392,7 @@ test("search/status use structured lists and unknown old results remain inspecta
             "context_search",
             {
                 query: "needle",
-                hits: [{ id: "2", tool: "read", snippet: "needle evidence", attachments: [] }],
+                hits: [{ id: "t2", tool: "read", snippet: "needle evidence", attachments: [] }],
                 hasMore: true,
             },
             /needle evidence/,
@@ -360,13 +402,13 @@ test("search/status use structured lists and unknown old results remain inspecta
             {
                 entries: [
                     {
-                        id: "2",
+                        id: "t2",
                         status: "queued",
                         pendingReason: "awaiting_evaluation",
                         preview: "evidence",
                     },
                 ],
-                scheduling: { decision: "wait", reason: "min_interval" },
+                scheduling: { decision: "wait", reason: "below_optimum" },
             },
             /等待调度评估/,
         ],
@@ -383,23 +425,21 @@ test("search/status use structured lists and unknown old results remain inspecta
     );
 });
 
-test("status cards explain unit costs, start windows and protected constraints in both locales", () => {
+test("status cards explain EOQ watermarks, horizon and protected constraints in both locales", () => {
     const c = client();
     const value = {
         entries: [],
         scheduling: {
             decision: "wait",
-            reason: "cost_deferred",
+            reason: "below_optimum",
             limits: { minimumPromptTokens: 1900, thresholdTokens: 170000, safetyTokens: 226800 },
             diagnostic: {
                 nextAction: "Continue working.",
                 economics: {
-                    currentUnitCost: 0.8,
-                    bestUnitCost: 0.6,
-                    recommendedAtTokens: 180000,
-                    latestStartTokens: 220000,
-                    confidence: "observed_growth",
-                    upfrontCost: 10980,
+                    recommendedAtTokens: 128000,
+                    optimalCapacity: 43200,
+                    horizonSteps: 11.5,
+                    confidence: "observed",
                     cacheBasis: "assumed_cached",
                 },
                 constraints: [{ code: "fixed_overhead" }],
@@ -414,13 +454,16 @@ test("status cards explain unit costs, start windows and protected constraints i
                 props: outcome("context_status", {}, value),
             }),
         );
-        assert.match(text, /0.8 \/ 0.6/);
-        assert.match(text, /180\.0k \/ 220\.0k/);
+        assert.match(text, /128\.0k/);
+        assert.match(text, /43\.2k/);
+        assert.match(text, /11\.5/);
         assert.match(text, /170\.0k \/ 226\.8k/);
-        assert.doesNotMatch(text, /payback|回本/);
-        assert.match(text, /11\.0k/);
         assert.match(text, /1\.9k/);
-        assert.doesNotMatch(text, /10980|1900|10,980|1,900/);
+        assert.match(text, language === "zh" ? /已有增长观测/ : /Observed growth/);
+        assert.match(
+            text,
+            language === "zh" ? /尚未达到最优摘要水位/ : /Below optimal compaction watermark/,
+        );
         assert.match(text, language === "zh" ? /保守假定已缓存/ : /conservatively assumed cached/);
         assert.match(
             text,
@@ -441,7 +484,7 @@ test("release savings stay visible when collapsed, localize, and preserve increa
                 props: {
                     node: {
                         data: {
-                            released: [{ id: "2", status: "released" }],
+                            released: [{ id: "t2", status: "released" }],
                             pending: [],
                             tokenEstimate,
                         },
@@ -487,7 +530,7 @@ test("only paired, completed replacements produce replayable standalone release 
         targetSeq: 2,
         released: [
             {
-                id: "2",
+                id: "t2",
                 status: "released",
                 tool: "read",
                 preview: "prior evidence",
@@ -495,7 +538,7 @@ test("only paired, completed replacements produce replayable standalone release 
             },
         ],
         pending: [
-            { id: "3", kind: "image", status: "queued", pendingReason: "protocol_protection" },
+            { id: "a3", kind: "image", status: "queued", pendingReason: "protocol_protection" },
         ],
     };
     const prune = { seq: 42, type: "compaction/prune", data: { foldContextRelease: receipt } };
@@ -545,9 +588,9 @@ test("only paired, completed replacements produce replayable standalone release 
     assert.doesNotMatch(rendered, /prior evidence/);
     assert.match(rendered, /Used/);
     assert.match(rendered, /受协议保护/);
-    assert.match(rendered, /\b2\b/);
+    assert.match(rendered, /\bt2\b/);
     assert.doesNotMatch(rendered, /§|\b[UATIF]\d+R?\b/);
-    assert.equal(receipt.released[0].id, "2");
+    assert.equal(receipt.released[0].id, "t2");
     assert.equal(receipt.released[0].status, "released");
     assert.equal(def.match({ ...event, type: "user/message" }).id, "43");
     for (const version of [1, 6, 7])
@@ -567,30 +610,67 @@ test("only paired, completed replacements produce replayable standalone release 
     );
 });
 
-test("numeric tool arguments and digit receipts use stable IDs independent of release status", () => {
+test("typed tool arguments and receipts use stable IDs independent of release status", () => {
     const c = client();
-    const value = { id: "1234567", status: "found", releaseStatus: "released", text: "evidence" };
-    const props = outcome("context_expand", { id: 1234567 }, value);
-    assert.equal(c.plugin.toolModel(props).summary, "1234567");
+    const value = { id: "t1234567", status: "found", releaseStatus: "released", text: "evidence" };
+    const props = outcome("context_expand", { id: "t1234567" }, value);
+    assert.equal(c.plugin.toolModel(props).summary, "t1234567");
     assert.equal(c.plugin.toolModel(props).state, "result");
-    for (const id of ["1234567", "§T2§", "T2", "§T2R§", 0, -1, 1.5, 9007199254740992]) {
+    for (const id of [1234567, "1234567", "§T2§", "T2", "§T2R§", 0, -1, 1.5, 9007199254740992]) {
         const model = c.plugin.toolModel(outcome("context_expand", { id }, value));
         assert.equal(model.summary, "", `invalid argument ID: ${id}`);
     }
-    for (const id of ["§T2§", "T2", "2R", "02", "0", "-1", "1.5", "9007199254740992", 2]) {
+    for (const id of ["§T2§", "T2", "2R", "02", "0", "-1", "1.5", "123", "t0", 2]) {
         assert.equal(
-            c.plugin.toolModel(outcome("context_expand", { id: 2 }, { ...value, id })).state,
+            c.plugin.toolModel(outcome("context_expand", { id: "t2" }, { ...value, id })).state,
             "fallback",
         );
         assert.equal(
             c.plugin.toolModel(
-                outcome("context_release", { ids: [2] }, { ...queued, queued: [id] }),
+                outcome("context_release", { ids: ["t2"] }, { ...queued, queued: [id] }),
             ).state,
             "fallback",
         );
     }
     const rendered = c.visibleText(c.render({ type: c.views.get("context_expand"), props }));
-    assert.match(rendered, /1234567/);
+    assert.match(rendered, /t1234567/);
     assert.match(rendered, /已释放/);
     assert.doesNotMatch(rendered, /1,234,567|1234567R/);
+});
+
+test("session savings utility registers with list slot id and renders trigger for open sessions", () => {
+    const c = client();
+    const savingsReg = c.registrations.find(
+        (opt) => opt.name === "conversation.session.header.utilities",
+    );
+    assert.deepEqual(normalize(savingsReg), {
+        name: "conversation.session.header.utilities",
+        id: "dsh-fold-context-savings",
+        order: -5,
+    });
+    const Action = c.views.get("dsh-fold-context-savings");
+    assert.equal(
+        c.render({
+            type: Action,
+            props: {
+                sessionId: "sess-1",
+                useSession: (sel) => sel({ openState: "loading", running: false }),
+            },
+        }),
+        null,
+    );
+    const tree = c.render({
+        type: Action,
+        props: {
+            sessionId: "sess-1",
+            useSession: (sel) => sel({ openState: "open", running: false }),
+            useDocumentPortal:
+                () =>
+                ({ children }) => ({ type: "portal", props: { children } }),
+        },
+    });
+    assert.equal(tree.type, "div");
+    assert.equal(tree.props.className, "dsh-fold-sav-root");
+    assert.equal(tree.props.children[0].type, "button");
+    assert.match(tree.props.children[0].props.className, /dsh-fold-sav-trigger/);
 });

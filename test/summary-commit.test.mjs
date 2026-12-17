@@ -26,7 +26,7 @@ test("matching adjacent checkpoint settles version8 exclusions; subsequent end e
     f.appendUser("Keep the task objective.");
     const original = f.toolRound("read", "Completed evidence. ".repeat(500));
     const id = f.idFor(original);
-    parsed(await f.invoke("context_release", { ids: [Number(id)], reason: "redundant" }));
+    parsed(await f.invoke("context_release", { ids: [id], reason: "redundant" }));
     parsed(await f.invoke("context_compact", { reason: "checkpoint" }));
     const nodes = f.session.surface.nodes;
     await f.engine.compactRegion(nodes[0], nodes.at(-1), f.agent);
@@ -89,7 +89,7 @@ test("matching adjacent checkpoint settles version8 exclusions; subsequent end e
 });
 
 test("signed replay stays immutable while a modern tool exclusion ignores an obsolete assistant mark", async (t) => {
-    const f = await fixture({ scheduling: { releasePreference: 100 } });
+    const f = await fixture({ scheduling: { attentionBalance: 100 } });
     t.after(f.close);
     f.session.append("turn/start", { turn: 1 });
     f.appendUser("Keep the task goal. ".repeat(200));
@@ -125,7 +125,7 @@ test("signed replay stays immutable while a modern tool exclusion ignores an obs
             step: 1,
             message: createToolResultMessage({
                 callId: "call",
-                content: [{ type: "text", text: "Original output." }],
+                content: [{ type: "text", text: "Original output. ".repeat(20) }],
                 isError: false,
             }),
         },
@@ -135,8 +135,8 @@ test("signed replay stays immutable while a modern tool exclusion ignores an obs
     f.advanceSteps(1);
     const ids = [f.idFor(assistant), f.idFor(result)];
     recordLegacyRelease(f, [ids[0]], "obsolete assistant mark");
-    parsed(await f.invoke("context_release", { ids: [Number(ids[1])], reason: "consumed" }));
-    const status = parsed(await f.invoke("context_status", { ids: ids.map(Number) }));
+    parsed(await f.invoke("context_release", { ids: [ids[1]], reason: "consumed" }));
+    const status = parsed(await f.invoke("context_status", { ids }));
     assert.equal(status.entries.find((entry) => entry.id === ids[0]).status, "available");
     assert.equal(status.entries.find((entry) => entry.id === ids[0]).pendingReason, null);
     assert.equal(
@@ -202,7 +202,7 @@ test("obsolete plugin stamps cannot prove exclusions while unstamped SDK summari
     f.session.append("turn/start", { turn: 1 });
     const original = f.toolRound("read", "Completed evidence.");
     const id = f.idFor(original);
-    parsed(await f.invoke("context_release", { ids: [Number(id)], reason: "consumed" }));
+    parsed(await f.invoke("context_release", { ids: [id], reason: "consumed" }));
     const compactionId = "other-sdk-producer";
     f.session.append("compaction/start", { compactionId, turn: 1 });
     const state = f.engine.state(f.session);

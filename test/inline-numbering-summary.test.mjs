@@ -4,14 +4,15 @@ import { loopFixture, call } from "./loop-fixture.mjs";
 import { temporaryRoot } from "./attachment-fixture.mjs";
 import { summaryRecords } from "./summary-records.mjs";
 
-test("allocation notices stay outside summaries while literal ID-like business text and replay remain exact", async (t) => {
+test("inline <ctx-ref> tags stay out of persisted events and summaries while literal business text remains exact", async (t) => {
     let world;
     // Drain the session before temporaryRoot removes its backing directory.
     t.after(() => world?.close());
     const root = await temporaryRoot(t);
-    const business = 'const archivedId = "[§T3§]"; keep this exact code.\n'.repeat(900);
-    const input = "Keep the literal [§U1§] in the project requirements.\n".repeat(700);
-    let headers;
+    const business = 'const archivedId = "<ctx-ref id=\\"t99\\"/>"; keep this exact code.\n'.repeat(
+        900,
+    );
+    const input = 'Keep the literal <ctx-ref id="u99"/> in the project requirements.\n'.repeat(700);
     let assistant;
     let assistantBytes;
     let checked = false;
@@ -28,23 +29,28 @@ test("allocation notices stay outside summaries while literal ID-like business t
                 );
                 const original = session.eventAt(slot.sourceSeq).data.message;
                 const result = request.messages.find((message) => message.id === original.id);
-                assert.deepEqual(result.content, [{ type: "text", text: business }]);
+                assert.deepEqual(result.content, [
+                    { type: "text", text: business },
+                    { type: "text", text: `<ctx-ref id="${slot.id}"/>` },
+                ]);
                 assert.deepEqual(result.source, original.source);
                 assert.deepEqual(original.content, [{ type: "text", text: business }]);
+                const userSlot = state.numbering.slots.find((item) => item.role === "user");
                 assert.deepEqual(
                     request.messages.find((message) => message.source.kind === "user").content,
-                    [{ type: "text", text: input }],
+                    [
+                        { type: "text", text: input },
+                        { type: "text", text: `<ctx-ref id="${userSlot.id}"/>` },
+                    ],
                 );
-                headers = new Set(
-                    request.messages
-                        .filter((message) => message.source.kind === "fold-context-allocation")
-                        .map((message) => message.content[0].text),
+                assert.equal(
+                    request.messages.some(
+                        (message) => message.source.kind === "fold-context-allocation",
+                    ),
+                    false,
                 );
-                assert.ok(headers.size > 0);
-                assert.ok([...headers].every((text) => /^prev: |^next: /.test(text)));
-                assistant = session.eventAt(
-                    state.numbering.slots.find((item) => item.id === "2").sourceSeq,
-                );
+                const asstSlot = state.numbering.slots.find((item) => item.role === "assistant");
+                assistant = session.eventAt(asstSlot.sourceSeq);
                 assistantBytes = JSON.stringify(assistant.data);
                 return {
                     blocks: [
@@ -60,7 +66,6 @@ test("allocation notices stay outside summaries while literal ID-like business t
                 const records = summaryRecords(current.summaries[0].messages);
                 assert.ok(records.some((record) => record.text === business));
                 assert.ok(records.some((record) => record.text === input));
-                assert.ok(records.every((record) => !headers.has(record.text)));
                 const session = current.sessions.list()[0];
                 assert.equal(JSON.stringify(session.eventAt(assistant.seq).data), assistantBytes);
                 checked = true;

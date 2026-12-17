@@ -9,14 +9,15 @@ import { readSessionSummaryIdentity } from "./summary-policy.js";
 import { MAX_SUMMARY_PROMPT_BODY } from "./summary-prompts.js";
 
 export const SESSION_SUMMARY_SOURCE = "fold-context-session-summary";
-import { appendOne, SUBMIT_SUMMARY_TOOL } from "./protocol.js";
+import { ID_PATTERN, SUBMIT_SUMMARY_TOOL } from "./protocol.js";
+import { applySurfaceOp } from "./surface.js";
 export { SUBMIT_SUMMARY_TOOL } from "./protocol.js";
 export const SUMMARY_SUBMISSION_KEY = "dshSessionSummary";
 export const MAX_SUMMARY_CHARACTERS = 131072;
 export const MAX_SUMMARY_STEPS = 8;
 
 const seqSchema = z.number().int().nonnegative();
-const idSchema = z.string().regex(/^[1-9]\d*$/);
+const idSchema = z.string().regex(ID_PATTERN);
 const rangeSchema: z.ZodType<FrozenSummaryRange> = z.object({
     sessionId: z.string().min(1),
     seqs: z.array(seqSchema).min(1),
@@ -187,22 +188,16 @@ export const sessionSummaryProjection: ProjectionDefinition<
     SessionSummaryState
 > = {
     key: "contextSessionSummary",
-    stateVersion: 6,
+    stateVersion: 7,
     stateSchema,
     init: initialSessionSummaryState,
     apply(state, event) {
-        let removed: number[] = [];
-        let surface = state.surface;
-        if (event.surfaceOp === "append") {
-            surface = appendOne(surface, event.seq);
-        } else if (event.surfaceOp !== undefined) {
-            const first = surface.indexOf(event.surfaceOp.startSeq);
-            const last = surface.indexOf(event.surfaceOp.endSeq);
-            if (first < 0 || last < first)
-                throw new Error("fold-context: summary plan surface span missing during replay");
-            removed = surface.slice(first, last + 1);
-            surface = [...surface.slice(0, first), event.seq, ...surface.slice(last + 1)];
-        }
+        const { surface, removed } = applySurfaceOp(
+            state.surface,
+            event.seq,
+            event.surfaceOp,
+            "fold-context: summary plan surface span missing during replay",
+        );
         state = {
             ...state,
             cursor: event.seq,

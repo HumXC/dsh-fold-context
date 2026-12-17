@@ -26,6 +26,7 @@ node_modules/
 .work/
 /tmp/
 result
+.ulpi
 
 # Editor and operating-system files
 .idea/

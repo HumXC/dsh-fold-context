@@ -19,16 +19,20 @@ test(
             compaction: { auto: false, cacheReadRatio: 0 },
             usage: { inputTokens: 100, outputTokens: 8 },
             // Keep previously submitted evidence queued at normal request boundaries.
-            scheduling: { releasePreference: 0 },
-            tools: { read_archive: () => "ORIGINAL_QUEUED_EVIDENCE ".repeat(5) },
+            scheduling: { attentionBalance: 0 },
+            tools: {
+                read_archive: () => "ORIGINAL_QUEUED_EVIDENCE ".repeat(5),
+                big_context: () => "RETAINED_WARM_SUFFIX ".repeat(3000),
+            },
             responses: [
                 call("read_archive"),
+                call("big_context"),
                 (_request, world) => {
                     const entry = world.engine
                         .state(handle.agent.session)
                         .entries.find((item) => item.tool === "read_archive");
                     return call("context_release", {
-                        ids: [Number(entry.id)],
+                        ids: [entry.id],
                         reason: "The useful facts have been retained",
                     });
                 },

@@ -1,226 +1,285 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Context } from "@deepseek-ai/cordis";
-import fold from "../lib/index.js";
 import backend from "../lib/backend.js";
-import { POLICY_GROUPS, normalizePolicyOverrides } from "../lib/domain/settings-catalog.js";
-import { mergePolicy } from "../lib/settings-config.js";
-import { resolveFoldCompactionConfig } from "../lib/config.js";
-import { resolveSummaryPolicy } from "../lib/domain/summary-policy.js";
-import { resolveSchedulingPolicy } from "../lib/domain/scheduler.js";
-import { resolveReminderPolicy } from "../lib/domain/reminder.js";
-import { fixture } from "./fixture.mjs";
+import {
+    DEFAULT_PROFILE,
+    findPromptReferences,
+    normalizeBackendSettings,
+    normalizeModelProfiles,
+    normalizeProfileSettings,
+    resolveExecutionPlan,
+    resolveProfileForRoute,
+} from "../lib/domain/settings-catalog.js";
+import { resolveModelReasoningEffort } from "../lib/domain/summary-models.js";
 
-const defaults = () => ({
-    compaction: resolveFoldCompactionConfig({}),
-    summary: resolveSummaryPolicy(),
-    scheduling: resolveSchedulingPolicy(),
-    reminders: resolveReminderPolicy(),
-});
-
-test("the catalog has four groups and eight fields; omitted overrides inherit without materializing defaults", () => {
-    const original = defaults();
-    const overrides = normalizePolicyOverrides();
-    assert.deepEqual(POLICY_GROUPS.map((group) => group.key).sort(), [
-        "compaction",
-        "reminders",
-        "scheduling",
-        "summary",
-    ]);
-    assert.equal(
-        POLICY_GROUPS.reduce((count, group) => count + group.fields.length, 0),
-        8,
-    );
-    for (const group of POLICY_GROUPS) {
-        assert.deepEqual(overrides[group.key], {});
-        for (const field of group.fields) {
-            if (field.default !== null)
-                assert.deepEqual(original[group.key][field.key], field.default);
-        }
-    }
-    assert.deepEqual(mergePolicy(original, overrides), original);
-    assert.deepEqual(
-        POLICY_GROUPS.flatMap((group) =>
-            group.fields.filter((field) => field.perModel).map((field) => field.key),
-        ),
-        ["targetTokens", "cacheReadRatio"],
-    );
-});
-
-test("field overrides preserve preset siblings, false and zero; empty model arrays explicitly clear inheritance", () => {
-    const base = defaults();
-    base.compaction = {
-        ...base.compaction,
-        auto: false,
-        targetTokens: 170000,
-        modelPolicies: [{ provider: "preset", model: "route", cacheReadRatio: 0.2 }],
-    };
-    base.summary = { reasoning: "preserve", images: "references" };
-    const overrides = normalizePolicyOverrides({
-        compaction: { cacheReadRatio: 0 },
-        reminders: { enabled: false },
+test("empty settings resolve to session-mode, low effort, self fallback, and EOQ defaults", () => {
+    const resolved = resolveProfileForRoute(undefined, { provider: "anthropic", model: "claude" });
+    assert.deepEqual(resolved, DEFAULT_PROFILE);
+    assert.equal(resolved.auto, true);
+    assert.equal(resolved.attentionBalance, 50);
+    assert.equal(resolved.cacheReadRatio, 0.1);
+    assert.equal(resolved.targetTokens, null);
+    assert.equal(resolved.summaryMaxTokens, 8192);
+    assert.equal(resolved.reminders, true);
+    assert.equal(resolved.promptId, "default");
+    assert.deepEqual(resolved.summary, {
+        mode: "session",
+        reasoningEffort: "low",
+        fallback: "self",
+        models: [],
+        inputReasoning: "omit-from-summary",
+        inputImages: "auto",
     });
-    const selected = mergePolicy(base, overrides);
-    assert.deepEqual(selected.compaction, { ...base.compaction, cacheReadRatio: 0 });
-    assert.deepEqual(selected.summary, base.summary);
-    assert.equal(selected.reminders.enabled, false);
-    assert.deepEqual(overrides.compaction, { cacheReadRatio: 0 });
-    const cleared = mergePolicy(
-        base,
-        normalizePolicyOverrides({ compaction: { modelPolicies: [] } }),
-    );
-    assert.deepEqual(cleared.compaction.modelPolicies, []);
-    assert.equal(cleared.compaction.targetTokens, 170000);
-    selected.compaction.modelPolicies[0].cacheReadRatio = 0.9;
-    assert.equal(
-        base.compaction.modelPolicies[0].cacheReadRatio,
-        0.2,
-        "effective snapshots cannot mutate preset arrays",
-    );
 });
 
-test("preset model fields inherit updated common rules on the same and other routes", () => {
-    const common = normalizePolicyOverrides({ compaction: { modelPolicies: [
-        { provider: "p", model: "a", targetTokens: 17000, cacheReadRatio: 0.2 },
-        { provider: "p", model: "b", cacheReadRatio: 0.3 },
-    ] } });
-    const preset = normalizePolicyOverrides({ compaction: { modelPolicies: [
-        { provider: "p", model: "a", cacheReadRatio: 0 },
-    ] } });
-    common.compaction.modelPolicies[0].targetTokens = 18000;
-    common.compaction.modelPolicies[1].cacheReadRatio = 0.6;
-    assert.deepEqual(mergePolicy(common, preset).compaction.modelPolicies, [
-        { provider: "p", model: "a", targetTokens: 18000, cacheReadRatio: 0 },
-        { provider: "p", model: "b", cacheReadRatio: 0.6 },
+test("model profiles inherit omitted fields from defaults and override any full parameter including promptId", () => {
+    const settings = normalizeBackendSettings({
+        defaults: {
+            auto: false,
+            cacheReadRatio: 0.2,
+            attentionBalance: 40,
+            promptId: "generic-prompt",
+            summary: {
+                mode: "session",
+                reasoningEffort: "low",
+                fallback: "self",
+                inputReasoning: "preserve",
+            },
+        },
+        models: [
+            {
+                provider: "openai",
+                model: "gpt-5",
+                cacheReadRatio: 0.5,
+                attentionBalance: 75,
+                promptId: "xml-handoff",
+                summary: {
+                    mode: "other",
+                    models: [{ provider: "google", model: "gemini-flash", reasoningEffort: "low" }],
+                },
+            },
+            {
+                provider: "anthropic",
+                model: "claude-sonnet",
+                auto: true,
+                reminders: false,
+            },
+        ],
+        prompts: [
+            { id: "generic-prompt", name: "Generic", body: "Generic prompt body." },
+            { id: "xml-handoff", name: "XML", body: "XML prompt body." },
+        ],
+    });
+
+    const fallbackModel = resolveProfileForRoute(settings, { provider: "deepseek", model: "chat" });
+    assert.equal(fallbackModel.auto, false);
+    assert.equal(fallbackModel.cacheReadRatio, 0.2);
+    assert.equal(fallbackModel.attentionBalance, 40);
+    assert.equal(fallbackModel.promptId, "generic-prompt");
+    assert.equal(fallbackModel.summary.mode, "session");
+    assert.equal(fallbackModel.summary.inputReasoning, "preserve");
+
+    const gpt = resolveProfileForRoute(settings, { provider: "openai", model: "gpt-5" });
+    assert.equal(gpt.auto, false);
+    assert.equal(gpt.cacheReadRatio, 0.5);
+    assert.equal(gpt.attentionBalance, 75);
+    assert.equal(gpt.promptId, "xml-handoff");
+    assert.equal(gpt.summary.mode, "other");
+    assert.deepEqual(gpt.summary.models, [
+        { provider: "google", model: "gemini-flash", reasoningEffort: "low" },
     ]);
-    assert.deepEqual(preset.compaction.modelPolicies, [{ provider: "p", model: "a", cacheReadRatio: 0 }]);
+    assert.equal(gpt.summary.inputReasoning, "preserve");
+
+    const claude = resolveProfileForRoute(settings, {
+        provider: "anthropic",
+        model: "claude-sonnet",
+    });
+    assert.equal(claude.auto, true);
+    assert.equal(claude.reminders, false);
+    assert.equal(claude.cacheReadRatio, 0.2);
+    assert.equal(claude.promptId, "generic-prompt");
+
+    assert.deepEqual(findPromptReferences(settings.defaults, settings.models), [
+        { promptId: "generic-prompt", id: "__defaults__", label: "defaults" },
+        { promptId: "xml-handoff", id: "openai/gpt-5", label: "openai/gpt-5" },
+    ]);
 });
 
-test("profile Config preserves summary models and validates clean field overrides before persistence", async (t) => {
+test("execution plan maps session/self, session/models, session/none, and other modes accurately", () => {
+    const route = { provider: "anthropic", model: "claude" };
+    const defaultPlan = resolveExecutionPlan(resolveProfileForRoute(undefined, route), route);
+    assert.deepEqual(defaultPlan.sessionTarget, {
+        provider: "anthropic",
+        model: "claude",
+        reasoningEffort: "low",
+    });
+    assert.deepEqual(defaultPlan.fallbackCandidates, [
+        { provider: "anthropic", model: "claude", reasoningEffort: "low" },
+    ]);
+
+    const noneProfile = resolveProfileForRoute(
+        {
+            defaults: {
+                summary: { mode: "session", fallback: "none", reasoningEffort: "inherit" },
+            },
+            models: [],
+        },
+        route,
+    );
+    const nonePlan = resolveExecutionPlan(noneProfile, route);
+    assert.deepEqual(nonePlan.sessionTarget, {
+        provider: "anthropic",
+        model: "claude",
+        reasoningEffort: "inherit",
+    });
+    assert.deepEqual(nonePlan.fallbackCandidates, []);
+
+    const otherProfile = resolveProfileForRoute(
+        {
+            defaults: {},
+            models: [
+                {
+                    provider: "anthropic",
+                    model: "claude",
+                    summary: {
+                        mode: "other",
+                        models: [{ provider: "deepseek", model: "chat" }],
+                    },
+                },
+            ],
+        },
+        route,
+    );
+    const otherPlan = resolveExecutionPlan(otherProfile, route);
+    assert.equal(otherPlan.sessionTarget, null);
+    assert.deepEqual(otherPlan.fallbackCandidates, [
+        { provider: "deepseek", model: "chat", reasoningEffort: "low" },
+    ]);
+});
+
+test("reasoning effort resolution degrades default low gracefully and rejects unsupported explicit efforts", () => {
+    // Non-reasoning model: default "low" omits reasoningEffort cleanly
+    assert.deepEqual(resolveModelReasoningEffort("low", undefined), {
+        ok: true,
+        effort: undefined,
+    });
+    assert.deepEqual(resolveModelReasoningEffort("low", []), { ok: true, effort: undefined });
+    // Reasoning model with custom effort IDs (no literal "low"): falls back to lowest declared effort
+    assert.deepEqual(resolveModelReasoningEffort("low", [{ id: "minimal" }, { id: "max" }]), {
+        ok: true,
+        effort: "minimal",
+    });
+    // Exact match
+    assert.deepEqual(
+        resolveModelReasoningEffort("low", [{ id: "low" }, { id: "medium" }, { id: "high" }]),
+        { ok: true, effort: "low" },
+    );
+    // Explicit unsupported effort fails explicitly
+    assert.equal(resolveModelReasoningEffort("high", [{ id: "low" }]).ok, false);
+    assert.equal(resolveModelReasoningEffort("high", []).ok, false);
+    // Auto & inherit
+    assert.deepEqual(resolveModelReasoningEffort("auto", [{ id: "low" }]), {
+        ok: true,
+        effort: undefined,
+    });
+    assert.deepEqual(
+        resolveModelReasoningEffort("inherit", [{ id: "low" }, { id: "high" }], "high", {
+            allowInherit: true,
+        }),
+        { ok: true, effort: "high" },
+    );
+});
+
+test("strict validation rejects invalid bounds, duplicate routes, and legacy fields", () => {
+    for (const bad of [
+        { attentionBalance: -1 },
+        { attentionBalance: 101 },
+        { attentionBalance: 0.5 },
+        { cacheReadRatio: -0.1 },
+        { cacheReadRatio: 1.1 },
+        { cacheWriteRatio: -0.1 },
+        { cacheWriteRatio: 5.1 },
+        { outputPriceRatio: -1 },
+        { outputPriceRatio: 51 },
+        { inputPricePer1M: 0 },
+        { inputPricePer1M: -2 },
+        { inputPricePer1M: 10001 },
+        { summaryMaxTokens: 0 },
+        { auto: "true" },
+        { reminders: 1 },
+        { promptId: "INVALID PROMPT!" },
+        { releasePreference: 50 },
+        { summary: { mode: "standalone" } },
+        { summary: { fallback: "auto" } },
+        { summary: { inputReasoning: "invalid" } },
+        { summary: { inputImages: "native" } },
+        { summary: { models: [{ provider: "p", model: "m", reasoningEffort: "inherit" }] } },
+    ]) {
+        assert.throws(() => normalizeProfileSettings(bad), JSON.stringify(bad));
+    }
+    assert.throws(() =>
+        normalizeModelProfiles([
+            { provider: "p", model: "m" },
+            { provider: "p", model: "m" },
+        ]),
+    );
+});
+
+test("backend plugin mounts FoldContextSettings without mounting compaction", async (t) => {
     const ctx = new Context();
     t.after(() => ctx.fiber.dispose());
     const config = backend.Config({
-        summaryModels: [{ provider: "test", model: "summary-fixture" }],
-        policy: { compaction: { targetTokens: 170000 }, reminders: { enabled: false } },
+        defaults: { attentionBalance: 60 },
+        models: [{ provider: "test", model: "fixture", cacheReadRatio: 0.25 }],
+        prompts: [{ id: "custom", name: "Custom", body: "Keep facts." }],
     });
     backend.apply(ctx, config);
     assert.equal(ctx.get("compaction"), undefined);
-    assert.equal(ctx.foldContextSettings.current()[0].model, "summary-fixture");
-    assert.deepEqual(ctx.foldContextSettings.policies().compaction, { targetTokens: 170000 });
-    assert.deepEqual(ctx.foldContextSettings.policies().summary, {});
-    for (const policyOverrides of [
-        { compaction: { targetTokens: 0 } },
-        { compaction: { cacheReadRatio: 1.1 } },
-        { summary: { reasoning: "invalid" } },
-        { reminders: { enabled: "false" } },
-        { compaction: { modelPolicies: [{ provider: "p", model: "m", targetTokens: -1 }] } },
-        { compaction: { modelPolicies: [{ provider: "p", model: "m", auto: true }] } },
-    ])
-        assert.throws(() => backend.Config({ policy: policyOverrides }));
-});
-
-test("legacy root fields, wrappers and removed settings fail without migration or silent defaults", () => {
-    for (const legacy of ["compaction", "release", "summary", "scheduling", "reminders"])
-        assert.throws(() => fold.Config({ [legacy]: {} }), legacy);
-    for (const overrides of [
-        { release: {} },
-        { compaction: { enabled: true, values: {} } },
-        { compaction: { thresholdRatio: 0.8 } },
-        { scheduling: { paybackTurns: 24 } },
-        { scheduling: { summaryInputRatio: 0.2 } },
-        { scheduling: { summaryOutputRatio: { invalid: true } } },
-        { scheduling: { releaseMaxWaitSteps: 16 } },
-        { scheduling: { cacheTtlMs: 0 } },
-        { scheduling: { immediateReleaseSuffixTokens: 4000 } },
-        { reminders: { ignoredBackoffSteps: [12, 24] } },
-    ]) {
-        assert.throws(() => normalizePolicyOverrides(overrides));
-        assert.throws(() => backend.Config({ policy: overrides }));
-        assert.throws(() => fold.Config({ policy: overrides }));
-    }
-});
-
-test("release preference is an integer from 0 to 100 with default 50 and inherited overrides", () => {
-    assert.equal(Object.hasOwn(fold.Config({}).policy.scheduling, "releasePreference"), false);
-    const preset = defaults();
-    const base = { ...preset, scheduling: { ...preset.scheduling, releasePreference: 75 } };
-    assert.equal(mergePolicy(base, normalizePolicyOverrides()).scheduling.releasePreference, 75);
-    for (const value of [0, 50, 100]) {
-        const policy = { scheduling: { releasePreference: value } };
-        assert.equal(normalizePolicyOverrides(policy).scheduling.releasePreference, value);
-        assert.equal(fold.Config({ policy }).policy.scheduling.releasePreference, value);
-        assert.equal(backend.Config({ policy }).policy.get().scheduling.releasePreference, value);
-    }
-    for (const value of [-1, 101, 0.5, "50", NaN, Infinity, null]) {
-        const policy = { scheduling: { releasePreference: value } };
-        assert.throws(() => normalizePolicyOverrides(policy));
-        assert.throws(() => fold.Config({ policy }));
-        assert.throws(() => backend.Config({ policy }));
-    }
-});
-
-test("all field types and numeric boundaries share strict Host validation", () => {
-    for (const group of POLICY_GROUPS)
-        for (const field of group.fields) {
-            const bad =
-                field.type === "boolean"
-                    ? ["false", 0, null]
-                    : field.type === "enum"
-                      ? ["invalid", 1, null]
-                      : [
-                            null,
-                            ...(field.type === "tokens" ? ["2kabc", "1.0001k"] : ["1"]),
-                            NaN,
-                            Infinity,
-                            ...(field.min === undefined ? [] : [field.min - 1]),
-                            ...(field.max === undefined ? [] : [field.max + 1]),
-                            ...(field.type === "integer" ? [1.5] : []),
-                        ];
-            for (const value of bad) {
-                const overrides = { [group.key]: { [field.key]: value } };
-                assert.throws(
-                    () => normalizePolicyOverrides(overrides),
-                    `${group.key}.${field.key}: ${String(value)}`,
-                );
-                assert.throws(() => backend.Config({ policy: overrides }));
-            }
-        }
-    for (const value of [null, [], false])
-        assert.throws(() => normalizePolicyOverrides({ compaction: value }));
-    const model = normalizePolicyOverrides({
-        compaction: {
-            modelPolicies: [{ provider: "p", model: "m", cacheReadRatio: 0, targetTokens: 170000 }],
-        },
+    const resolved = ctx.foldContextSettings.resolveForRoute({
+        provider: "test",
+        model: "fixture",
     });
-    assert.deepEqual(model.compaction.modelPolicies, [
-        { provider: "p", model: "m", targetTokens: 170000, cacheReadRatio: 0 },
-    ]);
-    model.compaction.modelPolicies.push({ provider: "p", model: "m" });
-    assert.throws(() => normalizePolicyOverrides(model), /modelPolicies/);
+    assert.equal(resolved.attentionBalance, 60);
+    assert.equal(resolved.cacheReadRatio, 0.25);
+    assert.equal(ctx.foldContextSettings.promptBody("custom"), "Keep facts.");
 });
 
-test("profile changes become effective at the next decision boundary instead of requiring a new engine", async (t) => {
-    const profile = {
-        summaryModels: [{ provider: "test", model: "summary-fixture" }],
-        policy: normalizePolicyOverrides({
-            compaction: { auto: false, summaryMaxTokens: 333 },
-            summary: { reasoning: "preserve", images: "references" },
-            reminders: { enabled: false },
-        }),
-    };
-    const f = await fixture({ profileSettings: profile, presetPolicy: {} });
-    t.after(f.close);
-    assert.deepEqual(f.engine.summaryPolicy, { reasoning: "preserve", images: "references" });
-    assert.equal(f.engine.reminderPolicy.enabled, false);
-    profile.policy.summary.reasoning = "omit-from-summary";
-    profile.policy.reminders.enabled = true;
-    assert.equal(
-        f.engine.summaryPolicy.reasoning,
-        "preserve",
-        "configuration stays stable between boundaries",
-    );
-    await f.engine.compactIfNeeded(f.agent, "pressure", new AbortController().signal);
-    assert.equal(f.engine.summaryPolicy.reasoning, "omit-from-summary");
-    assert.equal(f.engine.reminderPolicy.enabled, true);
-    assert.equal(f.ctx.foldContextSettings.policies().summary.reasoning, "omit-from-summary");
+test("pricing ratios and nullable inputPricePer1M inherit from defaults and allow null reset on models", () => {
+    const settings = normalizeBackendSettings({
+        defaults: {
+            cacheReadRatio: 0.1,
+            cacheWriteRatio: 1.25,
+            outputPriceRatio: 5,
+            inputPricePer1M: 3,
+        },
+        models: [
+            {
+                provider: "google",
+                model: "gemini-flash",
+                cacheWriteRatio: 1,
+                outputPriceRatio: 4,
+                inputPricePer1M: 0.3,
+            },
+            {
+                provider: "deepseek",
+                model: "chat",
+                inputPricePer1M: null,
+            },
+        ],
+        prompts: [],
+    });
+    const generic = resolveProfileForRoute(settings, { provider: "other", model: "x" });
+    assert.equal(generic.cacheWriteRatio, 1.25);
+    assert.equal(generic.outputPriceRatio, 5);
+    assert.equal(generic.inputPricePer1M, 3);
+
+    const flash = resolveProfileForRoute(settings, { provider: "google", model: "gemini-flash" });
+    assert.equal(flash.cacheWriteRatio, 1);
+    assert.equal(flash.outputPriceRatio, 4);
+    assert.equal(flash.inputPricePer1M, 0.3);
+
+    const ds = resolveProfileForRoute(settings, { provider: "deepseek", model: "chat" });
+    assert.equal(ds.outputPriceRatio, 5);
+    assert.equal(ds.inputPricePer1M, null);
 });

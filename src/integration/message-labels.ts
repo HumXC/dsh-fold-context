@@ -1,31 +1,28 @@
 import { createUserMessage, type UserMessage } from "@deepseek-ai/dsh-llm";
-import { ALLOCATION_SOURCE, type AllocationPlan } from "../domain/numbering.js";
-import { allocationNoticeText } from "../domain/allocation-notice.js";
+import { ALLOCATION_SOURCE } from "../domain/numbering.js";
+import {
+    releaseReminderNoticeText,
+    type ReleaseReminderAnchor,
+} from "../domain/allocation-notice.js";
 import type { ReleaseReminderPlan } from "../domain/reminder.js";
 
-/** Native construction keeps producer metadata separate from the rendered declaration. */
-export function createAllocationNotice(
-    plan: AllocationPlan,
+/** Emit a hidden maintenance reminder only when try_release fires; normal steps emit nothing. */
+export function createReleaseReminderNotice(
     reminder: ReleaseReminderPlan,
+    anchors?: ReadonlyMap<string, ReleaseReminderAnchor>,
 ): UserMessage {
     return createUserMessage({
         content: [
             {
                 type: "text",
-                text: allocationNoticeText(
-                    plan,
-                    reminder.decision === "remind"
-                        ? reminder.candidates.map((item) => item.id)
-                        : [],
-                ),
+                text: releaseReminderNoticeText(reminder, anchors),
             },
         ],
         source: {
             kind: ALLOCATION_SOURCE,
             form: "notice",
-            summary: "Context allocation",
-            allocation: plan,
-            releaseReminderState: reminder.state,
+            summary: "Context release reminder",
+            releaseReminderState: reminder.nextState,
         },
     });
 }

@@ -21,6 +21,7 @@ async function admit(f, input) {
             turn: 1,
             step: 1,
             signal: new AbortController().signal,
+            modelSelection: { provider: "test", model: "fixture" },
         },
         async () => ({ kind: "enter", messages: [input], startsRequestSeries: true }),
     );
@@ -75,7 +76,7 @@ test("summary input hides numeric message provenance without changing task text,
     f.session.append("step/end", { turn: 1, step: 1 });
     const state = f.engine.state(f.session);
     const sourceIds = state.numbering.slots.map((slot) => slot.id);
-    assert.deepEqual(sourceIds, ["1", "2", "3"]);
+    assert.deepEqual(sourceIds, ["u1", "m1", "t1"]);
     const messages = [user.data, assistant, result];
     const before = JSON.stringify({ events: f.session.snapshotEvents(), state, messages });
     const projected = projectSummaryInput(state, messages, f.session.seq, projectionPolicy);
@@ -134,13 +135,13 @@ test("summary input retains attachment archive IDs while hiding owner IDs and al
             file,
         ],
     });
-    const messages = await admit(f, input);
-    assert.equal(
-        messages.some((message) => message.source.kind === ALLOCATION_SOURCE),
-        true,
-    );
-    const label = messages.find((message) => message.source.kind === ALLOCATION_SOURCE).content[0]
-        .text;
+    const admitted = await admit(f, input);
+    const notice = createUserMessage({
+        source: { kind: ALLOCATION_SOURCE, form: "notice" },
+        content: [{ type: "text", text: "<system-reminder>\ntry_release: a1\n</system-reminder>" }],
+    });
+    const label = notice.content[0].text;
+    const messages = [...admitted, notice];
     const state = f.engine.state(f.session);
     const owner = state.numbering.slots.find((slot) => slot.messageId === input.id);
     const attachments = state.numbering.attachments.filter((item) => item.ownerId === owner.id);
@@ -162,8 +163,8 @@ test("summary input retains attachment archive IDs while hiding owner IDs and al
                 .map((record) => record.id),
             attachments.map((item) => item.id),
         );
-        assert.match(records.find((record) => record.type === "image").id, /^[1-9]\d*$/);
-        assert.match(records.find((record) => record.type === "file").id, /^[1-9]\d*$/);
+        assert.match(records.find((record) => record.type === "image").id, /^a[1-9]\d*$/);
+        assert.match(records.find((record) => record.type === "file").id, /^a[1-9]\d*$/);
         assert.equal(
             records.every((record) => !("ownerId" in record)),
             true,
@@ -211,11 +212,7 @@ test("summary input omits allocation and release cleanup notices while preservin
             },
         ],
     });
-    const admitted = await admit(f, input);
-    assert.equal(
-        admitted.some((message) => message.source.kind === ALLOCATION_SOURCE),
-        true,
-    );
+    await admit(f, input);
     const allocation = createUserMessage({
         source: { kind: ALLOCATION_SOURCE, form: "notice" },
         content: [{ type: "text", text: "Legacy context numbering notice must be omitted." }],

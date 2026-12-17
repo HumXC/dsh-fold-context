@@ -20,10 +20,13 @@ async function modelSwitchFixture(t, options = {}) {
     world = await loopFixture(root, {
         modelContextWindows: { small: 4096, exhausted: 128 },
         compaction: { auto: false, summaryMaxTokens: 8192 },
-        summaryModels: [
-            { provider: "test", model: "small" },
-            { provider: "test", model: "mock" },
-        ],
+        summary: {
+            mode: "other",
+            models: [
+                { provider: "test", model: "mock", reasoningEffort: "auto" },
+                { provider: "test", model: "small", reasoningEffort: "auto" },
+            ],
+        },
         ...options,
     });
     return { world, handle: await world.create() };

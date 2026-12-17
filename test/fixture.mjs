@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { Context } from "@deepseek-ai/cordis";
-import { SessionStore } from "@deepseek-ai/dsh-session-store";
+import { SessionId, SessionLogOffset, SessionSeq, buildForkSeed } from "@deepseek-ai/dsh-session";
+import { Session, SessionStore } from "@deepseek-ai/dsh-session-store";
 import { PersistedSessionDataService } from "@deepseek-ai/dsh-session-data-persisted";
 import { SessionProjectionRegistry } from "@deepseek-ai/dsh-session-projection";
 import { TokenMeter } from "@deepseek-ai/dsh-token-meter";
@@ -16,6 +18,200 @@ import foldContext from "../lib/index.js";
 import { LocalSessionQuery } from "./query-fixture.mjs";
 import { installPtcStub } from "./ptc-fixture.mjs";
 import { FoldContextSettings } from "../lib/integration/settings.js";
+
+/** Create and enter a live store-owned Session under DSH 0.3.0-rc.2. */
+export async function createLiveSession(ctx, id = randomUUID(), options = {}) {
+    const sessionId = SessionId(id);
+    const seed = options.seed ?? [];
+    const headerOrId = options.header ?? sessionId;
+    const createOptions = {
+        ...(seed.length > 0 ? { seed } : {}),
+        ...(options.inheritedEventCount !== undefined
+            ? { inheritedEventCount: SessionLogOffset(options.inheritedEventCount) }
+            : {}),
+    };
+    const data =
+        typeof headerOrId === "string"
+            ? await ctx.sessionData.create(headerOrId, options.meta, createOptions)
+            : await ctx.sessionData.create(headerOrId, createOptions);
+    const mode = options.mode ?? (seed.length > 0 && !data.header.isSeeded ? "restore" : "create");
+    const session = ctx.sessions.prepare(data, { mode });
+    ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    return session;
+}
+
+/** Fork a live Session under DSH 0.3.0-rc.2. */
+export async function forkLiveSession(ctx, parent, id = randomUUID()) {
+    const events = parent.snapshotEvents();
+    const sessionId = SessionId(id);
+    if (events.length === 0) {
+        return createLiveSession(ctx, sessionId, { meta: { parentSession: parent.id } });
+    }
+    const boundary = SessionSeq(events.at(-1).seq);
+    const seed = buildForkSeed(events, boundary);
+    const inheritedEventCount = SessionLogOffset(boundary + 1);
+    const data = await ctx.sessionData.create(
+        sessionId,
+        { parentSession: parent.id, isSeeded: true },
+        { seed, inheritedEventCount },
+    );
+    const session = ctx.sessions.prepare(data, { mode: "create" });
+    ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    return session;
+}
+
+/** Construct a detached Session over a seed log for cold-replay assertions. */
+export async function createDetachedSession(
+    ctx,
+    id = randomUUID(),
+    seed = [],
+    header,
+    inheritedEventCount,
+    projections,
+) {
+    const sessionId = SessionId(id);
+    const createOptions = {
+        ...(seed.length > 0 ? { seed } : {}),
+        ...(inheritedEventCount !== undefined
+            ? { inheritedEventCount: SessionLogOffset(inheritedEventCount) }
+            : {}),
+    };
+    const data =
+        header !== undefined
+            ? await ctx.sessionData.create(header, createOptions)
+            : await ctx.sessionData.create(sessionId, undefined, createOptions);
+    const mode = seed.length > 0 && !data.header.isSeeded ? "restore" : "create";
+    return Session.fromData(data, {
+        mode,
+        ...(projections === undefined ? {} : { projections }),
+    });
+}
+
+/** Translate test fixture shorthand options into model-centric FoldBackendSettings. */
+export function buildFixtureSettings(
+    options = {},
+    {
+        defaultSummaryModel = "summary-fixture",
+        defaultMaxTokens = 1024,
+        sessionModel = "fixture",
+    } = {},
+) {
+    if (options.settings) {
+        return {
+            defaults: options.settings.defaults ?? {},
+            models: options.settings.models ?? [],
+            prompts: options.settings.prompts ?? [],
+        };
+    }
+    const baseSummary = {
+        inputReasoning: options.reasoning ?? "omit-from-summary",
+        inputImages: options.images ?? "auto",
+    };
+    const explicitSummary =
+        typeof options.summary === "object" && options.summary !== null
+            ? options.summary
+            : undefined;
+    let summary = { ...baseSummary, ...explicitSummary };
+    if (explicitSummary === undefined) {
+        if (options.summaryModels === undefined) {
+            summary = {
+                ...baseSummary,
+                mode: "other",
+                models: [{ provider: "test", model: defaultSummaryModel, reasoningEffort: "auto" }],
+            };
+        } else if (options.summaryModels.length === 0) {
+            summary = {
+                ...baseSummary,
+                mode: "other",
+                models: [{ provider: "test", model: sessionModel, reasoningEffort: "auto" }],
+            };
+        } else {
+            const list = options.summaryModels;
+            const matchesSession = (m) => m.provider === "test" && m.model === sessionModel;
+            const sessionOnly = list.find((m) => m.onlyWhenSessionMatches && matchesSession(m));
+            const sessionFirst =
+                sessionOnly ??
+                list.find(
+                    (m) =>
+                        m.useSessionAgent &&
+                        matchesSession(m) &&
+                        m.preferWhenSessionMatches !== false,
+                ) ??
+                (list[0]?.useSessionAgent && matchesSession(list[0]) ? list[0] : undefined);
+            const standalone = list
+                .filter((m) => !m.onlyWhenSessionMatches)
+                .map((m) => ({
+                    provider: m.provider,
+                    model: m.model,
+                    reasoningEffort: m.reasoningEffort ?? "auto",
+                }));
+            if (sessionFirst) {
+                const fallbacks = sessionOnly
+                    ? standalone
+                    : standalone.filter(
+                          (m) =>
+                              !(
+                                  m.provider === sessionFirst.provider &&
+                                  m.model === sessionFirst.model
+                              ),
+                      );
+                summary = {
+                    ...baseSummary,
+                    mode: "session",
+                    reasoningEffort: sessionFirst.reasoningEffort ?? "auto",
+                    fallback: sessionOnly
+                        ? fallbacks.length > 0
+                            ? "models"
+                            : "none"
+                        : fallbacks.length > 0
+                          ? "models"
+                          : "self",
+                    ...(fallbacks.length > 0 ? { models: fallbacks } : {}),
+                };
+            } else {
+                summary = {
+                    ...baseSummary,
+                    mode: "other",
+                    models: standalone,
+                };
+            }
+        }
+    }
+    const defaults = {
+        auto: options.compaction?.auto ?? options.auto ?? false,
+        summaryMaxTokens: options.compaction?.summaryMaxTokens ?? defaultMaxTokens,
+        ...(options.compaction?.cacheReadRatio !== undefined
+            ? { cacheReadRatio: options.compaction.cacheReadRatio }
+            : {}),
+        ...(options.compaction?.targetTokens !== undefined
+            ? { targetTokens: options.compaction.targetTokens }
+            : {}),
+        ...(options.scheduling?.attentionBalance !== undefined
+            ? { attentionBalance: options.scheduling.attentionBalance }
+            : {}),
+        ...(options.reminders?.enabled !== undefined
+            ? { reminders: options.reminders.enabled }
+            : {}),
+        ...(options.summaryPromptId !== undefined ? { promptId: options.summaryPromptId } : {}),
+        summary,
+        ...options.defaults,
+    };
+    const models =
+        options.models ??
+        (options.compaction?.modelPolicies ?? []).map((row) => ({
+            provider: row.provider,
+            model: row.model,
+            ...(row.targetTokens !== undefined ? { targetTokens: row.targetTokens } : {}),
+            ...(row.cacheReadRatio !== undefined ? { cacheReadRatio: row.cacheReadRatio } : {}),
+            ...(row.attentionBalance !== undefined
+                ? { attentionBalance: row.attentionBalance }
+                : {}),
+        }));
+    const prompts = options.prompts ?? options.summaryPrompts ?? [];
+    return { defaults, models, prompts };
+}
 
 /** Execute one model tool call outside the driver's automatic step logging. */
 export async function executeTool(executor, input) {
@@ -94,31 +290,22 @@ export async function fixture(options = {}) {
         const { ToolResultPruner } = await import("@deepseek-ai/dsh-compaction-tool-result-pruner");
         await ctx.plugin(ToolResultPruner, options.pruner).await();
     }
+    const readSettings = () =>
+        buildFixtureSettings(options, {
+            defaultSummaryModel: "summary-fixture",
+            defaultMaxTokens: 1024,
+            sessionModel: "fixture",
+        });
     new FoldContextSettings(
         ctx,
-        {
-            get: () =>
-                options.profileSettings?.summaryModels ??
-                options.summaryModels ?? [{ provider: "test", model: "summary-fixture" }],
-        },
-        { get: () => options.profileSettings?.policy },
-        () => options.profileSettings?.summaryPrompts ?? [],
+        { get: () => readSettings().defaults },
+        { get: () => readSettings().models },
+        { get: () => readSettings().prompts },
     );
-    const fiber = ctx.plugin(foldContext, {
-        summaryPromptId: options.summaryPromptId,
-        policy: options.presetPolicy ?? {
-            compaction: { auto: false, summaryMaxTokens: 1024, ...options.compaction },
-            scheduling: options.scheduling ?? {},
-            reminders: options.reminders ?? {},
-            summary: {
-                reasoning: options.reasoning ?? "omit-from-summary",
-                images: options.images ?? "auto",
-            },
-        },
-    });
+    const fiber = ctx.plugin(foldContext, {});
     await fiber.await();
     const engine = ctx.compaction;
-    const session = sessions.create();
+    const session = await createLiveSession(ctx);
     session.append("request/header", {
         header: { config: { provider: "test", model: "fixture", maxTokens: 1024 } },
         reason: "initial",
@@ -130,7 +317,7 @@ export async function fixture(options = {}) {
         runMaintenance: (task) => task(new AbortController().signal),
     };
     const execute = (input) =>
-        executeTool(input.name === "run_code" ? (ptc ?? ctx.tools) : ctx.tools, {
+        executeTool(ctx.tools, {
             agent,
             ...input,
         });
@@ -231,6 +418,10 @@ export async function fixture(options = {}) {
         pluginFiber: fiber,
         sessions,
         session,
+        createSession: (id, opts) => createLiveSession(ctx, id, opts),
+        forkSession: (parent, id) => forkLiveSession(ctx, parent, id),
+        restoreSession: (id, seed, header, inheritedEventCount, projections) =>
+            createDetachedSession(ctx, id, seed, header, inheritedEventCount, projections),
         agent,
         meter,
         query,

@@ -9,6 +9,7 @@ import {
 } from "./session-summary.js";
 import { readSessionSummaryIdentity } from "./summary-policy.js";
 import { appendOne, COMPACT_TOOL, RECEIPT_KEY } from "./protocol.js";
+import { applySurfaceOp } from "./surface.js";
 
 export const SESSION_SUMMARY_CLEANUP_SOURCE = "fold-context-summary-cleanup";
 const submissionReceipt = z
@@ -105,15 +106,16 @@ export const sessionSummaryControlsProjection: ProjectionDefinition<
     stateSchema,
     init: () => ({ surface: [], owner: null, notices: [], groups: [] }),
     apply(state, event) {
-        let { surface, owner, notices, groups } = state;
-        if (event.surfaceOp === "append") {
-            surface = appendOne(surface, event.seq);
-        } else if (event.surfaceOp !== undefined) {
-            const first = surface.indexOf(event.surfaceOp.startSeq);
-            const last = surface.indexOf(event.surfaceOp.endSeq);
-            if (first < 0 || last < first)
-                throw new Error("fold-context: summary control replacement span missing");
-            const removed = new Set(surface.slice(first, last + 1));
+        let { owner, notices, groups } = state;
+        const applied = applySurfaceOp(
+            state.surface,
+            event.seq,
+            event.surfaceOp,
+            "fold-context: summary control replacement span missing",
+        );
+        const surface = applied.surface;
+        if (applied.removed.length > 0) {
+            const removed = new Set(applied.removed);
             if (notices.length > 0) notices = notices.filter((notice) => !removed.has(notice.seq));
             if (groups.length > 0) {
                 groups = groups.filter(
@@ -124,7 +126,6 @@ export const sessionSummaryControlsProjection: ProjectionDefinition<
                         ),
                 );
             }
-            surface = [...surface.slice(0, first), event.seq, ...surface.slice(last + 1)];
         }
         if (
             event.type === "user/message" &&

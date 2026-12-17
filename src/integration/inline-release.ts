@@ -248,7 +248,6 @@ interface InlineReleaseEstimate {
         seq: number;
         beforeTokens: number;
         afterTokens: number;
-        releasableTokens: number;
     }[];
     readonly releasedIds: readonly string[];
     readonly beforeTokens: number;
@@ -266,37 +265,19 @@ export function estimateInlineReleases(
     if (!cut.current(session)) throw new Error("fold-context: release observation changed");
     const plans = state.activeStart === null ? planReplacements(session, state, cut, mode) : [];
     const imagePricesBySeq = surfaceImagePrices(ctx, session, cut);
-    const replacements = plans.map(({ event, content, whole, blocks }) => {
+    const replacements = plans.map(({ event, content }) => {
         const imagePrices = imagePricesBySeq.get(Number(event.seq));
-        const { original, beforeTokens, afterTokens } = priceReplacement(
+        const { beforeTokens, afterTokens } = priceReplacement(
             ctx,
             session,
             event,
             content,
             imagePrices,
         );
-        let retainedTokens = 0;
-        if (!whole) {
-            const removed = new Set(blocks.map((block) => block.index));
-            const retainedContent: ContentBlock[] = [];
-            const retainedImagePrices = new Map<number, LlmImageRequestPrice>();
-            content.forEach((block, index) => {
-                if (removed.has(index)) return;
-                const price = imagePrices?.get(index);
-                if (price !== undefined) retainedImagePrices.set(retainedContent.length, price);
-                retainedContent.push(block);
-            });
-            retainedTokens = priceRouteMessage(
-                ctx,
-                freezeMessage({ ...original, content: retainedContent }),
-                retainedImagePrices,
-            );
-        }
         return {
             seq: Number(event.seq),
             beforeTokens,
             afterTokens,
-            releasableTokens: Math.max(0, beforeTokens - retainedTokens),
         };
     });
     const estimate = replacements.reduce(
@@ -387,36 +368,39 @@ export function commitInlineReleases(
     if (plans.length === 0 || plans.length !== permitted.size) return 0;
     const releasedIds = new Set(plans.flatMap((plan) => plan.releasedIds));
     const imagePricesBySeq = surfaceImagePrices(ctx, session, cut);
+    const pricedPlans = plans.map((plan) => {
+        const { beforeTokens, afterTokens } = priceReplacement(
+            ctx,
+            session,
+            plan.event,
+            plan.content,
+            imagePricesBySeq.get(Number(plan.event.seq)),
+        );
+        return { ...plan, beforeTokens, afterTokens };
+    });
     const report = {
         ...releaseReport(state, releasedIds, `${session.id}:${session.seq}`, permit.pendingReasons),
         // Price each rewritten native message once, including route visual/file prices and placeholders.
-        tokenEstimate: plans.reduce(
-            (total, { event, content }) => {
-                const { beforeTokens, afterTokens } = priceReplacement(
-                    ctx,
-                    session,
-                    event,
-                    content,
-                    imagePricesBySeq.get(Number(event.seq)),
-                );
-                return {
-                    beforeTokens: total.beforeTokens + beforeTokens,
-                    afterTokens: total.afterTokens + afterTokens,
-                };
-            },
+        tokenEstimate: pricedPlans.reduce(
+            (total, { beforeTokens, afterTokens }) => ({
+                beforeTokens: total.beforeTokens + beforeTokens,
+                afterTokens: total.afterTokens + afterTokens,
+            }),
             { beforeTokens: 0, afterTokens: 0 },
         ),
     };
     signal.throwIfAborted();
     if (!cut.current(session)) return 0;
-    for (const [index, { event, content, releasedIds: targetIds, blocks }] of plans.entries()) {
-        const final = index === plans.length - 1;
+    for (const [
+        index,
+        { event, content, releasedIds: targetIds, blocks, beforeTokens },
+    ] of pricedPlans.entries()) {
+        const final = index === pricedPlans.length - 1;
         const seq = event.seq;
-        const original = session.deriveEventMessage(event)!;
         const prune = {
             shadowedRange: { start: seq, end: seq },
             shadowedSeqs: [seq],
-            shadowedTokenCount: ctx.tokenMeter.estimateMessage(original),
+            shadowedTokenCount: beforeTokens,
             [RELEASE_TARGET_KEY]: {
                 version: RELEASE_REPORT_VERSION,
                 sourceSeq: seq,

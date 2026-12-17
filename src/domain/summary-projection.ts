@@ -1,6 +1,7 @@
 import { createUserMessage, type ContentBlock, type Message } from "@deepseek-ai/dsh-llm";
 import type { LedgerState } from "./ledger.js";
 import { selectedExclusions } from "./exclusion.js";
+import { slotById } from "./numbering.js";
 import type { ProjectionPolicy } from "./summary-policy.js";
 import { isSummaryControlNotice } from "./summary-evidence.js";
 import { SUMMARY_CONTROL_TOOLS } from "./protocol.js";
@@ -80,7 +81,7 @@ export function projectionReceipt(
             !selected.has(item.currentSeq)
         )
             return [];
-        const owner = state.numbering.slots.find((slot) => slot.id === item.ownerId);
+        const owner = slotById(state.numbering, item.ownerId);
         const shape = owner?.summaryShape[item.currentBlockIndex];
         const block = shape?.attachment;
         return [

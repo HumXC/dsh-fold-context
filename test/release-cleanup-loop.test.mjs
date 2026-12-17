@@ -35,11 +35,9 @@ for (const mode of ["native", "ptc", "siblings"])
                 call("probe_read", {}, "business-read"),
                 (_request, world) => {
                     ids = [
-                        Number(
-                            world.engine
-                                .state(world.sessions.list()[0])
-                                .entries.find((entry) => entry.tool === "probe_read").id,
-                        ),
+                        world.engine
+                            .state(world.sessions.list()[0])
+                            .entries.find((entry) => entry.tool === "probe_read").id,
                     ];
                     const native = call(
                         "context_release",
@@ -85,7 +83,7 @@ for (const mode of ["native", "ptc", "siblings"])
                     if (mode === "siblings") {
                         const native = resultOf("native-control");
                         assert.equal(native?.isError, true);
-                        assert.match(native.content[0].text, /only.*run_code.*callable directly/);
+                        assert.match(native.content[0].text, /call directly: run_code/);
                     }
                     assert.deepEqual(
                         request.messages
@@ -115,9 +113,8 @@ for (const mode of ["native", "ptc", "siblings"])
                         false,
                     );
                     assert.equal(
-                        world.engine
-                            .state(session)
-                            .entries.find((entry) => entry.id === String(ids[0])).status,
+                        world.engine.state(session).entries.find((entry) => entry.id === ids[0])
+                            .status,
                         "released",
                     );
                     assert.equal(world.summaries.length, 0);
@@ -160,11 +157,9 @@ test("a quiet PTC call reusing an earlier retained native callId remains intact"
             call("probe_read"),
             (_request, world) => {
                 ids = [
-                    Number(
-                        world.engine
-                            .state(world.sessions.list()[0])
-                            .entries.find((entry) => entry.tool === "probe_read").id,
-                    ),
+                    world.engine
+                        .state(world.sessions.list()[0])
+                        .entries.find((entry) => entry.tool === "probe_read").id,
                 ];
                 return call("context_release", { ids, reason: "Consumed" }, "reused-control-id");
             },

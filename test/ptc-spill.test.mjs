@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as spillPolicy from "@deepseek-ai/dsh-spill-policy";
-import { Session } from "@deepseek-ai/dsh-session";
 import { fixture } from "./fixture.mjs";
 import { commitForcedReleases } from "./release-batch-fixture.mjs";
 import {
@@ -17,8 +16,8 @@ async function eventsOf(f) {
     using observation = await f.query.observeSession(f.session.id, { projectionMode: "none" });
     return json(observation.events);
 }
-function replay(f, events) {
-    const restored = Session.create(f.session.id, json(events), f.session.header);
+async function replay(f, events) {
+    const restored = await f.restoreSession(f.session.id, json(events), f.session.header);
     return { session: restored, state: f.engine.state(restored) };
 }
 async function installSpill(f, maxInlineTokens = 256) {
@@ -27,9 +26,9 @@ async function installSpill(f, maxInlineTokens = 256) {
         async saveText(input) {
             saved.push(json(input));
             return {
-                locator: `memory:${input.owner.sessionId}/${saved.length}`,
+                locator: `m:${saved.length}`,
                 bytes: Buffer.byteLength(input.content),
-                retrievalHint: `Read saved artifact ${saved.length}.`,
+                retrievalHint: `R${saved.length}`,
             };
         },
     });
@@ -51,11 +50,11 @@ for (const tool of [RELEASE_TOOL, COMPACT_TOOL]) {
         t.after(f.close);
         f.appendUser("Keep the task objective.");
         ids = Array.from({ length: tool === RELEASE_TOOL ? 128 : 1 }, (_, i) =>
-            Number(f.idFor(f.toolRound("read", `Original evidence ${i}. `.repeat(200)))),
+            f.idFor(f.toolRound("read", `Original evidence ${i}. `.repeat(200))),
         );
         // Summary receipts are small, so use a budget that fits the backend's short
         // locator notice but is below that receipt's canonical JSON estimate.
-        const saved = await installSpill(f, tool === RELEASE_TOOL ? 256 : 32);
+        const saved = await installSpill(f, tool === RELEASE_TOOL ? 256 : 48);
         const outcome = await f.invoke("run_code", {
             code: "dispatch control",
             description: "Persist control intent",
@@ -89,31 +88,27 @@ for (const tool of [RELEASE_TOOL, COMPACT_TOOL]) {
         const state = f.engine.state(f.session);
         if (tool === RELEASE_TOOL) {
             for (const id of ids)
-                assert.equal(
-                    state.entries.find((entry) => entry.id === String(id)).status,
-                    "queued",
-                );
+                assert.equal(state.entries.find((entry) => entry.id === id).status, "queued");
         } else {
             assert.equal(state.summaryRequests.length, 1);
             assert.equal(state.summaryRequests[0].status, "queued");
         }
-        assert.deepEqual(replay(f, events).state, state);
+        assert.deepEqual((await replay(f, events)).state, state);
         // A complete v9 dispatch copy is still display data, and cannot duplicate
         // the independently committed intent on replay.
         const full = json(events);
         full.find((event) => event.seq === dispatch.seq).data.content = [
             { type: "text", text: artifact.content },
         ];
-        assert.deepEqual(replay(f, full).state, state);
+        assert.deepEqual((await replay(f, full)).state, state);
         if (tool === RELEASE_TOOL) {
             assert.ok(await commitForcedReleases(f));
             for (const id of ids)
                 assert.equal(
-                    f.engine.state(f.session).entries.find((entry) => entry.id === String(id))
-                        .status,
+                    f.engine.state(f.session).entries.find((entry) => entry.id === id).status,
                     "released",
                 );
-            assert.deepEqual(replay(f, await eventsOf(f)).state, f.engine.state(f.session));
+            assert.deepEqual((await replay(f, await eventsOf(f))).state, f.engine.state(f.session));
         }
     });
 }
@@ -128,7 +123,7 @@ test("failed PTC controls never persist an intent, even when a post-policy rejec
     });
     t.after(f.close);
     f.appendUser("Keep task objective.");
-    id = Number(f.idFor(f.toolRound("read", "Original evidence. ".repeat(100))));
+    id = f.idFor(f.toolRound("read", "Original evidence. ".repeat(100)));
     f.ctx.on(
         "tools/post-execute",
         async (exec, result, next) => {
@@ -153,7 +148,7 @@ test("failed PTC controls never persist an intent, even when a post-policy rejec
         false,
     );
     assert.equal(
-        f.engine.state(f.session).entries.find((entry) => entry.id === String(id)).status,
+        f.engine.state(f.session).entries.find((entry) => entry.id === id).status,
         "available",
     );
     assert.equal(f.engine.state(f.session).summaryRequests.length, 0);

@@ -51,7 +51,7 @@ test("batched release changes only the tool body before a checkpoint while ordin
                 target = entry.id;
                 source = session.snapshotEvents().find((event) => event.seq === entry.sourceSeq);
                 return call("context_release", {
-                    ids: [Number(target)],
+                    ids: [target],
                     reason: "Consumed evidence",
                 });
             },
@@ -67,7 +67,10 @@ test("batched release changes only the tool body before a checkpoint while ordin
                 const currentResult = request.messages.find(
                     (message) => message.id === priorResult.id,
                 );
-                assert.deepEqual(priorResult.content, [{ type: "text", text: original }]);
+                assert.deepEqual(priorResult.content, [
+                    { type: "text", text: original },
+                    { type: "text", text: `<ctx-ref id="${target}"/>` },
+                ]);
                 assert.ok(textOf(currentResult).includes(`[released ${target}]`));
                 priorResult.content = currentResult.content;
                 assert.deepEqual(
@@ -75,8 +78,8 @@ test("batched release changes only the tool body before a checkpoint while ordin
                     expected,
                     "only the deliberately released tool body changes in the prior request",
                 );
-                assert.equal(notices(request).length, notices(world.requests.at(-2)).length + 1);
-                return call("context_status", { ids: [Number(target)] });
+                assert.equal(notices(request).length, 0);
+                return call("context_status", { ids: [target] });
             },
             (request, world) => {
                 assert.equal(world.summaries.length, 0);
@@ -102,7 +105,7 @@ test("batched release changes only the tool body before a checkpoint while ordin
                     true,
                     "a covering summary excludes original evidence already released before measurement",
                 );
-                assert.ok(latestNotice(request));
+                assert.equal(notices(request).length, 0);
                 assert.equal(
                     session
                         .deriveMessages()
@@ -168,7 +171,7 @@ test("ordinary prefixes and unrelated runtime context survive concise notice adm
                     textOf(message).includes("Unrelated runtime provider remains discoverable."),
             ),
         );
-        assert.equal(notices(request).length, f.requests.indexOf(request) + 1);
+        assert.equal(notices(request).length, 0);
     }
     const noticeCharacters = f.requests.reduce(
         (total, request) =>
@@ -198,7 +201,7 @@ test("cold resume and fork retain numbering without bootstrapping visible ledger
     const resumed = await f.resume(sessionId);
     assert.deepEqual(f.engine.state(resumed.agent.session).numbering, before);
     await f.followup(resumed, "Continue after cold resume.");
-    assert.equal(notices(f.requests.at(-1)).length, 2);
+    assert.equal(notices(f.requests.at(-1)).length, 0);
     const seed = JSON.parse(JSON.stringify(resumed.agent.session.snapshotEvents()));
     const fork = await f.create({
         seed,
@@ -206,10 +209,10 @@ test("cold resume and fork retain numbering without bootstrapping visible ledger
         meta: { cwd: f.root, parentSession: sessionId, isSeeded: true },
     });
     await f.followup(fork, "Continue the fork.");
-    assert.equal(notices(f.requests.at(-1)).length, 3);
+    assert.equal(notices(f.requests.at(-1)).length, 0);
     const numbered = f.requests
         .at(-1)
         .messages.findLast((message) => message.source.kind === "user");
     assert.equal(numbered.content[0].text, "Continue the fork.");
-    assert.match(textOf(latestNotice(f.requests.at(-1))), /^prev: [1-9]\d*\nnext: [1-9]\d*$/);
+    assert.match(numbered.content[1].text, /^<ctx-ref id="u[1-9]\d*"\/>$/);
 });

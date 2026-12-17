@@ -41,7 +41,7 @@ test("every recovered page carries the original release reason without restoring
     t.after(f.close);
     const original = "Evidence 🧠\n".repeat(60);
     const event = f.toolRound("read", original);
-    const id = Number(f.idFor(event));
+    const id = f.idFor(event);
     const reason = "Analysis completed; exact conclusion preserved. 🧠";
     await f.invoke("context_release", { ids: [id], reason });
     const queued = valueOf(await f.invoke("context_expand", { id, limit: 20 }));
@@ -62,7 +62,7 @@ test("every recovered page carries the original release reason without restoring
     assert.equal(recovered, original);
     assert.ok(before.every((seq) => f.session.surface.nodes.includes(seq)));
     assert.equal(
-        f.engine.state(f.session).entries.find((entry) => entry.id === String(id)).status,
+        f.engine.state(f.session).entries.find((entry) => entry.id === id).status,
         "released",
     );
     const searched = valueOf(await f.invoke("context_search", { query: "Evidence", limit: 1 }));
@@ -79,10 +79,10 @@ test("replayed released evidence recovers its stored reason from the session log
     const f = await fixture();
     t.after(f.close);
     const event = f.toolRound("read", "Persistent original evidence");
-    const id = Number(f.idFor(event));
+    const id = f.idFor(event);
     await f.invoke("context_release", { ids: [id], reason: "Saved before replay" });
     await commitForcedReleases(f);
-    const restored = f.sessions.create("restored-release-reason", {
+    const restored = await f.createSession("restored-release-reason", {
         seed: f.session.snapshotEvents(),
         inheritedEventCount: f.session.seq,
         meta: { isSeeded: true, parentSession: f.session.id },

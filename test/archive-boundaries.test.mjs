@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createAssistantMessage } from "@deepseek-ai/dsh-llm";
-import { SessionLogOffset } from "@deepseek-ai/dsh-session";
 import { fixture } from "./fixture.mjs";
 import { ledgerProjection } from "../lib/domain/ledger.js";
 
@@ -50,17 +49,17 @@ test("assistant control arguments cannot self-match when reasoning or text accom
         useful.hits.map((hit) => hit.id),
         [f.idFor(assistant)],
     );
-    const expanded = data(await f.invoke("context_expand", { id: Number(f.idFor(assistant)) }));
+    const expanded = data(await f.invoke("context_expand", { id: f.idFor(assistant) }));
     assert.deepEqual(JSON.parse(expanded.text), content);
 });
 
-test("literal old marker text cannot settle a queued release and obsolete projection snapshots rebuild from the log", async (t) => {
+test("literal old marker text cannot settle a queued release and cold replay preserves queued state", async (t) => {
     const f = await fixture();
     t.after(f.close);
     const original = f.toolRound("read", "LEGACY_RELEASE_ORIGINAL ".repeat(600));
     const id = f.idFor(original);
-    await f.invoke("context_release", { ids: [Number(id)], reason: "Consumed" });
-    // Reconstruct an already committed legacy tool prune without requiring a prune API.
+    await f.invoke("context_release", { ids: [id], reason: "Consumed" });
+    // Reconstruct an already committed legacy tool prune without target metadata.
     f.session.append("compaction/prune", {
         shadowedRange: { start: original.seq, end: original.seq },
         shadowedSeqs: [original.seq],
@@ -86,22 +85,21 @@ test("literal old marker text cannot settle a queued release and obsolete projec
         },
     );
     assert.equal(replacement.data.message.content[0].text, `[released ${id}]`);
-    const checkpoint = f.ctx.sessionProjections.checkpoint(f.session);
-    checkpoint.contextCompression.ver = 4;
-    assert.equal(f.ctx.sessionProjections.restoreFloor(checkpoint), 0);
-    const restored = f.ctx.sessionProjections.restore(
-        checkpoint,
-        f.session.snapshotEvents(),
-        SessionLogOffset(0),
-        f.session.header,
-        f.session.inheritedEventCount,
-    );
-    assert.equal(restored.checkpoint.contextCompression.ver, ledgerProjection.stateVersion);
-    const restoredEntry = restored.checkpoint.contextCompression.val.entries.find(
-        (entry) => entry.id === id,
-    );
+    const folded = f.session
+        .snapshotEvents()
+        .reduce((state, event) => ledgerProjection.apply(state, event), ledgerProjection.init());
+    const restoredEntry = folded.entries.find((entry) => entry.id === id);
     assert.equal(restoredEntry.status, "queued");
     assert.equal(restoredEntry.sourceSeq, original.seq);
+    const replayed = await f.restoreSession(
+        f.session.id,
+        f.session.snapshotEvents(),
+        f.session.header,
+    );
+    assert.equal(
+        f.engine.state(replayed).entries.find((entry) => entry.id === id).status,
+        "queued",
+    );
 });
 
 test("archive observation leases are released after a post-read cancellation", async (t) => {

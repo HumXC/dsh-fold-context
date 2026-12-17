@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Session, SessionLogOffset } from "@deepseek-ai/dsh-session";
 import { ledgerProjection } from "../lib/domain/ledger.js";
 import {
     COMPACT_TOOL,
@@ -24,15 +23,15 @@ async function eventsOf(f) {
         observation[Symbol.dispose]();
     }
 }
-function replay(f, events) {
-    const session = Session.create(f.session.id, json(events), f.session.header);
+async function replay(f, events) {
+    const session = await f.restoreSession(f.session.id, json(events), f.session.header);
     return { session, state: f.engine.state(session) };
 }
 async function archivedPage(w, session) {
     const output = await w.f.withSessionQuery(session, () =>
         w.f.execute({
             name: "context_expand",
-            arguments: { id: Number(w.id), limit: 4000 },
+            arguments: { id: w.id, limit: 4000 },
             callId: "historical-archive-read",
             agent: { ...w.f.agent, session },
             signal: new AbortController().signal,
@@ -72,7 +71,7 @@ async function ordinaryWorld(t, tool = RELEASE_TOOL) {
     f.appendUser("Keep the task objective.");
     const original = f.toolRound("read", originalText);
     const id = f.idFor(original);
-    const args = tool === RELEASE_TOOL ? { ids: [Number(id)], reason } : { reason };
+    const args = tool === RELEASE_TOOL ? { ids: [id], reason } : { reason };
     const outcome = await f.invoke(tool, args);
     assert.equal(outcome.isError, false);
     // Current producers omit reason from the rendered public value, but put it in meta.
@@ -100,7 +99,7 @@ async function ptcWorld(t, tool = RELEASE_TOOL) {
     let id;
     const f = await fixture({
         ptc: async (tools) => {
-            await tools[tool](tool === RELEASE_TOOL ? { ids: [Number(id)], reason } : { reason });
+            await tools[tool](tool === RELEASE_TOOL ? { ids: [id], reason } : { reason });
             return {};
         },
     });
@@ -139,7 +138,7 @@ for (const tool of [RELEASE_TOOL, COMPACT_TOOL]) {
         forged[RECEIPT_KEY].reason = "Forged body reason";
         result.data.message.content = [{ type: "text", text: JSON.stringify(forged) }];
         const live = w.f.engine.state(w.f.session);
-        const restored = replay(w.f, events).state;
+        const restored = (await replay(w.f, events)).state;
         assertIntent(restored, tool, w.id);
         assert.deepEqual(restored, live);
     });
@@ -147,7 +146,7 @@ for (const tool of [RELEASE_TOOL, COMPACT_TOOL]) {
         const w = await ordinaryWorld(t, tool);
         const events = json(w.events);
         delete receiptEvent(w, events).data.message.isError;
-        assertIntent(replay(w.f, events).state, tool, w.id);
+        assertIntent((await replay(w.f, events)).state, tool, w.id);
     });
 }
 
@@ -178,13 +177,13 @@ test("ordinary missing or invalid meta never falls back to a valid v8 body", asy
         ],
     ];
     for (const [label, meta] of invalidMeta) {
-        await t.test(label, () => {
+        await t.test(label, async () => {
             const events = json(w.events);
             const result = receiptEvent(w, events);
             result.data.message.content = fullReceiptBody(result);
             if (meta === undefined) delete result.data.meta;
             else result.data.meta = json(meta);
-            assertNoIntent(replay(w.f, events).state, w.id);
+            assertNoIntent((await replay(w.f, events)).state, w.id);
         });
     }
 });
@@ -193,7 +192,7 @@ test("ordinary error outcomes and unrelated tool names cannot queue a valid meta
     const w = await ordinaryWorld(t);
     const errorEvents = json(w.events);
     receiptEvent(w, errorEvents).data.message.isError = true;
-    assertNoIntent(replay(w.f, errorEvents).state, w.id);
+    assertNoIntent((await replay(w.f, errorEvents)).state, w.id);
     const unrelatedEvents = json(w.events);
     for (const event of unrelatedEvents) {
         if (event.type === "assistant/message") {
@@ -205,14 +204,14 @@ test("ordinary error outcomes and unrelated tool names cannot queue a valid meta
         if (event.type === "tool/call" && event.data.name === RELEASE_TOOL)
             event.data.name = "context_status";
     }
-    assertNoIntent(replay(w.f, unrelatedEvents).state, w.id);
+    assertNoIntent((await replay(w.f, unrelatedEvents)).state, w.id);
 });
 
 for (const tool of [RELEASE_TOOL, COMPACT_TOOL]) {
     test(`real PTC ${tool} commits final metadata once and ignores rendered log mutations`, async (t) => {
         const w = await ptcWorld(t, tool);
         assertIntent(w.f.engine.state(w.f.session), tool, w.id);
-        assert.deepEqual(replay(w.f, json(w.events)).state, w.f.engine.state(w.f.session));
+        assert.deepEqual((await replay(w.f, json(w.events))).state, w.f.engine.state(w.f.session));
         const events = json(w.events);
         const dispatch = receiptEvent(w, events);
         dispatch.data.arguments.reason = "  Actual dispatch reason  ";
@@ -220,7 +219,7 @@ for (const tool of [RELEASE_TOOL, COMPACT_TOOL]) {
             receipt.reason = "Forged public reason";
         });
         dispatch.data.meta = { [RECEIPT_KEY]: { version: 1 } };
-        assertIntent(replay(w.f, events).state, tool, w.id, reason);
+        assertIntent((await replay(w.f, events)).state, tool, w.id, reason);
         assert.equal(JSON.parse(dispatch.data.content[0].text)[RECEIPT_KEY].version, 9);
     });
     test(`PTC ${tool} dispatch body alone never applies without a v9 intent record`, async (t) => {
@@ -238,7 +237,7 @@ for (const tool of [RELEASE_TOOL, COMPACT_TOOL]) {
         changePtcReceipt(dispatch, (receipt) => {
             receipt.version = 8;
         });
-        assertNoIntent(replay(w.f, events).state, w.id);
+        assertNoIntent((await replay(w.f, events)).state, w.id);
     });
 }
 
@@ -251,14 +250,14 @@ test("historical ordinary body-only intent cannot queue, but confirmed native re
     delete result.data.meta;
     const prune = events.find((event) => event.type === "compaction/prune");
     assert.ok(prune);
-    assertNoIntent(replay(w.f, events.slice(0, prune.seq)).state, w.id);
+    assertNoIntent((await replay(w.f, events.slice(0, prune.seq))).state, w.id);
     const unpaired = json(events);
     const mismatchedPrune = unpaired.find((event) => event.seq === prune.seq);
     assert.ok(mismatchedPrune);
     // Keep SDK-required ancestry intact; mismatch only the plugin's release target.
     mismatchedPrune.data[RELEASE_TARGET_KEY].sourceSeq = prune.seq;
-    assertNoIntent(replay(w.f, unpaired).state, w.id);
-    const restored = replay(w.f, events);
+    assertNoIntent((await replay(w.f, unpaired)).state, w.id);
+    const restored = await replay(w.f, events);
     const released = entry(restored.state, w.id);
     assert.equal(released.status, "released");
     assert.equal(released.releaseMode, "inline");
@@ -289,8 +288,8 @@ test("historical body-only summary requests stay unqueued while committed summar
     delete result.data.meta;
     const start = events.find((event) => event.type === "compaction/start");
     assert.ok(start);
-    assertNoIntent(replay(w.f, events.slice(0, start.seq)).state, w.id);
-    const restored = replay(w.f, events);
+    assertNoIntent((await replay(w.f, events.slice(0, start.seq))).state, w.id);
+    const restored = await replay(w.f, events);
     assert.deepEqual(restored.state.summaryRequests, []);
     assert.ok(restored.state.lastSummary);
     assert.equal(entry(restored.state, w.id).status, "summarized");
@@ -304,7 +303,7 @@ test("historical body-only summary requests stay unqueued while committed summar
     assert.equal(page.restoresSurface, false);
 });
 
-test("projection hydration discards version-18 cached queues and refolds body-only history", async (t) => {
+test("fresh cold fold over body-only history drops unverified queues deterministically", async (t) => {
     const w = await ordinaryWorld(t);
     assert.equal((await w.f.invoke(COMPACT_TOOL, { reason: "Old cached request" })).isError, false);
     const events = await eventsOf(w.f);
@@ -316,47 +315,10 @@ test("projection hydration discards version-18 cached queues and refolds body-on
         changed += 1;
     }
     assert.equal(changed, 2);
-    const registry = w.f.ctx.sessionProjections;
-    const cached = json(registry.checkpoint(w.f.session));
-    assert.equal(entry(cached.contextCompression.val, w.id).status, "queued");
-    assert.equal(cached.contextCompression.val.summaryRequests.length, 1);
-    cached.contextCompression.ver = 18;
-    const floor = registry.restoreFloor(cached);
-    assert.equal(floor, 0);
-    assert.throws(
-        () =>
-            registry.restore(
-                cached,
-                events.slice(1),
-                SessionLogOffset(1),
-                w.f.session.header,
-                SessionLogOffset(0),
-            ),
-        /re-read from seq 0/,
+    const folded = events.reduce(
+        (state, event) => ledgerProjection.apply(state, event),
+        ledgerProjection.init(),
     );
-    const restored = Session.create(w.f.session.id, json(events), w.f.session.header);
-    registry.hydrate(restored, cached, events, floor);
-    const state = w.f.engine.state(restored);
-    assertNoIntent(state, w.id);
-    assert.deepEqual(state, replay(w.f, events).state);
-    assert.equal(
-        registry.checkpoint(restored).contextCompression.ver,
-        ledgerProjection.stateVersion,
-    );
-    // A matching version really would reuse these schema-valid queued states.
-    // The mismatch above, rather than incidental fresh construction, removes them.
-    const sameVersion = json(cached);
-    sameVersion.contextCompression.ver = ledgerProjection.stateVersion;
-    const reusedFloor = registry.restoreFloor(sameVersion);
-    assert.ok(reusedFloor > 0);
-    const reused = Session.create(w.f.session.id, json(events), w.f.session.header);
-    registry.hydrate(
-        reused,
-        sameVersion,
-        events.filter((event) => event.seq >= reusedFloor),
-        reusedFloor,
-    );
-    const reusedState = w.f.engine.state(reused);
-    assert.equal(entry(reusedState, w.id).status, "queued");
-    assert.equal(reusedState.summaryRequests[0].status, "queued");
+    assertNoIntent(folded, w.id);
+    assert.deepEqual((await replay(w.f, events)).state, folded);
 });

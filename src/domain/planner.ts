@@ -52,9 +52,11 @@ export function catalog(
     summaryPolicy: SummaryPolicy = resolveSummaryPolicy(),
     pendingReasons: Readonly<Record<number, string>> = {},
 ) {
-    ids = ids?.map(normalizeId);
+    const idFilter = ids === undefined ? undefined : new Set(ids.map(normalizeId));
     const targets =
-        ids === undefined ? state.entries : state.entries.filter((entry) => ids.includes(entry.id));
+        idFilter === undefined
+            ? state.entries
+            : state.entries.filter((entry) => idFilter.has(entry.id));
     const selectable = new Set(
         selectedExclusions(
             state,
@@ -68,9 +70,27 @@ export function catalog(
         pendingReason: pendingReleaseReason(state, entry, selectable, pendingReasons),
     }));
     const matching = (values: readonly string[]) =>
-        values.filter((id) => ids === undefined || ids.includes(id));
+        idFilter === undefined ? values : values.filter((id) => idFilter.has(id));
     const summaryIds = matching(state.lastSummary?.ids ?? []).slice(-limit);
     const excludedIds = matching(state.lastSummary?.excludedIds ?? []).slice(-limit);
+    const projection = state.lastSummary?.projection;
+    const projectedAttachments =
+        projection == null
+            ? []
+            : projection.attachments
+                  .filter(
+                      (item) =>
+                          idFilter === undefined ||
+                          idFilter.has(item.id) ||
+                          idFilter.has(item.ownerId),
+                  )
+                  .slice(-limit);
+    const projectedOmittedReasoning =
+        projection == null
+            ? []
+            : projection.omittedReasoning
+                  .filter((item) => idFilter === undefined || idFilter.has(item.id))
+                  .slice(-limit);
     const lastSummary =
         state.lastSummary === null
             ? null
@@ -83,54 +103,31 @@ export function catalog(
                   excludedTotal: state.lastSummary.excludedIds.length,
                   excludedOmitted: state.lastSummary.excludedIds.length - excludedIds.length,
                   projection:
-                      state.lastSummary.projection == null
+                      projection == null
                           ? null
                           : {
-                                version: state.lastSummary.projection.version,
-                                reasoning: state.lastSummary.projection.reasoning,
-                                images: state.lastSummary.projection.images,
-                                attachments: state.lastSummary.projection.attachments
-                                    .filter(
-                                        (item) =>
-                                            ids === undefined ||
-                                            ids.includes(item.id) ||
-                                            ids.includes(item.ownerId),
-                                    )
-                                    .slice(-limit),
-                                attachmentsTotal: state.lastSummary.projection.attachments.length,
+                                version: projection.version,
+                                reasoning: projection.reasoning,
+                                images: projection.images,
+                                attachments: projectedAttachments,
+                                attachmentsTotal: projection.attachments.length,
                                 attachmentsOmitted:
-                                    state.lastSummary.projection.attachments.length -
-                                    state.lastSummary.projection.attachments
-                                        .filter(
-                                            (item) =>
-                                                ids === undefined ||
-                                                ids.includes(item.id) ||
-                                                ids.includes(item.ownerId),
-                                        )
-                                        .slice(-limit).length,
-                                omittedReasoning: state.lastSummary.projection.omittedReasoning
-                                    .filter((item) => ids === undefined || ids.includes(item.id))
-                                    .slice(-limit),
-                                omittedReasoningTotal:
-                                    state.lastSummary.projection.omittedReasoning.length,
+                                    projection.attachments.length - projectedAttachments.length,
+                                omittedReasoning: projectedOmittedReasoning,
+                                omittedReasoningTotal: projection.omittedReasoning.length,
                                 omittedReasoningOmitted:
-                                    state.lastSummary.projection.omittedReasoning.length -
-                                    state.lastSummary.projection.omittedReasoning
-                                        .filter(
-                                            (item) => ids === undefined || ids.includes(item.id),
-                                        )
-                                        .slice(-limit).length,
-                                omittedReasoningCharacters:
-                                    state.lastSummary.projection.omittedReasoning.reduce(
-                                        (sum, item) => sum + item.characters,
-                                        0,
-                                    ),
+                                    projection.omittedReasoning.length -
+                                    projectedOmittedReasoning.length,
+                                omittedReasoningCharacters: projection.omittedReasoning.reduce(
+                                    (sum, item) => sum + item.characters,
+                                    0,
+                                ),
                             },
               };
     const numbered =
-        ids === undefined
+        idFilter === undefined
             ? state.numbering.slots
-            : state.numbering.slots.filter((slot) => ids.includes(slot.id));
+            : state.numbering.slots.filter((slot) => idFilter.has(slot.id));
     const releasable = new Set(
         state.entries
             .filter((entry) => entry.role !== "user" && entry.role !== "assistant")
@@ -143,7 +140,7 @@ export function catalog(
         releasable: releasable.has(slot.id),
     }));
     const matchedAttachments = state.numbering.attachments.filter(
-        (item) => ids === undefined || ids.includes(item.id) || ids.includes(item.ownerId),
+        (item) => idFilter === undefined || idFilter.has(item.id) || idFilter.has(item.ownerId),
     );
     return {
         summaryPolicy,

@@ -34,13 +34,16 @@ for (const terminal of ["committed", "failed", "cancelled"]) {
                         targetTokens: 100000,
                         cacheReadRatio: 0,
                     },
-                    scheduling: { releasePreference: costBlocked ? 0 : 100 },
+                    scheduling: { attentionBalance: costBlocked ? 0 : 100 },
                     ...(costBlocked
                         ? { usage: { inputTokens: 0, outputTokens: 8, cacheReadTokens: 16000 } }
                         : {}),
                     summaryModels: [{ provider: "test", model: "mock", useSessionAgent: true }],
                     failSummary: terminal === "failed",
-                    tools: { tail_probe: () => evidence },
+                    tools: {
+                        tail_probe: () =>
+                            costBlocked ? "UNSUMMARIZED_TAIL_EVIDENCE ".repeat(5) : evidence,
+                    },
                     responses: [
                         reply("Initial evidence verified."),
                         (_request, fixture) => {
@@ -61,7 +64,7 @@ for (const terminal of ["committed", "failed", "cancelled"]) {
                                 .entries.find((item) => item.sourceSeq === sourceSeq).id;
                             assert.equal(plan.range.seqs.includes(sourceSeq), false);
                             return call("context_release", {
-                                ids: [Number(id)],
+                                ids: [id],
                                 reason: "Tail evidence consumed; conclusion retained.",
                             });
                         },

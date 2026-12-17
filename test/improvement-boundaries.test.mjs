@@ -10,23 +10,20 @@ const candidate = (extra = {}) => ({
     selectedTokens: 10000,
     prefixTokens: 1000,
     headerOverheadTokens: 2000,
-    filterInputTokens: 4000,
-    summarySourceTokens: 4000,
     targetTokens: 14000,
     safetyTokens: 20000,
+    cacheState: "cached",
+    auto: true,
     markedIds: [],
     ...extra,
 });
 
-test("stable request headers do not enter the changed historical cache suffix", () => {
+test("stable request headers are accounted in baseline without turning model_request into a failure", () => {
     const plan = planScheduledCompaction(candidate(), { cacheReadRatio: 1 });
-    assert.equal(plan.retainedSurfaceTokens, 2000);
-    assert.equal(plan.predictedSummaryTokens, 800);
-    assert.equal(plan.rebuiltSuffixTokens, 2800);
-    assert.equal(plan.initialRebuildPenalty, 0);
+    assert.equal(plan.expectedSummaryTokens, 800);
+    assert.equal(plan.netSavingTokens, 9200);
     assert.equal(plan.decision, "execute");
-    assert.equal(plan.reason, "window_pressure");
-    assert.throws(() => planScheduledCompaction(candidate({ headerOverheadTokens: 5000 })));
+    assert.equal(plan.reason, "model_request");
 });
 
 for (const queued of [false, true]) {
@@ -58,12 +55,12 @@ for (const queued of [false, true]) {
         });
         f.session.append("user/message", message, { surfaceOp: "append" });
         if (queued) {
-            const id = f.engine
-                .state(f.session)
-                .entries.find((entry) => entry.messageId === message.id).id;
+            // Put a large cached user suffix after the image so inline release defers for cache_cost.
+            const id = f.engine.state(f.session).numbering.attachments[0].id;
+            f.appendUser("CACHED_SUFFIX_DATA ".repeat(6000));
             const outcome = await f.invoke("context_release", {
-                ids: [Number(id)],
-                reason: "Consumed text",
+                ids: [id],
+                reason: "Consumed image",
             });
             assert.equal(outcome.isError, false);
         }

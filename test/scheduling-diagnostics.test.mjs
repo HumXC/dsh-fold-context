@@ -128,46 +128,42 @@ test("summary input breakdown and protected lower bound conserve token estimates
         input.totalTokens,
         input.historyTokens + input.systemTokens + input.toolsTokens + input.framingTokens,
     );
-    assert.equal(status.plan.filterInputTokens, input.totalTokens);
     assert.equal(
         status.limits.minimumPromptTokens,
         status.limits.headerOverheadTokens +
             status.limits.systemHeadTokens +
             status.limits.protectedTailTokens,
     );
-    assert.ok(status.limits.minimumPromptTokens <= status.plan.totalTokens);
+    assert.ok(status.limits.minimumPromptTokens <= status.pressure.totalTokens);
     assert.deepEqual(await f.engine.schedulingStatus(f.agent, signal()), status);
     assert.equal(JSON.stringify(f.session.snapshotEvents()), before);
     assert.equal(f.calls.length, 0);
 });
 
-test("cost diagnostics explain the forecast and its next window boundary", () => {
-    const policy = resolveSchedulingPolicy({ cacheReadRatio: 0 });
+test("cost diagnostics explain EOQ watermarks and horizon", () => {
+    const policy = resolveSchedulingPolicy({ cacheReadRatio: 0.1, attentionBalance: 50 });
     const value = {
-        trigger: "model_request",
-        totalTokens: 12000,
-        selectedTokens: 8000,
-        prefixTokens: 1000,
-        filterInputTokens: 8000,
-        summarySourceTokens: 8000,
-        markedIds: ["T1"],
-        targetTokens: 17000,
-        safetyTokens: 24000,
+        trigger: "backlog",
+        totalTokens: 50000,
+        selectedTokens: 15000,
+        prefixTokens: 10000,
+        markedIds: ["t1"],
+        cacheState: "unknown",
+        auto: true,
+        targetTokens: 168000,
+        safetyTokens: 226800,
     };
     const plan = planScheduledCompaction(value, policy);
-    const diagnostic = describeScheduling(
-        { reason: plan.reason, plan, limits: null, retryAfterSteps: 0 },
-        policy,
-    );
-    assert.equal(plan.reason, "cost_deferred");
-    assert.match(diagnostic.summary, /later checkpoint.*lower forecast cost/);
-    assert.match(diagnostic.nextAction, /growth, cache changes.*window pressure/);
-    assert.equal(diagnostic.economics.currentUnitCost, plan.currentUnitCost);
-    assert.equal(diagnostic.economics.bestUnitCost, plan.bestUnitCost);
-    assert.ok(diagnostic.economics.bestUnitCost < diagnostic.economics.currentUnitCost);
+    const diagnostic = describeScheduling({
+        reason: plan.reason,
+        plan,
+        limits: null,
+        retryAfterSteps: 0,
+    });
+    assert.equal(plan.reason, "below_optimum");
+    assert.match(diagnostic.summary, /below the optimal compaction watermark/i);
     assert.ok(diagnostic.economics.recommendedAtTokens > value.totalTokens);
-    assert.ok(diagnostic.economics.recommendedAtTokens <= diagnostic.economics.latestStartTokens);
+    assert.ok(diagnostic.economics.optimalCapacity > 0);
     assert.equal(diagnostic.economics.cacheBasis, "assumed_cached");
     assert.equal(diagnostic.economics.confidence, "cold_start");
-    assert.equal(Object.hasOwn(diagnostic.economics, "paybackGap"), false);
 });

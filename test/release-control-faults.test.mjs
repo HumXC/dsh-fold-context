@@ -42,7 +42,7 @@ test("PTC dispatches queue releases without becoming cleanup candidates", async 
     });
     t.after(f.close);
     const id = f.idFor(f.toolRound("read", "Source evidence"));
-    ids = [Number(id)];
+    ids = [id];
     const outcome = await f.invoke("run_code", {
         code: "return await tools.context_release(args)",
         description: "Release evidence",
@@ -96,7 +96,7 @@ test("PTC dispatches queue releases without becoming cleanup candidates", async 
 test("policy feedback added to a native release result is preserved", async (t) => {
     const f = await fixture();
     t.after(f.close);
-    const ids = [Number(f.idFor(f.toolRound("read", "Source evidence")))];
+    const ids = [f.idFor(f.toolRound("read", "Source evidence"))];
     f.ctx.on("tools/post-execute", async (exec, result, next) => {
         const decision = await next();
         return exec.name === "context_release"
@@ -125,7 +125,7 @@ for (const fault of ["message-identity", "metadata"])
     test(`a native result replacement with changed ${fault} revokes cleanup eligibility`, async (t) => {
         const f = await fixture();
         t.after(f.close);
-        const ids = [Number(f.idFor(f.toolRound("read", "Source evidence")))];
+        const ids = [f.idFor(f.toolRound("read", "Source evidence"))];
         await f.invoke("context_release", { ids, reason: "Consumed evidence" });
         const original = f.session
             .snapshotEvents()
@@ -167,8 +167,8 @@ test("multiple concurrent release subcalls settle their targets and retain the P
     });
     t.after(f.close);
     ids = [
-        Number(f.idFor(f.toolRound("read", "First evidence"))),
-        Number(f.idFor(f.toolRound("grep", "Second evidence"))),
+        f.idFor(f.toolRound("read", "First evidence")),
+        f.idFor(f.toolRound("grep", "Second evidence")),
     ];
     const outcome = await f.invoke("run_code", {
         code: "return await Promise.all(releases)",
@@ -206,8 +206,8 @@ test("multiple concurrent release subcalls settle their targets and retain the P
     assert.ok(
         ids.every(
             (id) =>
-                f.engine.state(f.session).entries.find((entry) => entry.id === String(id))
-                    .status === "released",
+                f.engine.state(f.session).entries.find((entry) => entry.id === id).status ===
+                "released",
         ),
     );
 });
@@ -225,7 +225,7 @@ for (const mode of ["native", "ptc"])
                   },
         );
         t.after(f.close);
-        ids = [Number(f.idFor(f.toolRound("read", "Source evidence")))];
+        ids = [f.idFor(f.toolRound("read", "Source evidence"))];
         const outcome = await f.invoke(
             mode === "native" ? "context_release" : "run_code",
             mode === "native"

@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { ContentBlock } from "@deepseek-ai/dsh-llm";
 import type { ProjectionDefinition } from "@deepseek-ai/dsh-session-projection";
 import { appendOne, ID_PATTERN, normalizeId, RECEIPT_KEY, RELEASE_TOOL } from "./protocol.js";
+import { applySurfaceOp } from "./surface.js";
 
 export const RELEASE_CLEANUP_SOURCE = "fold-context-release-cleanup";
 const idSchema = z.string().regex(ID_PATTERN).transform(normalizeId);
@@ -83,31 +84,26 @@ export const releaseControlProjection: ProjectionDefinition<
     init: () => ({ surface: [], groups: [] }),
     apply(state, event) {
         let groups = state.groups;
-        let surface = state.surface;
-        if (event.surfaceOp !== undefined) {
-            if (event.surfaceOp === "append") {
-                surface = appendOne(surface, event.seq);
-            } else {
-                const start = surface.indexOf(event.surfaceOp.startSeq);
-                const end = surface.indexOf(event.surfaceOp.endSeq);
-                if (start < 0 || end < start)
-                    throw new Error("fold-context: control replacement span missing");
-                const removed = new Set(surface.slice(start, end + 1));
-                if (groups.length > 0) {
-                    groups = groups.filter(
-                        (group) =>
-                            !removed.has(group.assistantSeq) &&
-                            group.calls.every(
-                                (call) =>
-                                    call.resultSeq === null ||
-                                    !removed.has(call.resultSeq) ||
-                                    (event.type === "tool/result" &&
-                                        event.data.message.source.callId === call.id),
-                            ),
-                    );
-                }
-                surface = [...surface.slice(0, start), event.seq, ...surface.slice(end + 1)];
-            }
+        const applied = applySurfaceOp(
+            state.surface,
+            event.seq,
+            event.surfaceOp,
+            "fold-context: control replacement span missing",
+        );
+        const surface = applied.surface;
+        if (applied.removed.length > 0 && groups.length > 0) {
+            const removed = new Set(applied.removed);
+            groups = groups.filter(
+                (group) =>
+                    !removed.has(group.assistantSeq) &&
+                    group.calls.every(
+                        (call) =>
+                            call.resultSeq === null ||
+                            !removed.has(call.resultSeq) ||
+                            (event.type === "tool/result" &&
+                                event.data.message.source.callId === call.id),
+                    ),
+            );
         }
         if (event.type === "assistant/message" && event.surfaceOp === "append") {
             const blocks = event.data.message.content;

@@ -1,14 +1,22 @@
 import { z } from "zod";
-import { estimateSessionInputChange } from "./session-input-cost.js";
+import {
+    DEFAULT_GROWTH_TOKENS,
+    DEFAULT_SUMMARY_OUTPUT_TOKENS,
+    evaluateReleaseNetUtility,
+    planCompactionCycle,
+    planCycleFromWindow,
+    selectOptimalReleaseSuffix,
+    shouldAllowModelCompact,
+    type ReleaseUtilityResult,
+} from "./economics.js";
 
-const tokenCountSchema = z.number().finite().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
-const ratioSchema = z.number().finite().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const ratioSchema = z.number().finite().nonnegative().max(1);
 
-/** Relative prices and the user's willingness to pay for marked-context reclamation. */
+/** Unified attention-vs-cost scheduling policy (v2). */
 export const schedulingPolicySchema = z
     .object({
-        cacheReadRatio: ratioSchema.max(1).default(0.1),
-        releasePreference: z.number().finite().int().min(0).max(100).default(50),
+        cacheReadRatio: ratioSchema.default(0.1),
+        attentionBalance: z.number().finite().int().min(0).max(100).default(50),
     })
     .strict();
 
@@ -28,9 +36,7 @@ interface ScheduledSurfaceNode {
 interface ScheduledRangeInput {
     readonly nodes: readonly ScheduledSurfaceNode[];
     readonly retainTokens: number;
-    /** Supply only when the first surface node is a system message. */
     readonly firstSystemSeq?: number;
-    /** Each seq names the first RETAINED node, not the last selected node. */
     readonly legalCuts?: ReadonlySet<number>;
     readonly legalCutPredicate?: (firstRetainedSeq: number) => boolean;
 }
@@ -57,13 +63,6 @@ function checkEstimate(value: number, name: string): number {
     return value;
 }
 
-/**
- * Pure positional parity with the official tail-retention selector. The caller
- * supplies authoritative tool-pair legality; without it selection fails closed.
- * If both legal-cut forms are supplied, both must accept the boundary. A supplied
- * system head that is absent or no longer first also fails closed. This only
- * proposes a range: the official transaction must validate and compact it.
- */
 export function selectScheduledRange(input: ScheduledRangeInput): ScheduledRange | null {
     checkCount(input.retainTokens, "retainTokens");
     if (input.firstSystemSeq !== undefined) checkCount(input.firstSystemSeq, "firstSystemSeq");
@@ -114,428 +113,316 @@ type ScheduledTrigger = "backlog" | "model_request";
 type SchedulingSafetyReason = "pressure" | "overflow";
 type SchedulingCacheState = "unknown" | "cached" | "uncached";
 
-const SUMMARY_OUTPUT_PRICE_WEIGHT = 4;
-
 interface ScheduledCompactionInput {
     readonly trigger: ScheduledTrigger;
     readonly totalTokens: number;
     readonly selectedTokens: number;
     readonly prefixTokens: number;
-    /** Estimated summary request size, including instructions, for diagnostics. */
-    readonly filterInputTokens: number;
-    /** Projected evidence in the replacement, without the request envelope. */
-    readonly summarySourceTokens: number;
     readonly markedIds: readonly string[];
-    /** Total estimated tokens of queued marked entries inside the selected span. */
-    readonly markedTokens?: number;
-    readonly summaryExecution?: "independent" | "session";
-    /** Uncached instruction framing added for session-agent summary preparation. */
-    readonly summaryFramingTokens?: number;
-    readonly routeSignature?: string | null;
-    readonly cacheState?: SchedulingCacheState;
-    readonly independentRebuildTokens?: number;
-    readonly headerOverheadTokens?: number;
-    readonly auto?: boolean;
-    readonly forceSafety?: SchedulingSafetyReason;
-    readonly targetTokens: number;
-    readonly safetyTokens: number;
-    /** Observed business growth per primary request, not a configurable request horizon. */
-    readonly growthTokens?: number | undefined;
-    readonly summaryRatio?: number;
-    readonly summaryMaxTokens?: number;
-    /** Estimated cache-hit tokens at or after the first changed message. */
-    readonly cacheableSuffixTokens?: number;
+    readonly summaryExecution?: undefined | "independent" | "session";
+    readonly summaryFramingTokens?: undefined | number;
+    readonly cacheState: SchedulingCacheState;
+    readonly independentRebuildTokens?: undefined | number;
+    readonly headerOverheadTokens?: undefined | number;
+    readonly auto: boolean;
+    readonly targetTokens?: undefined | number;
+    readonly targetTokensOverride?: undefined | number;
+    readonly safetyTokens?: undefined | number;
+    readonly growthTokens?: undefined | number;
+    readonly summaryMaxTokens?: undefined | number;
+    readonly outputPriceRatio?: undefined | number;
+    readonly safety?: undefined | SchedulingSafetyReason;
 }
-const compactionInputSchema = z
-    .object({
-        trigger: z.enum(["backlog", "model_request"]),
-        totalTokens: tokenCountSchema,
-        selectedTokens: tokenCountSchema,
-        prefixTokens: tokenCountSchema,
-        filterInputTokens: tokenCountSchema,
-        summarySourceTokens: tokenCountSchema,
-        markedIds: z.array(z.string()),
-        markedTokens: tokenCountSchema.optional(),
-        summaryExecution: z.enum(["independent", "session"]).default("independent"),
-        summaryFramingTokens: tokenCountSchema.default(0),
-        routeSignature: z.string().nullable().default(null),
-        cacheState: z.enum(["unknown", "cached", "uncached"]).default("unknown"),
-        independentRebuildTokens: tokenCountSchema.default(0),
-        headerOverheadTokens: tokenCountSchema.default(0),
-        auto: z.boolean().default(true),
-        forceSafety: z.enum(["pressure", "overflow"]).optional(),
-        targetTokens: tokenCountSchema.positive(),
-        safetyTokens: tokenCountSchema.positive(),
-        growthTokens: tokenCountSchema.positive().optional(),
-        summaryRatio: z.number().min(0).max(1).default(0.2),
-        cacheableSuffixTokens: tokenCountSchema.optional(),
-        summaryMaxTokens: tokenCountSchema.positive().default(Number.MAX_SAFE_INTEGER),
-    })
-    .strict()
-    .superRefine((input, ctx) => {
-        if (input.targetTokens >= input.safetyTokens)
-            ctx.addIssue({ code: "custom", message: "target must be below safety boundary" });
-        if (
-            input.prefixTokens + input.headerOverheadTokens + input.selectedTokens >
-            input.totalTokens
-        )
-            ctx.addIssue({
-                code: "custom",
-                message: "selected span and fixed input exceed totalTokens",
-            });
-    });
 
-/** Compare renewable cycles in equal units: cost per newly accumulated business token.
- * A cycle reads an approximately linearly growing prompt, then replaces history.
- * This is a bounded forecast, not an assertion of provider billing or task duration.
- * Pressure bounds how long the economic optimum may be deferred.
- */
 export function planScheduledCompaction(
-    value: ScheduledCompactionInput,
+    input: ScheduledCompactionInput,
     config: Partial<SchedulingPolicy> = {},
 ) {
     const policy = resolveSchedulingPolicy(config);
-    const input = compactionInputSchema.parse(value);
-    const r = policy.cacheReadRatio;
-    const growthTokens = input.growthTokens ?? Math.max(1, Math.ceil(input.targetTokens / 64));
-    const ratio = input.summaryRatio;
-    const { filterInputTokens, totalTokens } = input;
-    const predictedSummaryTokens = Math.min(
-        input.summaryMaxTokens,
-        Math.ceil(input.summarySourceTokens * ratio),
+    const totalTokens = checkEstimate(input.totalTokens, "totalTokens");
+    const selectedTokens = checkEstimate(input.selectedTokens, "selectedTokens");
+    const prefixTokens = checkEstimate(input.prefixTokens, "prefixTokens");
+    const headerOverhead = checkEstimate(input.headerOverheadTokens ?? 0, "headerOverheadTokens");
+    const summaryMax = Math.max(
+        256,
+        Math.round(input.summaryMaxTokens ?? DEFAULT_SUMMARY_OUTPUT_TOKENS),
     );
-    const netSavingTokens = input.selectedTokens - predictedSummaryTokens;
-    const retainedSurfaceTokens =
-        input.totalTokens - input.prefixTokens - input.headerOverheadTokens - input.selectedTokens;
-    // Request envelope and stable system head precede the changed historical span.
-    const rebuiltSuffixTokens = predictedSummaryTokens + retainedSurfaceTokens;
-    const predictedAfterTokens = totalTokens - netSavingTokens;
-    const fullSuffixTokens = input.selectedTokens + retainedSurfaceTokens;
-    const cacheableSuffixTokens = Math.min(
-        fullSuffixTokens,
-        input.cacheableSuffixTokens ??
-            Math.max(0, fullSuffixTokens - input.independentRebuildTokens),
+    const expectedSummaryTokens = Math.min(
+        summaryMax,
+        Math.max(400, Math.round(selectedTokens * 0.08)),
     );
-    // Deferring past the next request re-warms any one-time independent rebuild credit.
-    const deferredBaseCacheableSuffix = Math.min(
-        fullSuffixTokens,
-        cacheableSuffixTokens + input.independentRebuildTokens,
+    const netSavingTokens = Math.max(0, selectedTokens - expectedSummaryTokens);
+    const retainedTail = Math.max(0, totalTokens - prefixTokens - headerOverhead - selectedTokens);
+    const baseTokens = prefixTokens + headerOverhead + retainedTail + expectedSummaryTokens;
+    const rebuildTokens = retainedTail + expectedSummaryTokens;
+    const safetyTokens = Math.max(
+        baseTokens + 1,
+        input.safetyTokens ?? input.targetTokens ?? Math.max(totalTokens, baseTokens + 16000),
     );
-    const inputCost = estimateSessionInputChange(netSavingTokens, cacheableSuffixTokens, r);
-    const initialRebuildPenalty = Math.max(
-        0,
-        inputCost.warmRequestSaving - inputCost.firstRequestSaving,
-    );
-    const summaryCallCost = (additional: number, summaryTokens: number) => {
-        const outputCost = SUMMARY_OUTPUT_PRICE_WEIGHT * summaryTokens;
-        if (input.summaryExecution === "session") {
-            return r * (totalTokens + additional) + input.summaryFramingTokens + outputCost;
-        }
-        const independentInput =
-            Math.max(filterInputTokens, input.summarySourceTokens) + additional;
-        return independentInput + outputCost;
-    };
-    const initialSummaryCallCost = summaryCallCost(0, predictedSummaryTokens);
-    const urgency = Math.max(
-        0,
-        Math.min(1, (totalTokens - input.targetTokens) / (input.safetyTokens - input.targetTokens)),
-    );
-    // Cheap cache permits more of the soft-to-safe band, with a reserve for the next request.
-    const latestStartTokens = Math.max(
-        input.targetTokens,
-        Math.min(
-            input.safetyTokens - growthTokens,
-            input.targetTokens + (input.safetyTokens - input.targetTokens) * (1 - r),
-        ),
-    );
-    const cycleCost = (additional: number) => {
-        const extraSummary = Math.max(
-            0,
-            Math.min(
-                input.summaryMaxTokens - predictedSummaryTokens,
-                Math.ceil(additional * ratio),
-            ),
-        );
-        const before = totalTokens + additional;
-        const after = predictedAfterTokens + extraSummary;
-        const work = before - after;
-        if (work <= 0) return Number.MAX_SAFE_INTEGER;
-        const suffixCache =
-            additional === 0 ? cacheableSuffixTokens : deferredBaseCacheableSuffix + additional;
-        const estimate = estimateSessionInputChange(work, suffixCache, r);
-        const rebuild = Math.max(0, estimate.warmRequestSaving - estimate.firstRequestSaving);
-        const callCost = summaryCallCost(additional, predictedSummaryTokens + extraSummary);
-        return checkEstimate(
-            (rebuild + callCost) / work + (r * (before + after)) / (2 * growthTokens),
-            "cycleCost",
-        );
-    };
-    const currentUnitCost = cycleCost(0);
-    const remaining = Math.max(0, latestStartTokens - totalTokens);
-    let recommendedAtTokens = totalTokens;
-    let bestUnitCost = currentUnitCost;
-    for (let index = 1; index <= 16; index++) {
-        const additional = Math.ceil((remaining * index) / 16);
-        const cost = cycleCost(additional);
-        if (cost < bestUnitCost) {
-            bestUnitCost = cost;
-            recommendedAtTokens = totalTokens + additional;
-        }
-    }
-    const safety =
-        input.forceSafety !== undefined || totalTokens + growthTokens >= input.safetyTokens;
-    const markedBacklogFloor = Math.max(
-        Math.min(4096, Math.ceil(input.targetTokens * 0.15)),
-        Math.min(Math.ceil(input.targetTokens * 0.15), Math.ceil(input.selectedTokens * 0.25)),
-    );
-    const hasMarkedBacklog =
-        input.markedIds.length > 0 &&
-        (input.markedTokens === undefined || input.markedTokens >= markedBacklogFloor);
-    let reason: string;
+    const growthTokens = Math.max(1, input.growthTokens ?? DEFAULT_GROWTH_TOKENS);
+    const execution = input.summaryExecution ?? "independent";
+
+    const cycle = planCompactionCycle({
+        baseTokens,
+        safetyTokens,
+        growthTokens,
+        cacheReadRatio: policy.cacheReadRatio,
+        outputPriceRatio: input.outputPriceRatio,
+        attentionBalance: policy.attentionBalance,
+        summaryExecution: execution,
+        summaryFramingTokens: input.summaryFramingTokens,
+        expectedOutputTokens: expectedSummaryTokens,
+        rebuildTokens,
+        targetTokensOverride: input.targetTokensOverride,
+    });
+
+    const horizonSteps = Math.max(0, (cycle.effectiveCap - totalTokens) / growthTokens);
+    const confidence =
+        input.growthTokens === undefined ? ("cold_start" as const) : ("observed" as const);
+    const safetyReason =
+        input.safety === "overflow"
+            ? ("safety_overflow" as const)
+            : input.safety === "pressure" || totalTokens >= safetyTokens
+              ? ("safety_pressure" as const)
+              : null;
+
     let decision: "execute" | "wait" = "wait";
-    if (input.selectedTokens === 0) reason = "no_selection";
-    else if (netSavingTokens <= 0) reason = "no_savings";
-    else if (safety) {
+    let reason:
+        | "safety_overflow"
+        | "safety_pressure"
+        | "no_savings"
+        | "model_request"
+        | "disabled"
+        | "eoq_optimum"
+        | "below_optimum" = "below_optimum";
+
+    if (safetyReason !== null) {
         decision = "execute";
-        reason = input.forceSafety === "overflow" ? "safety_overflow" : "safety_pressure";
-    } else if (!input.auto && input.trigger !== "model_request") reason = "disabled";
-    else if (
-        input.trigger !== "model_request" &&
-        totalTokens < input.targetTokens &&
-        !hasMarkedBacklog
-    )
-        reason = "no_request";
-    else if (totalTokens >= latestStartTokens) {
+        reason = safetyReason;
+    } else if (netSavingTokens <= 0) {
+        decision = "wait";
+        reason = "no_savings";
+    } else if (input.trigger === "model_request") {
+        if (
+            shouldAllowModelCompact({
+                currentTokens: totalTokens,
+                baseTokens,
+                optimalCapacity: cycle.optimalCapacity,
+                effectiveCap: cycle.effectiveCap,
+                effectiveCapacity: cycle.effectiveCapacity,
+            })
+        ) {
+            decision = "execute";
+            reason = "model_request";
+        } else {
+            decision = "wait";
+            reason = "below_optimum";
+        }
+    } else if (!input.auto) {
+        decision = "wait";
+        reason = "disabled";
+    } else if (totalTokens >= cycle.effectiveCap) {
         decision = "execute";
-        reason = "window_pressure";
-    } else if (
-        recommendedAtTokens <= totalTokens &&
-        (inputCost.firstRequestSaving > 0 || inputCost.warmRequestSaving > 0)
-    ) {
-        decision = "execute";
-        reason = "cost_optimum";
-    } else reason = "cost_deferred";
+        reason = "eoq_optimum";
+    } else {
+        decision = "wait";
+        reason = "below_optimum";
+    }
+
     return {
-        heuristic: "HEURISTIC" as const,
         decision,
         reason,
-        trigger: input.trigger,
-        forceSafety: input.forceSafety ?? null,
-        routeSignature: input.routeSignature,
-        markedIds: [...new Set(input.markedIds)],
         cacheState: input.cacheState,
-        effectiveCacheReadRatio: r,
-        totalTokens,
-        selectedTokens: input.selectedTokens,
-        prefixTokens: input.prefixTokens,
-        headerOverheadTokens: input.headerOverheadTokens,
-        filterInputTokens,
-        predictedSummaryTokens,
-        predictedAfterTokens,
+        markedIds: [...input.markedIds],
+        effectiveCacheReadRatio: policy.cacheReadRatio,
+        attentionBalance: policy.attentionBalance,
+        independentRebuildTokens: input.independentRebuildTokens ?? 0,
         netSavingTokens,
-        retainedSurfaceTokens,
-        rebuiltSuffixTokens,
-        independentRebuildTokens: input.independentRebuildTokens,
-        initialRebuildPenalty,
-        summaryCallCost: initialSummaryCallCost,
-        inputCost,
-        targetTokens: input.targetTokens,
-        safetyTokens: input.safetyTokens,
-        growthTokens,
-        urgency,
-        latestStartTokens: Math.floor(latestStartTokens),
-        recommendedAtTokens,
-        currentUnitCost,
-        bestUnitCost,
-        confidence:
-            input.growthTokens === undefined
-                ? ("cold_start" as const)
-                : ("observed_growth" as const),
+        expectedSummaryTokens,
+        recommendedAtTokens: cycle.effectiveCap,
+        optimalCapacity: Math.round(cycle.optimalCapacity),
+        horizonSteps: Number(horizonSteps.toFixed(1)),
+        confidence,
     };
 }
+
 export type ScheduledCompactionPlan = ReturnType<typeof planScheduledCompaction>;
 
 export type ReleaseOpportunity = SchedulingSafetyReason;
+
 export interface ReleaseCandidate {
     readonly seq: number;
     readonly savingTokens: number;
-    readonly replacementTokens: number;
-    /** Existing measured suffix strictly after this message. */
     readonly suffixTokens: number;
-    /** Possibly cached suffix before any independent invalidation boundary. */
-    readonly cacheSuffixTokens?: number;
-    /** Estimated cache-hit part of the original message. */
-    readonly cacheableOriginalTokens?: number;
-    /** Positive evidence that this original tool result has not entered a primary request. */
-    readonly fresh?: boolean;
-    /** This original already sits inside a suffix that an independent rewrite invalidated. */
-    readonly rebuildPaid?: boolean;
+    readonly cacheSuffixTokens?: undefined | number;
+    readonly fresh?: undefined | boolean;
+    readonly rebuildPaid?: undefined | boolean;
 }
+
 export function releaseCacheImpact(candidate: ReleaseCandidate) {
-    const originalHits =
-        candidate.fresh || candidate.rebuildPaid
-            ? 0
-            : (candidate.cacheableOriginalTokens ??
-              candidate.savingTokens + candidate.replacementTokens);
-    const suffixHits = candidate.rebuildPaid
+    const suffix = Math.max(0, candidate.suffixTokens);
+    const cacheable = candidate.fresh
         ? 0
-        : (candidate.cacheSuffixTokens ?? candidate.suffixTokens);
-    return { originalHits, lostHits: originalHits + suffixHits };
+        : Math.min(suffix, Math.max(0, candidate.cacheSuffixTokens ?? suffix));
+    const credit = candidate.rebuildPaid ? cacheable : 0;
+    const lostHits = Math.max(0, cacheable - credit);
+    return { suffix, cacheable, credit, lostHits };
 }
 
 interface ReleaseBatchInput {
     readonly revision: number;
     readonly totalTokens: number;
+    readonly baseTokens?: undefined | number;
+    readonly rebuildTokens?: undefined | number;
+    readonly targetTokens?: undefined | number;
+    readonly targetTokensOverride?: undefined | number;
+    readonly safetyTokens?: undefined | number;
+    readonly growthTokens?: undefined | number;
+    readonly outputPriceRatio?: undefined | number;
+    readonly summaryExecution?: undefined | "session" | "independent";
     readonly candidates: readonly ReleaseCandidate[];
-    readonly targetTokens?: number;
-    readonly safetyTokens?: number;
-    readonly activeCompaction?: boolean;
-    readonly opportunity?: ReleaseOpportunity;
+    readonly activeCompaction: boolean;
+    readonly opportunity?: undefined | ReleaseOpportunity;
 }
+
 export function planReleaseBatch(input: ReleaseBatchInput, config: Partial<SchedulingPolicy> = {}) {
     const policy = resolveSchedulingPolicy(config);
-    checkCount(input.revision, "revision");
-    checkCount(input.totalTokens, "totalTokens");
-    const preference = policy.releasePreference / 100;
-    const seen = new Set<number>();
-    const candidates = [...input.candidates].sort(
-        (a, b) => a.suffixTokens - b.suffixTokens || b.seq - a.seq,
-    );
-    for (const candidate of candidates) {
-        for (const key of ["seq", "savingTokens", "replacementTokens", "suffixTokens"] as const)
-            checkCount(candidate[key], key);
-        if (candidate.cacheableOriginalTokens !== undefined) {
-            checkCount(candidate.cacheableOriginalTokens, "cacheableOriginalTokens");
-            if (
-                candidate.cacheableOriginalTokens >
-                candidate.savingTokens + candidate.replacementTokens
-            )
-                throw new RangeError("cached original exceeds original tokens");
+    const sorted = [...input.candidates].sort((a, b) => a.seq - b.seq);
+
+    type PricedCandidate = ReleaseCandidate & { lostCacheHitTokens: number };
+
+    const buildResult = (
+        decision: "execute" | "wait",
+        reason:
+            | "no_releases"
+            | "active_compaction"
+            | "no_net_saving"
+            | "cache_cost"
+            | "economical_release"
+            | "attention_release"
+            | "safety_pressure"
+            | "safety_overflow",
+        selected: readonly PricedCandidate[],
+        deferred: readonly ReleaseCandidate[],
+        utility: ReleaseUtilityResult | null,
+        evaluated: Array<{
+            seqs: number[];
+            savingTokens: number;
+            lostCacheHitTokens: number;
+            netUtility: number;
+            financialNetSaving: number;
+            approved: boolean;
+        }> = [],
+    ) => {
+        const pendingReasons: Record<
+            number,
+            "scheduled_at_boundary" | "no_net_saving" | "active_compaction" | "cache_cost"
+        > = {};
+        for (const item of selected) {
+            pendingReasons[item.seq] = "scheduled_at_boundary";
         }
-        if (candidate.cacheSuffixTokens !== undefined) {
-            checkCount(candidate.cacheSuffixTokens, "cacheSuffixTokens");
-            if (candidate.cacheSuffixTokens > candidate.suffixTokens)
-                throw new RangeError("cache suffix exceeds full suffix");
+        for (const item of deferred) {
+            pendingReasons[item.seq] =
+                item.savingTokens <= 0
+                    ? "no_net_saving"
+                    : reason === "active_compaction"
+                      ? "active_compaction"
+                      : "cache_cost";
         }
-        if (seen.has(candidate.seq)) throw new RangeError("duplicate release replacement");
-        seen.add(candidate.seq);
-    }
-    const r = policy.cacheReadRatio;
-    const target = input.targetTokens ?? input.totalTokens;
-    const safety = input.safetyTokens ?? Math.max(target + 1, input.totalTokens + 1);
-    const urgency = Math.max(
-        0,
-        Math.min(1, (input.totalTokens - target) / Math.max(1, safety - target)),
-    );
-    let selectedCount = 0;
-    let releaseTokens = 0;
-    let rebuildTokens = 0;
-    // Keep nonpositive replacements deferred, including negative deltas clamped by the caller.
-    // Their original bodies remain in suffixTokens and must not receive a savings deduction.
-    const beneficial = candidates.filter((candidate) => candidate.savingTokens > 0);
-    // Evaluate suffix batches, allowing cheap recent replacements past an expensive older mark.
-    let saving = 0;
-    let removedHitTokens = 0;
-    let bestScore = -1e-9;
-    let evaluated: {
-        suffixTokens: number;
-        rebuildTokens: number;
-        rebuildCost: number;
-        savingCost: number;
-        weightedRebuildCost: number;
-        weightedSavingValue: number;
-        inputCost: ReturnType<typeof estimateSessionInputChange>;
-    } | null = null;
-    let selectedSavingCost = 0;
-    let selectedReason = "economical_release";
-    for (let index = 0; index < beneficial.length; index++) {
-        const candidate = beneficial[index]!;
-        saving += candidate.savingTokens;
-        // The oldest replacement invalidates the shared suffix once, unioning the whole batch.
-        const { originalHits, lostHits } = releaseCacheImpact(candidate);
-        removedHitTokens += Math.min(originalHits, candidate.savingTokens);
-        const suffix = Math.max(0, lostHits - removedHitTokens);
-        const inputCost = estimateSessionInputChange(saving, lostHits, r);
-        const penalty = suffix * (1 - r);
-        const savingCost = inputCost.firstRequestSaving + penalty;
-        const weightedRebuildCost = (1 - preference) * (1 - urgency) * penalty;
-        const weightedSavingValue = (1 - preference) * savingCost + preference * saving;
-        const netScore = weightedSavingValue - weightedRebuildCost;
-        evaluated = {
-            suffixTokens:
-                Math.max(0, candidate.suffixTokens - (saving - candidate.savingTokens)) +
-                candidate.replacementTokens,
-            rebuildTokens: suffix,
-            rebuildCost: penalty,
-            savingCost,
-            weightedRebuildCost,
-            weightedSavingValue,
-            inputCost,
+        let savingTokens = 0;
+        let lostCacheHitTokens = 0;
+        for (const item of selected) {
+            savingTokens += Math.max(0, item.savingTokens);
+            if (item.lostCacheHitTokens > lostCacheHitTokens)
+                lostCacheHitTokens = item.lostCacheHitTokens;
+        }
+        return {
+            revision: input.revision,
+            decision,
+            reason,
+            selectedSeqs: selected.map((item) => item.seq),
+            deferredSeqs: deferred.map((item) => item.seq),
+            pendingReasons,
+            savingTokens,
+            lostCacheHitTokens,
+            attentionBalance: policy.attentionBalance,
+            cacheReadRatio: policy.cacheReadRatio,
+            utility: utility
+                ? {
+                      approved: utility.approved,
+                      netUtility: Math.round(utility.netUtility),
+                      grossBenefit: Math.round(utility.grossBenefit),
+                      rebuildCost: Math.round(utility.rebuildCost),
+                      financialNetSaving: Math.round(utility.financialNetSaving),
+                      horizonSteps: Number(utility.horizonSteps.toFixed(1)),
+                  }
+                : null,
+            evaluated,
         };
-        // Maximize preference-weighted net value across suffix prefixes so a profitable recent
-        // candidate never cross-subsidizes a marginally value-destroying older cache invalidation.
-        if (
-            saving > 0 &&
-            (input.opportunity !== undefined || (netScore >= -1e-9 && netScore >= bestScore - 1e-9))
-        ) {
-            selectedCount = index + 1;
-            releaseTokens = saving;
-            rebuildTokens = suffix;
-            selectedSavingCost = savingCost;
-            if (netScore > bestScore) bestScore = netScore;
-            selectedReason =
-                inputCost.firstRequestSaving + urgency * penalty >= 0
-                    ? "economical_release"
-                    : "preference_release";
-        }
-    }
-    if (input.activeCompaction) {
-        selectedCount = 0;
-        releaseTokens = 0;
-        rebuildTokens = 0;
-    }
-    const selectedSeqs = beneficial.slice(0, selectedCount).map((item) => item.seq);
-    const selected = new Set(selectedSeqs);
-    const decision = selectedCount > 0 ? ("execute" as const) : ("wait" as const);
-    const reason = input.activeCompaction
-        ? "active_compaction"
-        : candidates.length === 0
-          ? "no_releases"
-          : decision === "wait"
-            ? beneficial.length === 0
-                ? "no_net_saving"
-                : "cache_cost"
-            : input.opportunity !== undefined
-              ? `opportunity_${input.opportunity}`
-              : selectedReason;
-    return {
-        revision: input.revision,
-        decision,
-        releasePreference: policy.releasePreference,
-        urgency,
-        reason,
-        selectedSeqs,
-        releaseTokens,
-        releaseCount: selectedSeqs.length,
-        deferredCount: candidates.length - selectedSeqs.length,
-        deferredTokens:
-            candidates.reduce((sum, item) => sum + item.savingTokens, 0) - releaseTokens,
-        rebuildTokens,
-        rebuildCost: rebuildTokens * (1 - r),
-        savingCost: input.activeCompaction ? 0 : selectedSavingCost,
-        evaluated,
-        pendingReasons: Object.fromEntries(
-            candidates.map((candidate) => [
-                candidate.seq,
-                input.activeCompaction
-                    ? "summary_in_progress"
-                    : candidate.savingTokens <= 0
-                      ? "no_net_saving"
-                      : selected.has(candidate.seq)
-                        ? "scheduled_at_boundary"
-                        : "cache_cost",
-            ]),
-        ) as Record<number, string>,
     };
+
+    if (sorted.length === 0) return buildResult("wait", "no_releases", [], [], null);
+    if (input.activeCompaction) return buildResult("wait", "active_compaction", [], sorted, null);
+
+    const positive: PricedCandidate[] = [];
+    const nonPositive: ReleaseCandidate[] = [];
+    for (const item of sorted) {
+        if (item.savingTokens > 0)
+            positive.push({ ...item, lostCacheHitTokens: releaseCacheImpact(item).lostHits });
+        else nonPositive.push(item);
+    }
+    if (positive.length === 0) return buildResult("wait", "no_net_saving", [], sorted, null);
+
+    if (input.opportunity !== undefined) {
+        const reason = input.opportunity === "overflow" ? "safety_overflow" : "safety_pressure";
+        return buildResult("execute", reason, positive, nonPositive, null);
+    }
+
+    const cycle = planCycleFromWindow({
+        totalTokens: input.totalTokens,
+        baseTokens: input.baseTokens,
+        rebuildTokens: input.rebuildTokens,
+        targetTokens: input.targetTokens,
+        targetTokensOverride: input.targetTokensOverride,
+        safetyTokens: input.safetyTokens,
+        growthTokens: input.growthTokens,
+        cacheReadRatio: policy.cacheReadRatio,
+        outputPriceRatio: input.outputPriceRatio,
+        attentionBalance: policy.attentionBalance,
+        summaryExecution: input.summaryExecution,
+    });
+
+    const optimal = selectOptimalReleaseSuffix(
+        positive,
+        (savingTokens, lostCacheHitTokens) =>
+            evaluateReleaseNetUtility({
+                cycle,
+                currentTokens: input.totalTokens,
+                savingTokens,
+                lostCacheHitTokens,
+                attentionBalance: policy.attentionBalance,
+            }),
+        { selectAllPositive: policy.attentionBalance >= 100 },
+    );
+
+    const evaluated = optimal.evaluated.map((row) => ({
+        seqs: positive.slice(row.startIndex).map((item) => item.seq),
+        savingTokens: row.savingTokens,
+        lostCacheHitTokens: row.lostCacheHitTokens,
+        netUtility: Math.round(row.utility.netUtility),
+        financialNetSaving: Math.round(row.utility.financialNetSaving),
+        approved: row.utility.approved,
+    }));
+
+    if (optimal.selected.length === 0 || optimal.utility === null) {
+        return buildResult("wait", "cache_cost", [], sorted, null, evaluated);
+    }
+
+    const deferred: ReleaseCandidate[] = [...optimal.deferred, ...nonPositive];
+    const reason =
+        optimal.utility.financialNetSaving >= 0 ? "economical_release" : "attention_release";
+
+    return buildResult("execute", reason, optimal.selected, deferred, optimal.utility, evaluated);
 }
+
 export type ReleaseBatchPlan = ReturnType<typeof planReleaseBatch>;

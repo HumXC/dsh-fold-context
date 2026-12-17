@@ -1,291 +1,466 @@
-import type { FoldCompactionConfig } from "../config.js";
 import { parseTokenCount } from "./token-count.js";
-import type { SummaryPolicy } from "./summary-policy.js";
-import type { SchedulingPolicy } from "./scheduler.js";
-import type { ReminderPolicy } from "./reminder.js";
-type Words = { zh: string; en: string };
-export interface PolicyField {
-    key: string;
-    type: "integer" | "number" | "boolean" | "enum" | "tokens";
-    label: Words;
-    help: Words;
-    default: number | boolean | string | null;
-    control?: "range";
-    min?: number;
-    max?: number;
-    perModel?: boolean;
-    choices?: { value: string; label: Words }[];
-}
-interface PolicyGroup {
-    key: "compaction" | "summary" | "scheduling" | "reminders";
-    label: Words;
-    help: Words;
-    fields: PolicyField[];
-}
-interface PolicyValues {
-    compaction: FoldCompactionConfig;
-    summary: SummaryPolicy;
-    scheduling: SchedulingPolicy;
-    reminders: ReminderPolicy;
-}
-/** Each omitted field inherits the preset; no group switches or legacy wrappers. */
-export type PolicyOverrides = { [K in keyof PolicyValues]: Partial<PolicyValues[K]> };
+import {
+    DEFAULT_SUMMARY_PROMPT_ID,
+    summaryPromptsSchema,
+    type SummaryPrompt,
+} from "./summary-prompts.js";
+import type {
+    ExternalSummaryModel,
+    SummaryCandidate,
+    SummaryEffort,
+    SummaryRoute,
+} from "./summary-models.js";
 
-type ModelPolicies = NonNullable<FoldCompactionConfig["modelPolicies"]>;
+export type SummaryMode = "session" | "other";
+export type SummaryFallback = "self" | "models" | "none";
+export type SummaryInputReasoning = "omit-from-summary" | "preserve";
+export type SummaryInputImages = "auto" | "references";
 
-/** An explicit empty list clears common model overrides; nonempty lists override by route and field. */
-export function mergeModelPolicies(
-    common?: ModelPolicies,
-    preset?: ModelPolicies,
-): ModelPolicies | undefined {
-    if (preset === undefined) return common;
-    if (preset.length === 0 || common === undefined) return preset;
-    const routeKey = ({ provider, model }: ModelPolicies[number]) =>
-        JSON.stringify([provider, model]);
-    const rows = new Map(common.map((row) => [routeKey(row), row]));
-    for (const row of preset) {
-        const key = routeKey(row);
-        rows.set(key, { ...rows.get(key), ...row });
-    }
-    return [...rows.values()];
+export interface SummaryExecutionConfig {
+    mode?: SummaryMode;
+    reasoningEffort?: SummaryEffort;
+    fallback?: SummaryFallback;
+    models?: ExternalSummaryModel[];
+    inputReasoning?: SummaryInputReasoning;
+    inputImages?: SummaryInputImages;
 }
-const words = (zh: string, en: string): Words => ({ zh, en });
-const field = (
-    key: string,
-    type: PolicyField["type"],
-    initial: PolicyField["default"],
-    zh: string,
-    en: string,
-    helpZh: string,
-    helpEn: string,
-    bounds: Partial<PolicyField> = {},
-): PolicyField => ({
-    key,
-    type,
-    default: initial,
-    label: words(zh, en),
-    help: words(helpZh, helpEn),
-    ...bounds,
+
+export interface ProfileSettings {
+    auto?: boolean;
+    attentionBalance?: number;
+    cacheReadRatio?: number;
+    cacheWriteRatio?: number;
+    outputPriceRatio?: number;
+    inputPricePer1M?: number | null;
+    targetTokens?: number | null;
+    summaryMaxTokens?: number;
+    reminders?: boolean;
+    promptId?: string;
+    summary?: SummaryExecutionConfig;
+}
+
+export interface ModelProfile extends ProfileSettings {
+    provider: string;
+    model: string;
+}
+
+export interface FoldBackendSettings {
+    defaults: ProfileSettings;
+    models: ModelProfile[];
+    prompts: SummaryPrompt[];
+}
+
+export interface ResolvedSummaryExecution {
+    mode: SummaryMode;
+    reasoningEffort: SummaryEffort;
+    fallback: SummaryFallback;
+    models: ExternalSummaryModel[];
+    inputReasoning: SummaryInputReasoning;
+    inputImages: SummaryInputImages;
+}
+
+export interface ResolvedModelProfile {
+    auto: boolean;
+    attentionBalance: number;
+    cacheReadRatio: number;
+    cacheWriteRatio: number;
+    outputPriceRatio: number;
+    inputPricePer1M: number | null;
+    targetTokens: number | null;
+    summaryMaxTokens: number;
+    reminders: boolean;
+    promptId: string;
+    summary: ResolvedSummaryExecution;
+}
+
+export interface SummaryExecutionPlan {
+    readonly sessionTarget: SummaryCandidate | null;
+    readonly fallbackCandidates: readonly SummaryCandidate[];
+}
+
+export interface PromptReference {
+    readonly promptId: string;
+    readonly id: string;
+    readonly label: string;
+}
+
+export const DEFAULT_PROFILE: Readonly<ResolvedModelProfile> = Object.freeze({
+    auto: true,
+    attentionBalance: 50,
+    cacheReadRatio: 0.1,
+    cacheWriteRatio: 1.25,
+    outputPriceRatio: 4,
+    inputPricePer1M: null,
+    targetTokens: null,
+    summaryMaxTokens: 8192,
+    reminders: true,
+    promptId: DEFAULT_SUMMARY_PROMPT_ID,
+    summary: Object.freeze({
+        mode: "session" as const,
+        reasoningEffort: "low" as const,
+        fallback: "self" as const,
+        models: [],
+        inputReasoning: "omit-from-summary" as const,
+        inputImages: "auto" as const,
+    }),
 });
-export const POLICY_GROUPS: PolicyGroup[] = [
-    {
-        key: "compaction",
-        label: words("窗口与自动摘要", "Window and automation"),
-        help: words(
-            "未设置的字段使用默认值。模型专属值覆盖通用值。",
-            "Omitted fields use defaults. Model-specific values override general values.",
-        ),
-        fields: [
-            field(
-                "auto",
-                "boolean",
-                true,
-                "自动摘要",
-                "Automatic summaries",
-                "允许调度器主动生成摘要；关闭后仍处理已有申请和窗口安全恢复。",
-                "Allow proactive summaries; queued requests and safety recovery remain available.",
-            ),
-            field(
-                "targetTokens",
-                "tokens",
-                null,
-                "目标窗口（token）",
-                "Target window (tokens)",
-                "留空自动推导；高于安全边界时按实际容量限制。",
-                "Leave automatic; constrained by the actual safety boundary.",
-                { min: 1, max: Number.MAX_SAFE_INTEGER, perModel: true },
-            ),
-            field(
-                "cacheReadRatio",
-                "number",
-                0.1,
-                "缓存成本比",
-                "Cache read cost ratio",
-                "缓存命中输入价除以未命中输入价。释放和压缩均使用会话模型的生效费率。",
-                "Cache-hit input price divided by the cache-miss input price. Release and compression use the effective session model ratio.",
-                { min: 0, max: 1, perModel: true },
-            ),
-            field(
-                "summaryMaxTokens",
-                "integer",
-                8192,
-                "摘要输出上限",
-                "Summary output limit",
-                "限制摘要输出，不改变主会话的输出配置。",
-                "Limits summary output without changing the primary model's output configuration.",
-                { min: 1, max: Number.MAX_SAFE_INTEGER },
-            ),
-        ],
-    },
-    {
-        key: "scheduling",
-        label: words("释放偏好", "Release preference"),
-        help: words(
-            "决定为腾出上下文可接受的首轮额外输入成本。",
-            "Controls how much additional first-request input cost is acceptable when releasing context.",
-        ),
-        fields: [
-            field(
-                "releasePreference",
-                "integer",
-                50,
-                "释放偏好",
-                "Release preference",
-                "常规压力下，0 要求首轮至少打平，默认 50 允许每净释放一个 token 多付一个未命中 token 的成本，100 优先释放。",
-                "At normal pressure, 0 requires breaking even on the first request, 50 allows one extra uncached input unit per net token removed, and 100 prioritizes release.",
-                { min: 0, max: 100, control: "range" },
-            ),
-        ],
-    },
-    {
-        key: "summary",
-        label: words("摘要内容", "Summary content"),
-        help: words(
-            "保留任务所需证据和可恢复引用。",
-            "Preserve task evidence and recoverable references.",
-        ),
-        fields: [
-            field(
-                "reasoning",
-                "enum",
-                "omit-from-summary",
-                "历史思考",
-                "Historical reasoning",
-                "控制摘要输入中的历史思考。",
-                "Controls historical reasoning in summary input.",
-                {
-                    choices: [
-                        { value: "omit-from-summary", label: words("省略", "Omit") },
-                        { value: "preserve", label: words("保留", "Preserve") },
-                    ],
-                },
-            ),
-            field(
-                "images",
-                "enum",
-                "auto",
-                "图片处理",
-                "Images",
-                "自动处理或仅保留引用。",
-                "Automatic handling or references only.",
-                {
-                    choices: [
-                        { value: "auto", label: words("自动", "Automatic") },
-                        { value: "references", label: words("引用", "References") },
-                    ],
-                },
-            ),
-        ],
-    },
-    {
-        key: "reminders",
-        label: words("释放提醒", "Release reminders"),
-        help: words(
-            "提示模型判断内容价值，不自动授权释放。",
-            "Ask the model to assess evidence; reminders never authorize release.",
-        ),
-        fields: [
-            field(
-                "enabled",
-                "boolean",
-                true,
-                "候选提醒",
-                "Candidate reminders",
-                "按窗口压力、候选收益和状态变化合并提醒。",
-                "Batch reminders using pressure, candidate benefit and state changes.",
-            ),
-        ],
-    },
-];
-/** Shared with the bundled Client; rejects unknown/legacy keys. */
-export function normalizePolicyOverrides(input: unknown = {}): PolicyOverrides {
+
+export const EMPTY_BACKEND_SETTINGS: Readonly<FoldBackendSettings> = Object.freeze({
+    defaults: Object.freeze({}),
+    models: Object.freeze([]) as unknown as ModelProfile[],
+    prompts: Object.freeze([]) as unknown as SummaryPrompt[],
+});
+
+export const MAX_MODEL_PROFILES = 128;
+export const MAX_EXTERNAL_SUMMARY_MODELS = 16;
+
+/** Shared with the bundled Client; self-contained validator using only parseTokenCount. */
+export function normalizeProfileSettings(
+    input: unknown = {},
+    prefix = "defaults",
+): ProfileSettings {
     const invalid = (path: string): never => {
-        throw Object.assign(new Error("Invalid policy setting: " + path), { path });
+        throw Object.assign(new Error("Invalid fold setting: " + path), { path });
     };
-    const record = (value: unknown): value is Record<string, unknown> =>
+    const isObj = (value: unknown): value is Record<string, unknown> =>
         value !== null && typeof value === "object" && !Array.isArray(value);
-    if (!record(input)) return invalid("policy");
-    for (const key of Object.keys(input))
-        if (!POLICY_GROUPS.some((group) => group.key === key)) invalid(key);
-    const validate = (field: PolicyField, value: unknown, path: string): unknown => {
-        if (value === undefined) return undefined;
-        if (field.type === "tokens") {
+    if (input === undefined) return {};
+    if (!isObj(input)) return invalid(prefix);
+
+    const allowedTop = [
+        "auto",
+        "attentionBalance",
+        "cacheReadRatio",
+        "cacheWriteRatio",
+        "outputPriceRatio",
+        "inputPricePer1M",
+        "targetTokens",
+        "summaryMaxTokens",
+        "reminders",
+        "promptId",
+        "summary",
+    ];
+    for (const key of Object.keys(input)) {
+        if (!allowedTop.includes(key)) invalid(`${prefix}.${key}`);
+    }
+
+    const out: ProfileSettings = {};
+
+    if (input.auto !== undefined) {
+        if (typeof input.auto !== "boolean") return invalid(`${prefix}.auto`);
+        out.auto = input.auto;
+    }
+
+    if (input.attentionBalance !== undefined) {
+        const value = input.attentionBalance;
+        if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 100)
+            invalid(`${prefix}.attentionBalance`);
+        out.attentionBalance = value as number;
+    }
+
+    if (input.cacheReadRatio !== undefined) {
+        const value = input.cacheReadRatio;
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1)
+            invalid(`${prefix}.cacheReadRatio`);
+        out.cacheReadRatio = value as number;
+    }
+
+    if (input.cacheWriteRatio !== undefined) {
+        const value = input.cacheWriteRatio;
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 5)
+            invalid(`${prefix}.cacheWriteRatio`);
+        out.cacheWriteRatio = value as number;
+    }
+
+    if (input.outputPriceRatio !== undefined) {
+        const value = input.outputPriceRatio;
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 50)
+            invalid(`${prefix}.outputPriceRatio`);
+        out.outputPriceRatio = value as number;
+    }
+
+    if (input.inputPricePer1M !== undefined) {
+        if (input.inputPricePer1M === null) {
+            out.inputPricePer1M = null;
+        } else {
+            const value = input.inputPricePer1M;
+            if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > 10000)
+                invalid(`${prefix}.inputPricePer1M`);
+            out.inputPricePer1M = value as number;
+        }
+    }
+
+    if (input.targetTokens !== undefined) {
+        if (input.targetTokens === null) {
+            out.targetTokens = null;
+        } else {
+            let parsed: number;
             try {
-                value = parseTokenCount(value);
-                if (
-                    (field.min !== undefined && (value as number) < field.min) ||
-                    (field.max !== undefined && (value as number) > field.max)
-                )
-                    return invalid(path);
-                return value;
+                parsed = parseTokenCount(input.targetTokens);
             } catch {
-                return invalid(path);
+                return invalid(`${prefix}.targetTokens`);
             }
+            if (!Number.isSafeInteger(parsed) || parsed < 1) invalid(`${prefix}.targetTokens`);
+            out.targetTokens = parsed;
         }
-        if (field.type === "boolean") {
-            if (typeof value !== "boolean") invalid(path);
-        } else if (field.type === "enum") {
-            if (!field.choices?.some((choice) => choice.value === value)) invalid(path);
-        } else if (
-            typeof value !== "number" ||
-            !Number.isFinite(value) ||
-            (field.type === "integer" && !Number.isSafeInteger(value)) ||
-            (field.min !== undefined && value < field.min) ||
-            (field.max !== undefined && value > field.max)
-        )
-            invalid(path);
-        return value;
-    };
-    const result: Record<string, unknown> = {};
-    for (const group of POLICY_GROUPS) {
-        const source = input[group.key] === undefined ? {} : input[group.key];
-        if (!record(source)) return invalid(group.key);
-        const allowed = group.fields.map((field) => field.key);
-        if (group.key === "compaction") allowed.push("modelPolicies");
-        for (const key of Object.keys(source))
-            if (!allowed.includes(key)) invalid(group.key + "." + key);
-        const values: Record<string, unknown> = {};
-        for (const field of group.fields) {
-            const value = validate(field, source[field.key], group.key + "." + field.key);
-            if (value !== undefined) values[field.key] = value;
+    }
+
+    if (input.summaryMaxTokens !== undefined) {
+        const value = input.summaryMaxTokens;
+        if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1)
+            invalid(`${prefix}.summaryMaxTokens`);
+        out.summaryMaxTokens = value as number;
+    }
+
+    if (input.reminders !== undefined) {
+        if (typeof input.reminders !== "boolean") return invalid(`${prefix}.reminders`);
+        out.reminders = input.reminders;
+    }
+
+    if (input.promptId !== undefined) {
+        const value = input.promptId;
+        if (typeof value !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(value))
+            invalid(`${prefix}.promptId`);
+        out.promptId = value as string;
+    }
+
+    if (input.summary !== undefined) {
+        const raw = input.summary;
+        const sp = `${prefix}.summary`;
+        if (!isObj(raw)) return invalid(sp);
+        const allowedSummary = [
+            "mode",
+            "reasoningEffort",
+            "fallback",
+            "models",
+            "inputReasoning",
+            "inputImages",
+        ];
+        for (const key of Object.keys(raw)) {
+            if (!allowedSummary.includes(key)) invalid(`${sp}.${key}`);
         }
-        if (group.key === "compaction" && source.modelPolicies !== undefined) {
-            if (!Array.isArray(source.modelPolicies) || source.modelPolicies.length > 128)
-                invalid("compaction.modelPolicies");
-            const routes = new Set<string>();
-            values.modelPolicies = (source.modelPolicies as unknown[]).map((policy, index) => {
-                const path = "compaction.modelPolicies." + index;
-                if (
-                    !record(policy) ||
-                    typeof policy.provider !== "string" ||
-                    !policy.provider.trim() ||
-                    typeof policy.model !== "string" ||
-                    !policy.model.trim()
-                )
-                    return invalid(path);
-                const key = JSON.stringify([policy.provider, policy.model]);
-                if (routes.has(key)) invalid(path);
-                routes.add(key);
-                const fields = group.fields.filter((field) => field.perModel);
-                for (const key of Object.keys(policy))
-                    if (
-                        key !== "provider" &&
-                        key !== "model" &&
-                        !fields.some((field) => field.key === key)
-                    )
-                        invalid(path + "." + key);
-                const row: Record<string, unknown> = {
-                    provider: policy.provider,
-                    model: policy.model,
-                };
-                for (const field of fields) {
-                    const value = validate(field, policy[field.key], path + "." + field.key);
-                    if (value !== undefined) row[field.key] = value;
+        const summary: SummaryExecutionConfig = {};
+        if (raw.mode !== undefined) {
+            if (raw.mode !== "session" && raw.mode !== "other") invalid(`${sp}.mode`);
+            summary.mode = raw.mode as SummaryMode;
+        }
+        if (raw.reasoningEffort !== undefined) {
+            if (
+                typeof raw.reasoningEffort !== "string" ||
+                !raw.reasoningEffort.trim() ||
+                raw.reasoningEffort.length > 64
+            )
+                invalid(`${sp}.reasoningEffort`);
+            summary.reasoningEffort = (raw.reasoningEffort as string).trim();
+        }
+        if (raw.fallback !== undefined) {
+            if (raw.fallback !== "self" && raw.fallback !== "models" && raw.fallback !== "none")
+                invalid(`${sp}.fallback`);
+            summary.fallback = raw.fallback as SummaryFallback;
+        }
+        if (raw.models !== undefined) {
+            if (!Array.isArray(raw.models) || raw.models.length > 16) invalid(`${sp}.models`);
+            summary.models = (raw.models as unknown[]).map((row, index) => {
+                const mp = `${sp}.models.${index}`;
+                if (!isObj(row)) return invalid(mp);
+                for (const key of Object.keys(row)) {
+                    if (key !== "provider" && key !== "model" && key !== "reasoningEffort")
+                        invalid(`${mp}.${key}`);
                 }
-                return row;
+                if (typeof row.provider !== "string" || !row.provider.trim())
+                    invalid(`${mp}.provider`);
+                if (typeof row.model !== "string" || !row.model.trim()) invalid(`${mp}.model`);
+                const item: ExternalSummaryModel = {
+                    provider: (row.provider as string).trim(),
+                    model: (row.model as string).trim(),
+                };
+                if (row.reasoningEffort !== undefined) {
+                    if (
+                        typeof row.reasoningEffort !== "string" ||
+                        !row.reasoningEffort.trim() ||
+                        row.reasoningEffort.length > 64 ||
+                        row.reasoningEffort.trim() === "inherit"
+                    )
+                        invalid(`${mp}.reasoningEffort`);
+                    item.reasoningEffort = (row.reasoningEffort as string).trim();
+                }
+                return item;
             });
         }
-        result[group.key] = values;
+        if (raw.inputReasoning !== undefined) {
+            if (raw.inputReasoning !== "omit-from-summary" && raw.inputReasoning !== "preserve")
+                invalid(`${sp}.inputReasoning`);
+            summary.inputReasoning = raw.inputReasoning as SummaryInputReasoning;
+        }
+        if (raw.inputImages !== undefined) {
+            if (raw.inputImages !== "auto" && raw.inputImages !== "references")
+                invalid(`${sp}.inputImages`);
+            summary.inputImages = raw.inputImages as SummaryInputImages;
+        }
+        if (Object.keys(summary).length > 0) out.summary = summary;
     }
-    return result as PolicyOverrides;
+
+    return out;
+}
+
+/** Shared with the bundled Client; validates unique provider/model routes. */
+export function normalizeModelProfiles(input: unknown = []): ModelProfile[] {
+    const invalid = (path: string): never => {
+        throw Object.assign(new Error("Invalid fold setting: " + path), { path });
+    };
+    const isObj = (value: unknown): value is Record<string, unknown> =>
+        value !== null && typeof value === "object" && !Array.isArray(value);
+    if (input === undefined) return [];
+    if (!Array.isArray(input) || input.length > 128) return invalid("models");
+    const seen = new Set<string>();
+    return input.map((entry, index) => {
+        const path = `models.${index}`;
+        if (!isObj(entry)) return invalid(path);
+        const { provider, model, ...rest } = entry;
+        if (typeof provider !== "string" || !provider.trim()) invalid(`${path}.provider`);
+        if (typeof model !== "string" || !model.trim()) invalid(`${path}.model`);
+        const p = (provider as string).trim();
+        const m = (model as string).trim();
+        const routeKey = JSON.stringify([p, m]);
+        if (seen.has(routeKey)) invalid(path);
+        seen.add(routeKey);
+        const settings = normalizeProfileSettings(rest, path);
+        return { provider: p, model: m, ...settings };
+    });
+}
+
+export function normalizeBackendSettings(input: unknown = {}): FoldBackendSettings {
+    if (input === null || typeof input !== "object" || Array.isArray(input)) {
+        throw Object.assign(new Error("Invalid fold setting: settings"), { path: "settings" });
+    }
+    const raw = input as Record<string, unknown>;
+    for (const key of Object.keys(raw)) {
+        if (key !== "defaults" && key !== "models" && key !== "prompts") {
+            throw Object.assign(new Error("Unknown fold configuration field: " + key), {
+                path: key,
+            });
+        }
+    }
+    return {
+        defaults: normalizeProfileSettings(raw.defaults, "defaults"),
+        models: normalizeModelProfiles(raw.models),
+        prompts: summaryPromptsSchema.parse(raw.prompts ?? []),
+    };
+}
+
+/** Resolve effective full profile for a session route (or generic defaults when route is omitted). */
+export function resolveProfileForRoute(
+    settings: Pick<FoldBackendSettings, "defaults" | "models"> | undefined,
+    route?: SummaryRoute,
+): ResolvedModelProfile {
+    const d = settings?.defaults ?? {};
+    const m = route
+        ? settings?.models?.find(
+              (item) => item.provider === route.provider && item.model === route.model,
+          )
+        : undefined;
+    const ds = d.summary ?? {};
+    const ms = m?.summary ?? {};
+
+    const inputPricePer1M =
+        m?.inputPricePer1M !== undefined
+            ? m.inputPricePer1M
+            : d.inputPricePer1M !== undefined
+              ? d.inputPricePer1M
+              : DEFAULT_PROFILE.inputPricePer1M;
+
+    const targetTokens =
+        m?.targetTokens !== undefined
+            ? m.targetTokens
+            : d.targetTokens !== undefined
+              ? d.targetTokens
+              : DEFAULT_PROFILE.targetTokens;
+
+    const externalModels =
+        ms.models !== undefined
+            ? ms.models.map((item) => ({ ...item }))
+            : ds.models !== undefined
+              ? ds.models.map((item) => ({ ...item }))
+              : [];
+
+    return {
+        auto: m?.auto ?? d.auto ?? DEFAULT_PROFILE.auto,
+        attentionBalance:
+            m?.attentionBalance ?? d.attentionBalance ?? DEFAULT_PROFILE.attentionBalance,
+        cacheReadRatio: m?.cacheReadRatio ?? d.cacheReadRatio ?? DEFAULT_PROFILE.cacheReadRatio,
+        cacheWriteRatio: m?.cacheWriteRatio ?? d.cacheWriteRatio ?? DEFAULT_PROFILE.cacheWriteRatio,
+        outputPriceRatio:
+            m?.outputPriceRatio ?? d.outputPriceRatio ?? DEFAULT_PROFILE.outputPriceRatio,
+        inputPricePer1M,
+        targetTokens,
+        summaryMaxTokens:
+            m?.summaryMaxTokens ?? d.summaryMaxTokens ?? DEFAULT_PROFILE.summaryMaxTokens,
+        reminders: m?.reminders ?? d.reminders ?? DEFAULT_PROFILE.reminders,
+        promptId: m?.promptId ?? d.promptId ?? DEFAULT_PROFILE.promptId,
+        summary: {
+            mode: ms.mode ?? ds.mode ?? DEFAULT_PROFILE.summary.mode,
+            reasoningEffort:
+                ms.reasoningEffort ?? ds.reasoningEffort ?? DEFAULT_PROFILE.summary.reasoningEffort,
+            fallback: ms.fallback ?? ds.fallback ?? DEFAULT_PROFILE.summary.fallback,
+            models: externalModels,
+            inputReasoning:
+                ms.inputReasoning ?? ds.inputReasoning ?? DEFAULT_PROFILE.summary.inputReasoning,
+            inputImages: ms.inputImages ?? ds.inputImages ?? DEFAULT_PROFILE.summary.inputImages,
+        },
+    };
+}
+
+/** Build ordered session target + independent fallback candidates for a resolved profile. */
+export function resolveExecutionPlan(
+    profile: ResolvedModelProfile,
+    current: SummaryRoute,
+): SummaryExecutionPlan {
+    const { mode, reasoningEffort, fallback, models } = profile.summary;
+    const externalCandidates: SummaryCandidate[] = models.map((item) => ({
+        provider: item.provider,
+        model: item.model,
+        reasoningEffort: item.reasoningEffort ?? "low",
+    }));
+    if (mode === "other") {
+        return {
+            sessionTarget: null,
+            fallbackCandidates: externalCandidates,
+        };
+    }
+    const sessionTarget: SummaryCandidate = {
+        provider: current.provider,
+        model: current.model,
+        reasoningEffort,
+    };
+    const fallbackCandidates: SummaryCandidate[] =
+        fallback === "none"
+            ? []
+            : fallback === "models"
+              ? externalCandidates
+              : [
+                    {
+                        provider: current.provider,
+                        model: current.model,
+                        reasoningEffort: reasoningEffort === "inherit" ? "auto" : reasoningEffort,
+                    },
+                ];
+    return { sessionTarget, fallbackCandidates };
+}
+
+/** Collect every prompt reference across [通用] defaults and per-model profiles. */
+export function findPromptReferences(
+    defaults: ProfileSettings | undefined,
+    models: readonly ModelProfile[] | undefined,
+): PromptReference[] {
+    const refs: PromptReference[] = [];
+    if (defaults?.promptId && defaults.promptId !== DEFAULT_SUMMARY_PROMPT_ID) {
+        refs.push({ promptId: defaults.promptId, id: "__defaults__", label: "defaults" });
+    }
+    for (const model of models ?? []) {
+        if (model.promptId && model.promptId !== DEFAULT_SUMMARY_PROMPT_ID) {
+            const label = `${model.provider}/${model.model}`;
+            refs.push({ promptId: model.promptId, id: label, label });
+        }
+    }
+    return refs;
 }

@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Session } from "@deepseek-ai/dsh-session";
 import {
     createAssistantMessage,
     createToolResultMessage,
@@ -120,7 +119,7 @@ test("v8 tool release replaces only its body with an explicit user-compaction ba
         );
     const callBytes = JSON.stringify(call);
     const receipt = await f.invoke("context_release", {
-        ids: [Number(id)],
+        ids: [id],
         reason: "Evidence consumed",
     });
     assert.equal(value(receipt).accepted, true);
@@ -180,12 +179,12 @@ test("numeric IDs recover exact originals before and after settlement and aliase
     const text = "Exact original 🧠é\nwith whitespace  preserved.";
     const original = f.toolRound("read", text);
     const id = f.idFor(original);
-    for (const invalid of [id, `${id}R`, `§T${id}§`]) {
+    for (const invalid of [Number(id.slice(1)), "1", `${id}R`, `§T${id}§`]) {
         assert.equal(
             (
                 await f.invoke("context_release", {
                     ids: [invalid],
-                    reason: "Reject string argument",
+                    reason: "Reject invalid ID argument",
                 })
             ).isError,
             true,
@@ -194,28 +193,28 @@ test("numeric IDs recover exact originals before and after settlement and aliase
         assert.equal((await f.invoke("context_expand", { id: invalid })).isError, true);
     }
     const receipt = await f.invoke("context_release", {
-        ids: [Number(id), Number(id)],
+        ids: [id, id],
         reason: "Consumed",
     });
     assert.equal(value(receipt).accepted, true);
     assert.equal(receipt.meta.dshContextCompression.version, 8);
     assert.deepEqual(receipt.meta.dshContextCompression.ids, [id]);
-    const queued = value(await f.invoke("context_status", { ids: [Number(id)] }));
+    const queued = value(await f.invoke("context_status", { ids: [id] }));
     assert.deepEqual(
         queued.entries.map((entry) => entry.id),
         [id],
     );
     assert.equal(queued.entries[0].status, "queued");
-    const before = value(await f.invoke("context_expand", { id: Number(id), limit: 16000 }));
+    const before = value(await f.invoke("context_expand", { id, limit: 16000 }));
     assert.equal(before.text, text);
     await boundary(f);
-    const settled = value(await f.invoke("context_status", { ids: [Number(id), Number(id)] }));
+    const settled = value(await f.invoke("context_status", { ids: [id, id] }));
     assert.deepEqual(
         settled.entries.map((entry) => entry.id),
         [id],
     );
     assert.equal(settled.entries[0].status, "released");
-    const expanded = value(await f.invoke("context_expand", { id: Number(id), limit: 16000 }));
+    const expanded = value(await f.invoke("context_expand", { id, limit: 16000 }));
     assert.equal(expanded.id, id);
     assert.equal(expanded.status, "found");
     assert.equal(expanded.sourceSeq, original.seq);
@@ -233,10 +232,10 @@ test("inline release replays from JSON into a new Session and a fresh projection
     t.after(fresh.close);
     const original = f.toolRound("read", body("REPLAY_ORIGINAL"));
     const id = f.idFor(original);
-    await f.invoke("context_release", { ids: [Number(id)], reason: "Consumed before replay" });
+    await f.invoke("context_release", { ids: [id], reason: "Consumed before replay" });
     await boundary(f);
     const events = JSON.parse(JSON.stringify(f.session.snapshotEvents()));
-    const replay = Session.create(f.session.id, events, f.session.header);
+    const replay = await f.restoreSession(f.session.id, events, f.session.header);
     assert.deepEqual(fresh.engine.state(replay), f.engine.state(f.session));
     assert.deepEqual(replay.surface.nodes, f.session.surface.nodes);
     assert.deepEqual(replay.deriveMessages(), f.session.deriveMessages());
@@ -264,13 +263,13 @@ test("repeated queued and released requests do not advance release progress or r
     t.after(f.close);
     const original = f.toolRound("read", body("ONCE"));
     const id = f.idFor(original);
-    await f.invoke("context_release", { ids: [Number(id)], reason: "First intent" });
+    await f.invoke("context_release", { ids: [id], reason: "First intent" });
     const queued = structuredClone(entryFor(f, id));
     const queuedProgress = f.engine.state(f.session).lastReleaseProgressSeq;
     assert.ok(queuedProgress > 0);
     value(
         await f.invoke("context_release", {
-            ids: [Number(id), Number(id)],
+            ids: [id, id],
             reason: "Duplicate intent",
         }),
     );
@@ -283,7 +282,7 @@ test("repeated queued and released requests do not advance release progress or r
         .snapshotEvents()
         .filter((event) => event.type === "compaction/prune").length;
     assert.ok(pruneCount > 0);
-    value(await f.invoke("context_release", { ids: [Number(id)], reason: "Already released" }));
+    value(await f.invoke("context_release", { ids: [id], reason: "Already released" }));
     assert.deepEqual(entryFor(f, id), released);
     assert.equal(f.engine.state(f.session).lastReleaseProgressSeq, settledProgress);
     const beforeSeq = f.session.seq;
@@ -306,7 +305,7 @@ test("new user and assistant release requests are refused without removing conve
     const ids = [f.idFor(user), f.idFor(assistant)];
     for (const id of ids) {
         const receipt = await f.invoke("context_release", {
-            ids: [Number(id)],
+            ids: [id],
             reason: "Attempted conversation release",
         });
         assert.equal(value(receipt).accepted, false);
@@ -354,7 +353,7 @@ test("obsolete release receipts cannot queue conversation bodies and normal summ
         ],
     });
     for (const id of ids) assert.equal(entryFor(f, id).status, "available");
-    const replay = Session.create(
+    const replay = await f.restoreSession(
         f.session.id,
         JSON.parse(JSON.stringify(f.session.snapshotEvents())),
         f.session.header,
@@ -411,6 +410,7 @@ for (const kind of ["image", "file"]) {
                 turn: 1,
                 step: 1,
                 signal: signal(),
+                modelSelection: { provider: "test", model: "fixture" },
             },
             async () => ({ kind: "enter", messages: [input] }),
         );
@@ -433,7 +433,7 @@ for (const kind of ["image", "file"]) {
         assert.equal(
             value(
                 await f.invoke("context_release", {
-                    ids: [Number(id)],
+                    ids: [id],
                     reason: "First occurrence consumed",
                 }),
             ).accepted,
@@ -463,7 +463,7 @@ for (const kind of ["image", "file"]) {
         assert.equal(entryFor(f, siblingId).status, "available");
         assert.deepEqual(eventFor(f.session, original.seq).data, original.data);
         assert.deepEqual(original.data.content, content);
-        const replay = Session.create(
+        const replay = await f.restoreSession(
             f.session.id,
             JSON.parse(JSON.stringify(f.session.snapshotEvents())),
             f.session.header,
@@ -482,7 +482,7 @@ test("releasing a signed assistant's paired result preserves its complete replay
     const replayBytes = JSON.stringify(assistant.data.message.source.replayState);
     const callBytes = JSON.stringify(call);
     const id = f.idFor(result);
-    await f.invoke("context_release", { ids: [Number(id)], reason: "Signed call result consumed" });
+    await f.invoke("context_release", { ids: [id], reason: "Signed call result consumed" });
     await boundary(f);
     const currentAssistant = f.session
         .deriveMessages()
@@ -506,7 +506,7 @@ test("cancellation before an inline batch preserves pending intents, log, surfac
     const second = f.toolRound("grep", body("CANCEL_SECOND"));
     const ids = [f.idFor(first), f.idFor(second)];
     await f.invoke("context_release", {
-        ids: ids.map(Number),
+        ids,
         reason: "Queue before cancellation",
     });
     const beforeEvents = f.session.snapshotEvents();
@@ -533,7 +533,7 @@ test("one unknown ID rejects a mixed inline release batch without queuing its va
     const original = f.toolRound("read", body("KEEP_ON_INVALID_BATCH"));
     const id = f.idFor(original);
     const receipt = await f.invoke("context_release", {
-        ids: [Number(id), 999999],
+        ids: [id, "t999999"],
         reason: "Invalid mixed batch",
     });
     assert.equal(value(receipt).accepted, false);

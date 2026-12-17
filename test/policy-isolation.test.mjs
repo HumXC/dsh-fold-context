@@ -1,19 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fixture } from "./fixture.mjs";
-import { normalizePolicyOverrides } from "../lib/domain/settings-catalog.js";
 
 const signal = () => new AbortController().signal;
 
 test("another session's boundary cannot change an active summary policy or model snapshot", async (t) => {
-    const profile = {
-        summaryModels: [{ provider: "test", model: "old-summary" }],
-        policy: normalizePolicyOverrides({
-            compaction: { auto: false, summaryMaxTokens: 333 },
-            summary: { reasoning: "preserve", images: "auto" },
-        }),
+    const settings = {
+        defaults: {
+            auto: false,
+            summaryMaxTokens: 333,
+            summary: {
+                mode: "other",
+                models: [{ provider: "test", model: "old-summary", reasoningEffort: "auto" }],
+                inputReasoning: "preserve",
+                inputImages: "auto",
+            },
+        },
+        models: [],
+        prompts: [],
     };
-    const f = await fixture({ profileSettings: profile, presetPolicy: {} });
+    const f = await fixture({ settings });
     t.after(f.close);
     f.session.append("turn/start", { turn: 1 });
     const start = f.appendUser("Historical objective. ".repeat(200));
@@ -33,10 +39,12 @@ test("another session's boundary cannot change an active summary policy or model
     const pending = f.engine.compactRegion(start.seq, end.seq, f.agent, signal());
     try {
         await entered.promise;
-        profile.policy.summary.reasoning = "omit-from-summary";
-        profile.policy.compaction.summaryMaxTokens = 999;
-        profile.summaryModels = [{ provider: "test", model: "new-summary" }];
-        const second = f.sessions.create();
+        settings.defaults.summary.inputReasoning = "omit-from-summary";
+        settings.defaults.summaryMaxTokens = 999;
+        settings.defaults.summary.models = [
+            { provider: "test", model: "new-summary", reasoningEffort: "auto" },
+        ];
+        const second = await f.createSession();
         second.append("request/header", {
             header: { config: { provider: "test", model: "fixture", maxTokens: 1024 } },
             reason: "initial",

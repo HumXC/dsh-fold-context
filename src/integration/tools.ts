@@ -46,14 +46,14 @@ export function registerCompressionTools(ctx: Context, engine: ContextCompressio
         defineTool({
             name: RELEASE_TOOL,
             description:
-                "Mark tool-result bodies or individual attachments as completely consumed so the plugin can release them. Recent items may be replaced with a bare [released <id>] placeholder immediately before the next request, and settled pure context_release calls (including reason) are pruned from context. Keep anything still needed for upcoming edits, comparisons, or unresolved checks—releasing and then calling context_expand wastes context and cache; when unsure, keep it. In native mode call directly. In PTC mode use a separate run_code program containing only context_release calls. Earlier completed calls are not rolled back.",
+                "Mark tool-result bodies or individual attachments as completely consumed so the plugin can release them. Recent items may be replaced with a bare [released <id>] placeholder immediately before the next request, and settled pure native context_release calls (including reason) are pruned from context. Keep anything still needed for upcoming edits, comparisons, or unresolved checks—releasing and then calling context_expand wastes context and cache; when unsure, keep it.",
             parameters: {
                 ids: {
                     type: "array",
-                    items: { type: "integer" },
+                    items: { type: "string" },
                     required: true,
                     description:
-                        "1–128 positive safe-integer session numbers, for example [9, 10]. Use a tool-result number for its body or an attachment number for that occurrence.",
+                        '1–128 typed context IDs from trailing <ctx-ref id="..."/> tags, for example ["t9", "t10", "a2"]. Use a t* ID for a tool-result body or an a* ID for an attachment occurrence.',
                 },
                 reason: {
                     type: "string",
@@ -136,8 +136,8 @@ export function registerCompressionTools(ctx: Context, engine: ContextCompressio
                 "Inspect numbered content, releases and summary coverage. Reports waiting reasons, target and safety windows, cost estimates, protected input and pressure verification. Query exact IDs or an owner ID for attachments.",
             parameters: {
                 ids: optionalParameter(
-                    { type: "array", items: { type: "integer" } },
-                    "1–128 positive safe-integer session numbers; omit/null/[] inspects the bounded catalog.",
+                    { type: "array", items: { type: "string" } },
+                    '1–128 typed context IDs (e.g. ["t1", "a2", "u3"]); omit/null/[] inspects the bounded catalog.',
                 ),
                 limit: optionalParameter(
                     { type: "integer" },
@@ -179,9 +179,18 @@ export function registerCompressionTools(ctx: Context, engine: ContextCompressio
                     return {
                         scheduling: { ...scheduling, releaseBatch: releaseStatus },
                         reminders: {
-                            ...reminder,
-                            state: { ...reminder.state },
-                            candidates: reminder.candidates.map((candidate) => ({ ...candidate })),
+                            shouldEmit: reminder.shouldEmit,
+                            reason: reminder.reason,
+                            ids: [...reminder.ids],
+                            totalCandidateTokens: reminder.totalCandidateTokens,
+                            pressure: reminder.pressure,
+                            pressureBand: reminder.pressureBand,
+                            businessSteps: reminder.businessSteps,
+                            thresholdTokens: reminder.thresholdTokens,
+                            state: {
+                                ...reminder.nextState,
+                                lastEmittedIds: [...reminder.nextState.lastEmittedIds],
+                            },
                             policy: { ...engine.reminderPolicy },
                         },
                         summaryPolicy: view.summaryPolicy,

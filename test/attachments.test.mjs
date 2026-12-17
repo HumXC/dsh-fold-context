@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile, writeFile, rm, realpath, chmod } from "node:fs/promises";
-import { Session } from "@deepseek-ai/dsh-session";
 import { catalog } from "../lib/domain/planner.js";
 import { expandAttachment } from "../lib/integration/attachment-recovery.js";
 import { ledgerProjection } from "../lib/domain/ledger.js";
@@ -36,28 +35,22 @@ test("attachment occurrences share ordinals and a notice preserves every origina
     const original = await admit(f, content);
     assert.deepEqual(original.data.content, content);
     assert.deepEqual(original.data.source, { kind: "user" });
-    const notice = f.session
-        .snapshotEvents()
-        .find(
-            (event) =>
-                event.type === "user/message" &&
-                event.data.source.kind === "fold-context-allocation",
-        ).data;
-    assert.deepEqual(notice.content, [
-        { type: "text", text: "prev: 1\nnext: 4\nattachments:\n2 1 1\n3 1 2" },
-    ]);
     assert.deepEqual(
         attachmentSlots(f).map((slot) => slot.id),
-        ["2", "3"],
+        ["a1", "a2"],
     );
     assert.deepEqual(
         f.engine.state(f.session).numbering.slots.map((slot) => slot.id),
-        ["1", "4"],
+        ["u1", "m1"],
     );
     assert.equal(f.engine.state(f.session).numbering.nextNumber, 5);
     const state = ledgerProjection.stateSchema.parse(f.engine.state(f.session));
     assert.deepEqual(JSON.parse(JSON.stringify(state)), state);
-    const restored = Session.create(f.session.id, f.session.snapshotEvents(), f.session.header);
+    const restored = await f.restoreSession(
+        f.session.id,
+        f.session.snapshotEvents(),
+        f.session.header,
+    );
     assert.deepEqual(f.engine.state(restored).numbering.attachments, attachmentSlots(f));
 });
 
@@ -72,15 +65,15 @@ test("identical attachment bytes appearing twice retain independent occurrence I
     assert.deepEqual(
         images(f).map((slot) => [slot.id, slot.blockIndex]),
         [
-            ["2", 1],
-            ["3", 2],
+            ["a1", 1],
+            ["a2", 2],
         ],
     );
     const view = catalog(f.engine.state(f.session), { catalogLimit: 1 });
     assert.equal(view.attachments.length, 1);
     assert.equal(view.attachmentsOmitted, 1);
-    const targeted = catalog(f.engine.state(f.session), { catalogLimit: 1 }, 1, ["2"]);
-    assert.equal(targeted.attachments[0].id, "2");
+    const targeted = catalog(f.engine.state(f.session), { catalogLimit: 1 }, 1, ["a1"]);
+    assert.equal(targeted.attachments[0].id, "a1");
 });
 
 test("a manual checkpoint excludes one image occurrence and sends only its sibling to the summarizer", async (t) => {
@@ -91,9 +84,9 @@ test("a manual checkpoint excludes one image occurrence and sends only its sibli
         { type: "image", attachment: ref },
         { type: "image", attachment: ref },
     ]);
-    await f.invoke("context_release", { ids: [2], reason: "First occurrence consumed" });
+    await f.invoke("context_release", { ids: ["a1"], reason: "First occurrence consumed" });
     assert.equal(
-        f.engine.state(f.session).entries.find((entry) => entry.id === "2").status,
+        f.engine.state(f.session).entries.find((entry) => entry.id === "a1").status,
         "queued",
     );
     assert.equal(
@@ -112,15 +105,15 @@ test("a manual checkpoint excludes one image occurrence and sends only its sibli
         1,
     );
     const state = f.engine.state(f.session);
-    assert.deepEqual(state.lastSummary.excludedIds, ["2"]);
+    assert.deepEqual(state.lastSummary.excludedIds, ["a1"]);
     assert.deepEqual(
         state.lastSummary.projection.attachments.map((item) => item.action),
         ["marked-excluded", "native-image"],
     );
-    assert.equal(state.entries.find((entry) => entry.id === "2").status, "released");
-    assert.equal(state.entries.find((entry) => entry.id === "3").status, "summarized");
+    assert.equal(state.entries.find((entry) => entry.id === "a1").status, "released");
+    assert.equal(state.entries.find((entry) => entry.id === "a2").status, "summarized");
     assert.deepEqual(f.session.eventAt(original.seq).data.content, original.data.content);
-    const outcome = await f.invoke("context_expand", { id: 2 });
+    const outcome = await f.invoke("context_expand", { id: "a1" });
     assert.equal(outputValue(outcome).representation, "native-image");
     assert.equal(outputValue(outcome).releaseReason, "First occurrence consumed");
     assert.equal(outcome.content.filter((block) => block.type === "image").length, 1);
@@ -148,7 +141,7 @@ for (const inputModalities of [["text"], null]) {
             f.engine.state(f.session).lastSummary.projection.attachments[0].action,
             "reference-only",
         );
-        const outcome = await f.invoke("context_expand", { id: 2 });
+        const outcome = await f.invoke("context_expand", { id: "a1" });
         assert.equal(outputValue(outcome).status, "capability_unsupported");
         assert.equal(
             outcome.content.some((block) => block.type === "image"),
@@ -162,7 +155,7 @@ test("file recovery verifies all bytes and returns a host-mapped handle, never n
     const bytes = Buffer.from("original file body without normalization\n");
     const ref = await f.store.saveFile({ data: bytes, name: "report.txt" });
     await admit(f, [evidence, { type: "file", attachment: ref }]);
-    const outcome = await f.invoke("context_expand", { id: 2 });
+    const outcome = await f.invoke("context_expand", { id: "a1" });
     assert.equal(outcome.isError, false);
     const value = outputValue(outcome);
     assert.equal(value.representation, "file-handle");
@@ -171,13 +164,13 @@ test("file recovery verifies all bytes and returns a host-mapped handle, never n
     assert.deepEqual(await readFile(f.store.fileHostPath(ref)), bytes);
     assert.deepEqual(outcome.content.find((block) => block.type === "file").attachment, ref);
     const result = await f.invoke("context_search", { query: "Attachment conclusion" });
-    assert.ok(JSON.stringify(outputValue(result)).includes('"2"'));
+    assert.ok(JSON.stringify(outputValue(result)).includes('"a1"'));
     assert.equal(
-        (await f.invoke("context_release", { ids: [2], reason: "File consumed" })).isError,
+        (await f.invoke("context_release", { ids: ["a1"], reason: "File consumed" })).isError,
         false,
     );
     await f.engine.compactNow(f.agent, signal());
-    const recoveredAfterRelease = outputValue(await f.invoke("context_expand", { id: 2 }));
+    const recoveredAfterRelease = outputValue(await f.invoke("context_expand", { id: "a1" }));
     assert.equal(recoveredAfterRelease.releaseStatus, "released");
     assert.equal(recoveredAfterRelease.releaseReason, "File consumed");
     // The independently recovered control-tool copy remains unmarked evidence.
@@ -191,7 +184,7 @@ test("file recovery verifies all bytes and returns a host-mapped handle, never n
         f.engine
             .state(f.session)
             .lastSummary.projection.attachments.map(({ id, action }) => ({ id, action })),
-        [{ id: "2", action: "marked-excluded" }],
+        [{ id: "a1", action: "marked-excluded" }],
     );
 });
 
@@ -203,7 +196,7 @@ test("binary corruption and deletion fail recovery instead of claiming verified 
     assert.ok((await realpath(path)).startsWith(`${f.root}/`));
     await chmod(path, 0o600);
     await writeFile(path, "wrong---bytes");
-    const corrupt = await f.invoke("context_expand", { id: 2 });
+    const corrupt = await f.invoke("context_expand", { id: "a1" });
     assert.equal(corrupt.isError, true);
     assert.equal(
         corrupt.content.some((block) => block.type === "file"),
@@ -211,7 +204,7 @@ test("binary corruption and deletion fail recovery instead of claiming verified 
     );
     assert.ok((await realpath(path)).startsWith(`${f.root}/`));
     await rm(path);
-    const missing = await f.invoke("context_expand", { id: 2 });
+    const missing = await f.invoke("context_expand", { id: "a1" });
     assert.equal(missing.isError, true);
 });
 
@@ -238,15 +231,15 @@ test("attachment recovery requires this session's original occurrence and an ava
     );
     const other = await fixture();
     t.after(other.close);
-    const reserved = await other.invoke("context_expand", { id: Number(slot.id) });
-    assert.equal(outputValue(reserved).status, "unbound");
-    const outcome = await other.invoke("context_expand", { id: 999999 });
+    const foreign = await other.invoke("context_expand", { id: slot.id });
+    assert.equal(outputValue(foreign).status, "unknown");
+    const outcome = await other.invoke("context_expand", { id: "a999999" });
     assert.equal(outputValue(outcome).status, "unknown");
     const noStore = await fixture();
     t.after(noStore.close);
     await admit(noStore, [evidence, { type: "image", attachment: ref }]);
     assert.equal(
-        outputValue(await noStore.invoke("context_expand", { id: 2 })).status,
+        outputValue(await noStore.invoke("context_expand", { id: "a1" })).status,
         "attachment_store_unavailable",
     );
 });

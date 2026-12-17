@@ -1,13 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fold from "../lib/index.js";
 import backend from "../lib/backend.js";
 import { parseTokenCount } from "../lib/domain/token-count.js";
-import { normalizePolicyOverrides } from "../lib/domain/settings-catalog.js";
-import { mergePolicy } from "../lib/settings-config.js";
+import {
+    normalizeModelProfiles,
+    normalizeProfileSettings,
+    resolveProfileForRoute,
+} from "../lib/domain/settings-catalog.js";
 
-const key = "targetTokens";
-test("decimal token quantities are exact and normalize across preset and profile config", () => {
+test("decimal token quantities are exact and normalize across defaults and per-model profiles", () => {
     for (const [input, expected] of [
         [2000, 2000],
         ["2000", 2000],
@@ -21,16 +22,21 @@ test("decimal token quantities are exact and normalize across preset and profile
         ["9007199254740.991k", Number.MAX_SAFE_INTEGER],
     ]) {
         assert.equal(parseTokenCount(input), expected);
-        const policy = { compaction: { [key]: input } };
-        assert.equal(normalizePolicyOverrides(policy).compaction[key], expected);
-        assert.equal(fold.Config({ policy }).policy.compaction[key], expected);
-        assert.equal(backend.Config({ policy }).policy.get().compaction[key], expected);
+        assert.equal(normalizeProfileSettings({ targetTokens: input }).targetTokens, expected);
+        assert.equal(
+            normalizeModelProfiles([{ provider: "p", model: "m", targetTokens: input }])[0]
+                .targetTokens,
+            expected,
+        );
+        assert.equal(
+            backend.Config({ defaults: { targetTokens: input } }).defaults.get().targetTokens,
+            expected,
+        );
     }
 });
 
 test("token quantities reject malformed, fractional and unsafe values", () => {
     for (const input of [
-        null,
         true,
         {},
         [],
@@ -54,25 +60,33 @@ test("token quantities reject malformed, fractional and unsafe values", () => {
         "9007199254740.992k",
     ]) {
         assert.throws(() => parseTokenCount(input), String(input));
-        for (const plugin of [fold, backend])
-            assert.throws(
-                () => plugin.Config({ policy: { compaction: { [key]: input } } }),
-                String(input),
-            );
+        assert.throws(() => backend.Config({ defaults: { targetTokens: input } }), String(input));
     }
+    assert.throws(() => parseTokenCount(null));
 });
 
-test("token window overrides inherit presets and reject zero below the window minimum", () => {
-    const base = fold.Config({ policy: { compaction: { [key]: "20k" } } }).policy;
-    assert.equal(mergePolicy(base, normalizePolicyOverrides()).compaction[key], 20000);
+test("model targetTokens supports null to override a generic cap back to EOQ auto, and rejects zero", () => {
+    const settings = {
+        defaults: normalizeProfileSettings({ targetTokens: "120k" }),
+        models: normalizeModelProfiles([
+            { provider: "p", model: "auto-model", targetTokens: null },
+            { provider: "p", model: "small-model", targetTokens: "24k" },
+        ]),
+    };
     assert.equal(
-        mergePolicy(base, normalizePolicyOverrides({ compaction: { [key]: "2k" } })).compaction[
-            key
-        ],
-        2000,
+        resolveProfileForRoute(settings, { provider: "p", model: "other" }).targetTokens,
+        120000,
+    );
+    assert.equal(
+        resolveProfileForRoute(settings, { provider: "p", model: "auto-model" }).targetTokens,
+        null,
+    );
+    assert.equal(
+        resolveProfileForRoute(settings, { provider: "p", model: "small-model" }).targetTokens,
+        24000,
     );
     assert.equal(parseTokenCount(0), 0);
-    for (const value of [0, "0", "0k"])
-        for (const plugin of [fold, backend])
-            assert.throws(() => plugin.Config({ policy: { compaction: { [key]: value } } }));
+    for (const value of [0, "0", "0k"]) {
+        assert.throws(() => backend.Config({ defaults: { targetTokens: value } }));
+    }
 });

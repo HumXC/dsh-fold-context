@@ -1,28 +1,41 @@
-import type { AllocationPlan } from "./numbering.js";
+import type { ReleaseReminderPlan } from "./reminder.js";
 
-/** Rendering is presentation only; provenance always comes from the source metadata. */
-export function allocationNoticeText(
-    plan: AllocationPlan,
-    candidates: readonly string[] = [],
+export interface ReleaseReminderAnchor {
+    readonly id: string;
+    readonly tool: string | null;
+    readonly tokens: number;
+}
+
+function formatCompactTokens(tokens: number): string {
+    if (tokens >= 1000) return `${(tokens / 1000).toFixed(1)}k`;
+    return `${Math.max(0, Math.round(tokens))}`;
+}
+
+export function formatReminderAnchor(anchor: ReleaseReminderAnchor): string {
+    const label = anchor.tool ?? (anchor.id.startsWith("a") ? "attachment" : "item");
+    return anchor.tokens > 0
+        ? `${anchor.id}(${label} ${formatCompactTokens(anchor.tokens)})`
+        : `${anchor.id}(${label})`;
+}
+
+export function releaseReminderNoticeText(
+    reminder: Pick<ReleaseReminderPlan, "ids" | "reason" | "pressureBand"> & {
+        readonly anchors?: readonly ReleaseReminderAnchor[];
+    },
+    anchors?: ReadonlyMap<string, ReleaseReminderAnchor>,
 ): string {
-    const lines: string[] = [];
-    if (plan.announcedIds.length > 0) lines.push(`prev: ${plan.announcedIds.join(" ")}`);
-    lines.push(`next: ${plan.assistantId}`);
-    if (plan.attachments.length > 0) {
-        lines.push("attachments:");
-        for (const item of plan.attachments) {
-            lines.push(`${item.id} ${item.ownerId} ${item.ordinal}`);
-        }
-    }
-    if (candidates.length > 0) {
-        lines.push("", "Context maintenance — optional review");
-        lines.push(`try_release: ${candidates.join(" ")}`);
-        lines.push(
-            "Optional candidates for context_release. Mark only items you are completely done with; " +
-                "keep files you still plan to edit, compare, or verify, and skip if unsure. " +
-                "Recent marks may immediately become [released <id>] before the next request (and release reasons are pruned), " +
-                "so avoid releasing anything you might need to context_expand.",
-        );
-    }
-    return lines.join("\n");
+    const anchorMap =
+        anchors ??
+        (reminder.anchors
+            ? new Map(reminder.anchors.map((anchor) => [anchor.id, anchor]))
+            : undefined);
+    const items = reminder.ids.map((id) => {
+        const anchor = anchorMap?.get(id);
+        return anchor ? formatReminderAnchor(anchor) : id;
+    });
+    const guidance =
+        reminder.reason === "high_pressure" || reminder.pressureBand >= 1
+            ? "Context is approaching compaction; call context_release on consumed try_release items after keeping needed conclusions."
+            : "Call context_release on consumed try_release items once their key findings are retained.";
+    return `<system-reminder>\ntry_release: ${items.join(" ")}\n${guidance}\n</system-reminder>`;
 }

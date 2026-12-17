@@ -290,10 +290,13 @@ export function createPressureProjection(
                         : state.route;
                 if (sameRoute(route, state.route)) {
                     const { surface } = totals(state);
+                    const usageWithCreation = usage as TokenUsage & {
+                        cacheCreationTokens?: number;
+                    };
                     const promptTokens = safe(
                         usage.inputTokens +
                             (usage.cacheReadTokens ?? 0) +
-                            (usage.cacheWriteTokens ?? 0),
+                            (usage.cacheWriteTokens ?? usageWithCreation.cacheCreationTokens ?? 0),
                     );
                     let effect = state.effect;
                     let retentionPenalty = state.retentionPenalty;

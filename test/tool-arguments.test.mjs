@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { assertSupportedJsonSchema, validateJsonSchemaValue } from "@deepseek-ai/dsh-tools";
+import {
+    assertSupportedJsonSchema,
+    projectToolSchema,
+    validateJsonSchemaValue,
+} from "@deepseek-ai/dsh-tools";
 import { fixture } from "./fixture.mjs";
 
 let serial = 0;
@@ -31,7 +35,7 @@ test("exported tool schemas preserve required keys and explicitly accept nullabl
     const f = await fixture();
     t.after(f.close);
     const schemas = new Map(
-        f.ctx.tools.schemas(f.agent).map((schema) => [schema.name, schema.parameters]),
+        f.ctx.tools.getAll(f.agent).map((tool) => [tool.name, projectToolSchema(tool).parameters]),
     );
     const expectedRequired = {
         context_search: ["query"],
@@ -68,7 +72,7 @@ test("exported tool schemas preserve required keys and explicitly accept nullabl
         ["context_status", {}],
         ["context_status", { ids: null, limit: null }],
         ["context_status", { ids: [], limit: 32 }],
-        ["context_expand", { id: 1, offset: null, limit: null }],
+        ["context_expand", { id: "t1", offset: null, limit: null }],
     ];
     for (const [name, args] of calls)
         assert.deepEqual(validateJsonSchemaValue(schemas.get(name), args), [], name);
@@ -154,11 +158,11 @@ test("null and empty status selectors use the bounded catalog without scheduling
         assert.deepEqual(result.entries, baseline.entries);
         assert.ok(result.numbers.length <= f.engine.releasePolicy.catalogLimit);
     }
-    const id = Number(f.idFor(originals.read));
+    const id = f.idFor(originals.read);
     const specific = await value(f, "context_status", { ids: [id], limit: null });
     assert.deepEqual(
         specific.numbers.map((number) => number.id),
-        [String(id)],
+        [id],
     );
     const limited = await value(f, "context_status", { ids: [], limit: 1 });
     assert.equal(limited.numbers.length, 1);
@@ -169,7 +173,7 @@ test("nullable pagination uses the real defaults and explicit offsets still page
     const f = await fixture();
     t.after(f.close);
     const original = f.toolRound("read", "🧠 exact text\n".repeat(600));
-    const id = Number(f.idFor(original));
+    const id = f.idFor(original);
     const baseline = await value(f, "context_expand", { id });
     const defaults = await value(f, "context_expand", { id, offset: null, limit: null });
     assert.deepEqual(defaults, baseline);
@@ -195,7 +199,7 @@ test("placeholder compatibility never relaxes required arguments, invalid cursor
     const f = await fixture();
     t.after(f.close);
     const original = f.toolRound("read", "Retain this evidence.");
-    const id = Number(f.idFor(original));
+    const id = f.idFor(original);
     const invalid = [
         ["context_search", { query: "" }],
         ["context_search", { query: null }],
@@ -208,14 +212,15 @@ test("placeholder compatibility never relaxes required arguments, invalid cursor
         ["context_search", { query: "evidence", limit: 0 }],
         ["context_search", { query: "evidence", limit: 21 }],
         ["context_expand", { id: null }],
-        ["context_expand", { id: 0 }],
-        ["context_expand", { id: Number.MAX_SAFE_INTEGER + 1 }],
+        ["context_expand", { id: "0" }],
+        ["context_expand", { id: "t0" }],
+        ["context_expand", { id: `t${Number.MAX_SAFE_INTEGER + 1}` }],
         ["context_expand", { id, offset: -1 }],
         ["context_expand", { id, offset: Number.MAX_SAFE_INTEGER + 1 }],
         ["context_expand", { id, limit: 0 }],
         ["context_expand", { id, limit: 16001 }],
-        ["context_status", { ids: [0] }],
-        ["context_status", { ids: [Number.MAX_SAFE_INTEGER + 1] }],
+        ["context_status", { ids: ["0"] }],
+        ["context_status", { ids: [`t${Number.MAX_SAFE_INTEGER + 1}`] }],
         ["context_status", { ids: Array(129).fill(id) }],
         ["context_status", { ids: [], limit: 0 }],
         ["context_status", { ids: null, limit: 129 }],
@@ -234,7 +239,7 @@ test("placeholder compatibility never relaxes required arguments, invalid cursor
         assert.equal(outcome.isError, true, `${name}: ${JSON.stringify(args)}`);
     }
     assert.equal(
-        f.engine.state(f.session).entries.find((entry) => entry.id === String(id)).status,
+        f.engine.state(f.session).entries.find((entry) => entry.id === id).status,
         "available",
     );
     assert.equal(f.engine.hasSummaryRequest(f.session), false);

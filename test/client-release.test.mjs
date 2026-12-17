@@ -14,7 +14,7 @@ const receipt = (extra) => ({
     ...extra,
 });
 const record = (id, reason = "Used conclusions", extra = {}) => ({
-    id: String(id),
+    id: typeof id === "string" && /^[tuam]/.test(id) ? id : `t${id}`,
     reason,
     tool: "read",
     preview: `Evidence ${id}`,
@@ -350,9 +350,9 @@ test("release grouping preserves exact reasons, first appearance and pending dis
             row.items.map((item) => item.id),
         ]),
         [
-            ["released", "", ["1", "3"]],
-            ["pending", "protocol_protection", ["6"]],
-            ["pending", "waiting_boundary", ["7"]],
+            ["released", "", ["t1", "t3"]],
+            ["pending", "protocol_protection", ["t6"]],
+            ["pending", "waiting_boundary", ["t7"]],
         ],
     );
     assert.deepEqual(value, before);
@@ -397,7 +397,9 @@ for (const language of ["zh", "en"]) {
             assert.match(h.text(), expected);
         assert.doesNotMatch(h.text(), /下一处理边界|next step boundary/i);
         h.click(
-            h.nodes((node) => node.type === "button" && node.props["data-release-id"] === "101")[0],
+            h.nodes(
+                (node) => node.type === "button" && node.props["data-release-id"] === "t101",
+            )[0],
         );
         const detail = h.nodes((node) => node.props.role === "region")[0];
         const fields = detail.props.children[0].props.children;
@@ -417,7 +419,7 @@ for (const language of ["zh", "en"]) {
             pending: [
                 record(103, "SHARED_REASON", {
                     pendingReason: "protocol_protection",
-                    ownerId: "99",
+                    ownerId: "t99",
                 }),
             ],
         });
@@ -425,14 +427,18 @@ for (const language of ["zh", "en"]) {
         assert.doesNotMatch(h.text(), /FIRST_PREVIEW|SECOND_PREVIEW/);
         assert.equal(h.nodes((node) => node.props["data-release-group"] !== undefined).length, 1);
         h.click(
-            h.nodes((node) => node.type === "button" && node.props["data-release-id"] === "101")[0],
+            h.nodes(
+                (node) => node.type === "button" && node.props["data-release-id"] === "t101",
+            )[0],
         );
         assert.match(h.text(), /FIRST_PREVIEW/);
-        const first = h.nodes((node) => node.props["data-release-id"] === "101")[0];
+        const first = h.nodes((node) => node.props["data-release-id"] === "t101")[0];
         assert.equal(first.props["aria-expanded"], true);
         assert.ok(h.nodes((node) => node.props.id === first.props["aria-controls"]).length);
         h.click(
-            h.nodes((node) => node.type === "button" && node.props["data-release-id"] === "102")[0],
+            h.nodes(
+                (node) => node.type === "button" && node.props["data-release-id"] === "t102",
+            )[0],
         );
         assert.match(h.text(), /SECOND_PREVIEW/);
         assert.doesNotMatch(h.text(), /FIRST_PREVIEW/);
@@ -444,15 +450,15 @@ for (const language of ["zh", "en"]) {
         const h = harness({ language });
         const value = receipt({
             accepted: false,
-            queued: ["101", "102"],
-            settled: ["103"],
-            unknown: ["999"],
-            unsupported: ["104"],
+            queued: ["t101", "t102"],
+            settled: ["t103"],
+            unknown: ["t999"],
+            unsupported: ["t104"],
         });
         h.render(
             "context_release",
             wire("context_release", value, {
-                ids: [101, 102, 103, 999, 104],
+                ids: ["t101", "t102", "t103", "t999", "t104"],
                 reason: "MARK_REASON",
             }),
         );
@@ -460,7 +466,7 @@ for (const language of ["zh", "en"]) {
         assert.match(h.text(), language === "zh" ? /请求未接受/ : /Request rejected/);
         assert.match(h.text(), language === "zh" ? /编号不存在/ : /Unknown ID/);
         assert.match(h.text(), language === "zh" ? /不支持此操作/ : /Operation unsupported/);
-        assert.deepEqual(h.ids().sort(), ["101", "102", "103", "104", "999"]);
+        assert.deepEqual(h.ids().sort(), ["t101", "t102", "t103", "t104", "t999"]);
         assert.equal(
             h.nodes((node) => node.props["data-release-id"] !== undefined && node.type === "button")
                 .length,
@@ -481,13 +487,13 @@ for (const language of ["zh", "en"]) {
                 wire(
                     "context_expand",
                     {
-                        id: "11",
+                        id: "t11",
                         status: "found",
                         releaseStatus: "released",
                         releaseReason: "RECORDED_RELEASE_REASON",
                         ...extra,
                     },
-                    { id: 11 },
+                    { id: "t11" },
                 ),
             );
             assert.equal(h.text().split("RECORDED_RELEASE_REASON").length - 1, 1);
@@ -498,8 +504,8 @@ for (const language of ["zh", "en"]) {
             "context_expand",
             wire(
                 "context_expand",
-                { id: "11", status: "found", text: "LEGACY_ORIGINAL" },
-                { id: 11 },
+                { id: "t11", status: "found", text: "LEGACY_ORIGINAL" },
+                { id: "t11" },
             ),
         );
         assert.doesNotMatch(h.text(), language === "zh" ? /释放原因/ : /Release reason/);
@@ -509,12 +515,12 @@ for (const language of ["zh", "en"]) {
 
 test("two measured rows respond to available width and font size; all 150 IDs remain revealable", () => {
     const h = harness({ width: 240 });
-    const ids = Array.from({ length: 150 }, (_, index) => String(index + 1001));
+    const ids = Array.from({ length: 150 }, (_, index) => `t${index + 1001}`);
     h.render(
         "context_release",
-        wire("context_release", receipt({ queued: ids }), { ids: ids.map(Number), reason: "Bulk" }),
+        wire("context_release", receipt({ queued: ids }), { ids, reason: "Bulk" }),
     );
-    assert.equal(h.ids().length, h.plugin.releaseRowLimit(240, 40, 150));
+    assert.equal(h.ids().length, h.plugin.releaseRowLimit(240, 47, 150));
     assert.ok(h.ids().length < 150);
     h.resize(80);
     assert.equal(h.ids().length, 2);
@@ -523,9 +529,9 @@ test("two measured rows respond to available width and font size; all 150 IDs re
     h.resize(500);
     assert.deepEqual(h.ids(), ids);
     h.click(h.findButton(/收起编号|Collapse IDs/));
-    assert.equal(h.ids().length, h.plugin.releaseRowLimit(500, 40, 150));
+    assert.equal(h.ids().length, h.plugin.releaseRowLimit(500, 47, 150));
     h.resize(500, 14);
-    assert.equal(h.ids().length, h.plugin.releaseRowLimit(500, 68, 150));
+    assert.equal(h.ids().length, h.plugin.releaseRowLimit(500, 82, 150));
 });
 
 test("long reasons retain exact text and disclose locally without duplicating it", () => {
@@ -566,11 +572,11 @@ test("exact whitespace reasons and missing labels remain distinct; duplicate IDs
     );
     assert.equal(h.nodes((node) => node.props["data-release-group"] !== undefined).length, 4);
     h.click(
-        h.nodes((node) => node.type === "button" && node.props["data-release-id"] === "101")[0],
+        h.nodes((node) => node.type === "button" && node.props["data-release-id"] === "t101")[0],
     );
     assert.match(h.text(), /FIRST_DISTINCT_PREVIEW/);
     h.click(
-        h.nodes((node) => node.type === "button" && node.props["data-release-id"] === "101")[1],
+        h.nodes((node) => node.type === "button" && node.props["data-release-id"] === "t101")[1],
     );
     assert.match(h.text(), /SECOND_DISTINCT_PREVIEW/);
     assert.doesNotMatch(h.text(), /FIRST_DISTINCT_PREVIEW/);
@@ -583,7 +589,7 @@ test("Escape restores the selected ID focus and narrowing moves hidden detail fo
         released: Array.from({ length: 20 }, (_, index) => record(1001 + index)),
         pending: [],
     });
-    const selected = () => h.nodes((node) => node.props["data-release-id"] === "1008")[0];
+    const selected = () => h.nodes((node) => node.props["data-release-id"] === "t1008")[0];
     h.click(selected());
     h.keyDown(h.nodes((node) => node.props.role === "region")[0], "Escape");
     assert.equal(h.nodes((node) => node.props.role === "region").length, 0);
@@ -594,7 +600,7 @@ test("Escape restores the selected ID focus and narrowing moves hidden detail fo
     assert.equal(h.nodes((node) => node.props.role === "region").length, 0);
     assert.equal(h.activeElement(), h.findButton(/展开其余|Show .* more/));
     assert.equal(
-        h.nodes((node) => node.type === "button" && node.props["data-release-id"] === "1008")
+        h.nodes((node) => node.type === "button" && node.props["data-release-id"] === "t1008")
             .length,
         0,
     );
@@ -602,24 +608,24 @@ test("Escape restores the selected ID focus and narrowing moves hidden detail fo
 
 test("font loading remeasures visible IDs without a resize callback", () => {
     const h = harness({ width: 240 });
-    const ids = Array.from({ length: 30 }, (_, index) => String(1001 + index));
+    const ids = Array.from({ length: 30 }, (_, index) => `t${1001 + index}`);
     h.render(
         "context_release",
-        wire("context_release", receipt({ queued: ids }), { ids: ids.map(Number), reason: "Bulk" }),
+        wire("context_release", receipt({ queued: ids }), { ids, reason: "Bulk" }),
     );
-    assert.equal(h.ids().length, 10);
+    const before = h.ids().length;
     h.loadFonts(14);
-    assert.equal(h.ids().length, 6);
+    assert.ok(h.ids().length < before);
 });
 
 test("fractional available width never rounds up to a third identifier row", () => {
-    const h = harness({ width: 87.6 });
-    const ids = Array.from({ length: 30 }, (_, index) => String(1001 + index));
+    const h = harness({ width: 101.6 });
+    const ids = Array.from({ length: 30 }, (_, index) => `t${1001 + index}`);
     h.render(
         "context_release",
-        wire("context_release", receipt({ queued: ids }), { ids: ids.map(Number), reason: "Bulk" }),
+        wire("context_release", receipt({ queued: ids }), { ids, reason: "Bulk" }),
     );
     assert.equal(h.ids().length, 2);
-    h.resize(88);
+    h.resize(102);
     assert.equal(h.ids().length, 4);
 });

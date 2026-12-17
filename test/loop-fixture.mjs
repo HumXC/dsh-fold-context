@@ -21,7 +21,7 @@ import {
 import { TokenMeter } from "@deepseek-ai/dsh-token-meter";
 import * as jsonlSessionPersistence from "@deepseek-ai/dsh-session-persistence-jsonl";
 import foldContext from "../lib/index.js";
-import { executeTool } from "./fixture.mjs";
+import { buildFixtureSettings, executeTool } from "./fixture.mjs";
 import backend from "../lib/backend.js";
 import { LocalAttachmentStore } from "@deepseek-ai/dsh-attachment-local";
 import { LocalFileSystem } from "@deepseek-ai/dsh-fs-local";
@@ -55,9 +55,13 @@ export async function loopFixture(root, options = {}) {
     await ctx.plugin(AgentRegistry).await();
     await ctx.plugin(SystemPrompt).await();
     await ctx.plugin(ToolsService).await();
-    const ptc = options.ptc === undefined ? undefined : installPtcStub(ctx, options.ptc, root);
+    const ptc =
+        options.ptc === undefined
+            ? undefined
+            : installPtcStub(ctx, options.ptc, root, {
+                  mountRoot: !options.startWithNativeExecutor,
+              });
     if (ptc === undefined || options.startWithNativeExecutor) mountNativeExecutor(ctx);
-    else ctx.tools.setExecutor(ptc);
     await ctx.plugin(LocalSessionQuery).await();
     const sessions = ctx.sessions;
     const query = ctx.sessionQuery;
@@ -149,31 +153,13 @@ export async function loopFixture(root, options = {}) {
             compression: "none",
         })
         .await();
-    const compressionConfig = {
-        summaryPromptId: options.summaryPromptId,
-        policy: {
-            compaction: {
-                auto: options.auto ?? false,
-                summaryMaxTokens: 128,
-                ...options.compaction,
-            },
-            summary: {
-                reasoning: options.reasoning ?? "omit-from-summary",
-                images: options.images ?? "auto",
-            },
-            scheduling: options.scheduling ?? {},
-            reminders: options.reminders ?? {},
-        },
-    };
-    await ctx
-        .plugin(backend, {
-            summaryPrompts: options.summaryPrompts ?? [],
-            summaryModels: options.summaryModels ?? [
-                { provider: "test", model: "summary-mock", preferWhenSessionMatches: true },
-            ],
-        })
-        .await();
-    const compressionFiber = ctx.plugin(foldContext, compressionConfig);
+    const backendConfig = buildFixtureSettings(options, {
+        defaultSummaryModel: "summary-mock",
+        defaultMaxTokens: 128,
+        sessionModel: "mock",
+    });
+    await ctx.plugin(backend, backendConfig).await();
+    const compressionFiber = ctx.plugin(foldContext, {});
     await compressionFiber.await();
     for (const [name, execute] of Object.entries(options.tools ?? {}))
         ctx.tools.register(
@@ -201,7 +187,7 @@ export async function loopFixture(root, options = {}) {
         query,
         usePtcExecutor(agent) {
             if (ptc === undefined) throw new Error("fixture requires a configured PTC runtime");
-            agent.ctx.tools.setExecutor(ptc);
+            agent.ctx.tools.setRoot(ptc);
         },
         engine: ctx.compaction,
         execute: (input) => executeTool(ctx.tools, input),

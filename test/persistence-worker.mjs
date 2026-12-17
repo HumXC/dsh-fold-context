@@ -41,11 +41,9 @@ if (mode === "write") {
             (_request, world) =>
                 call("context_release", {
                     ids: [
-                        Number(
-                            world.engine
-                                .state(world.sessions.list()[0])
-                                .entries.find((entry) => entry.role === "tool").id,
-                        ),
+                        world.engine
+                            .state(world.sessions.list()[0])
+                            .entries.find((entry) => entry.role === "tool").id,
                     ],
                     reason: "Consumed before restart",
                 }),
@@ -156,7 +154,7 @@ if (mode === "write") {
             ),
         );
         const recovered = await invoke(f, parent, "context_expand", {
-            id: Number(expected.originalId),
+            id: expected.originalId,
             limit: 16000,
         });
         assert.equal(recovered.text, expected.original);
@@ -184,7 +182,7 @@ if (mode === "write") {
         assert.equal(
             (
                 await invoke(f, child, "context_expand", {
-                    id: Number(expected.originalId),
+                    id: expected.originalId,
                     limit: 16000,
                 })
             ).text,
@@ -232,13 +230,13 @@ if (mode === "write") {
         const handle = await f.resume(SessionId(child.sessionId));
         assert.equal(f.engine.state(handle.agent.session).numbering.nextNumber, child.nextNumber);
         assert.equal(
-            (await invoke(f, handle, "context_expand", { id: Number(child.privateId) })).text,
+            (await invoke(f, handle, "context_expand", { id: child.privateId })).text,
             "FORK_CHILD_PRIVATE evidence.",
         );
         assert.equal(
             (
                 await invoke(f, handle, "context_expand", {
-                    id: Number(expected.originalId),
+                    id: expected.originalId,
                     limit: 16000,
                 })
             ).text,

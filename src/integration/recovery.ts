@@ -5,7 +5,8 @@ import { defineTool, type ToolRunContext } from "@deepseek-ai/dsh-tools";
 import { z } from "zod";
 import type { ContextCompressionEngine } from "./engine.js";
 import type { LedgerState } from "../domain/ledger.js";
-import type { NumberSlot } from "../domain/numbering.js";
+import { attachmentById, slotById, type NumberSlot } from "../domain/numbering.js";
+import { observeSessionCut } from "./session-cut.js";
 import {
     archiveContent,
     characterPage,
@@ -79,10 +80,10 @@ export function registerRecoveryTools(ctx: Context, engine: ContextCompressionEn
                 "Fallback recovery to read bounded exact originals from archived or summarized history when unexpectedly needed again. Avoid releasing active working context only to expand it back—prefer keeping originals until completely done. Attachment numbers restore verified images on image-capable routes or return verified file handles. Recovery does not undo release. Search forgotten numbers first.",
             parameters: {
                 id: {
-                    type: "integer",
+                    type: "string",
                     required: true,
                     description:
-                        "A positive safe-integer session number from a declaration, search result, or context_status.",
+                        'A typed context ID (e.g. "t1", "a2", "u3", "m1") from a trailing <ctx-ref id="..."/> tag, search result, or context_status.',
                 },
                 offset: optionalParameter(
                     { type: "integer" },
@@ -114,9 +115,7 @@ export function registerRecoveryTools(ctx: Context, engine: ContextCompressionEn
                     .max(MAX_EXPAND_CHARACTERS)
                     .parse(args.limit ?? DEFAULT_EXPAND_CHARACTERS);
                 const state = engine.state(agent.session);
-                const attachment = state.numbering.attachments.find(
-                    (candidate) => candidate.id === id,
-                );
+                const attachment = attachmentById(state.numbering, id);
                 if (attachment !== undefined) {
                     if (offset !== 0)
                         return {
@@ -127,7 +126,7 @@ export function registerRecoveryTools(ctx: Context, engine: ContextCompressionEn
                         };
                     return expandAttachment(ctx, agent, state, attachment, exec);
                 }
-                const slot = state.numbering.slots.find((candidate) => candidate.id === id);
+                const slot = slotById(state.numbering, id);
                 if (slot === undefined) return { status: "unknown", id, text: "" };
                 if (slot.sourceSeq === null)
                     return {
@@ -252,102 +251,90 @@ export function registerRecoveryTools(ctx: Context, engine: ContextCompressionEn
                         );
                     ({ throughSeq, afterSeq } = parsed.data);
                 }
-                const observation = await ctx.sessionQuery.observeSession(agent.session.id, {
-                    signal: exec.signal,
-                    projectionMode: "none",
-                });
-                try {
-                    exec.signal.throwIfAborted();
-                    if (
-                        observation.header.id !== agent.session.id ||
-                        observation.cursor < throughSeq
-                    )
-                        throw new Error(
-                            "fold-context: archive observation is behind the live session",
-                        );
-                    const candidates = state.numbering.slots
-                        .flatMap((slot) => {
-                            const sourceSeq = slot.sourceSeq;
-                            if (
-                                sourceSeq === null ||
-                                !isArchiveEvidence(slot) ||
-                                sourceSeq <= afterSeq ||
-                                sourceSeq > throughSeq ||
-                                !roles.includes(slot.role) ||
-                                (tool !== undefined && (slot.role !== "tool" || slot.tool !== tool))
-                            )
-                                return [];
-                            return [{ slot, sourceSeq }];
-                        })
-                        .sort((left, right) => left.sourceSeq - right.sourceSeq);
-                    const pattern = literalSearchPattern(query);
-                    const hits: Array<
-                        ReturnType<typeof metadata> & {
-                            snippet: string;
-                            attachments: Array<{ id: string; kind: string; name: string | null }>;
-                            attachmentsOmitted: number;
-                        }
-                    > = [];
-                    let hasMore = false;
-                    for (const { slot, sourceSeq } of candidates) {
-                        exec.signal.throwIfAborted();
-                        const event = observation.events[sourceSeq];
-                        const message = event === undefined ? null : originalMessage(slot, event);
-                        if (message === null)
-                            throw new Error(
-                                `fold-context: original event is missing or inconsistent for ${slot.id}`,
-                            );
-                        const content = searchableContent(message);
-                        if (content === null) continue;
-                        const match = pattern.exec(content);
-                        if (match === null) continue;
-                        if (hits.length === limit) {
-                            hasMore = true;
-                            break;
-                        }
-                        const allAttachments = state.numbering.attachments.filter(
-                            (item) => item.ownerId === slot.id,
-                        );
-                        const matchingAttachments = allAttachments.filter((item) =>
-                            pattern.test(JSON.stringify(item.block)),
-                        );
-                        const attachmentCandidates =
-                            matchingAttachments.length > 0 ? matchingAttachments : allAttachments;
-                        hits.push({
-                            ...metadata(state, slot, false),
-                            snippet: matchSnippet(content, match.index),
-                            attachments: attachmentCandidates.slice(0, 8).map((item) => ({
-                                id: item.id,
-                                kind: item.kind,
-                                name: item.block.attachment.name ?? null,
-                            })),
-                            attachmentsOmitted: Math.max(0, attachmentCandidates.length - 8),
-                        });
+                using cut = await observeSessionCut(ctx, agent.session, exec.signal);
+                exec.signal.throwIfAborted();
+                if (cut.sessionId !== agent.session.id || cut.revision - 1 < throughSeq)
+                    throw new Error("fold-context: archive observation is behind the live session");
+                const candidates = state.numbering.slots
+                    .flatMap((slot) => {
+                        const sourceSeq = slot.sourceSeq;
+                        if (
+                            sourceSeq === null ||
+                            !isArchiveEvidence(slot) ||
+                            sourceSeq <= afterSeq ||
+                            sourceSeq > throughSeq ||
+                            !roles.includes(slot.role) ||
+                            (tool !== undefined && (slot.role !== "tool" || slot.tool !== tool))
+                        )
+                            return [];
+                        return [{ slot, sourceSeq }];
+                    })
+                    .sort((left, right) => left.sourceSeq - right.sourceSeq);
+                const pattern = literalSearchPattern(query);
+                const hits: Array<
+                    ReturnType<typeof metadata> & {
+                        snippet: string;
+                        attachments: Array<{ id: string; kind: string; name: string | null }>;
+                        attachmentsOmitted: number;
                     }
-                    const last = hits.at(-1);
-                    const nextCursor =
-                        hasMore && last !== undefined
-                            ? Buffer.from(
-                                  JSON.stringify({
-                                      version: 1,
-                                      sessionId: agent.session.id,
-                                      throughSeq,
-                                      afterSeq: last.sourceSeq,
-                                      fingerprint,
-                                  }),
-                              ).toString("base64url")
-                            : null;
-                    return {
-                        query,
-                        throughSeq,
-                        hits,
-                        nextCursor,
-                        hasMore,
-                        scope: "current-session originals",
-                    };
-                } finally {
-                    observation[Symbol.dispose]();
+                > = [];
+                let hasMore = false;
+                for (const { slot, sourceSeq } of candidates) {
+                    exec.signal.throwIfAborted();
+                    const event = cut.events.get(sourceSeq);
+                    const message = event === undefined ? null : originalMessage(slot, event);
+                    if (message === null)
+                        throw new Error(
+                            `fold-context: original event is missing or inconsistent for ${slot.id}`,
+                        );
+                    const content = searchableContent(message);
+                    if (content === null) continue;
+                    const match = pattern.exec(content);
+                    if (match === null) continue;
+                    if (hits.length === limit) {
+                        hasMore = true;
+                        break;
+                    }
+                    const allAttachments = state.numbering.attachments.filter(
+                        (item) => item.ownerId === slot.id,
+                    );
+                    const matchingAttachments = allAttachments.filter((item) =>
+                        pattern.test(JSON.stringify(item.block)),
+                    );
+                    const attachmentCandidates =
+                        matchingAttachments.length > 0 ? matchingAttachments : allAttachments;
+                    hits.push({
+                        ...metadata(state, slot, false),
+                        snippet: matchSnippet(content, match.index),
+                        attachments: attachmentCandidates.slice(0, 8).map((item) => ({
+                            id: item.id,
+                            kind: item.kind,
+                            name: item.block.attachment.name ?? null,
+                        })),
+                        attachmentsOmitted: Math.max(0, attachmentCandidates.length - 8),
+                    });
                 }
+                const last = hits.at(-1);
+                const nextCursor =
+                    hasMore && last !== undefined
+                        ? Buffer.from(
+                              JSON.stringify({
+                                  version: 1,
+                                  sessionId: agent.session.id,
+                                  throughSeq,
+                                  afterSeq: last.sourceSeq,
+                                  fingerprint,
+                              }),
+                          ).toString("base64url")
+                        : null;
+                return {
+                    query,
+                    throughSeq,
+                    hits,
+                    nextCursor,
+                    hasMore,
+                    scope: "current-session originals",
+                };
             },
         }),
     );

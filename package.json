@@ -1,6 +1,6 @@
 {
   "name": "dsh-fold-context",
-  "version": "0.4.2",
+  "version": "0.5.3",
   "description": "Predictable context compression and recoverable evidence for DSH",
   "packageManager": "pnpm@11.15.0",
   "type": "module",
@@ -67,7 +67,6 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.19.0",
-    "acorn": "^8.19.0",
     "yaml": "^2.9.1",
     "zod": "4.6.6"
   },

@@ -121,7 +121,7 @@ for (const signed of [false, true])
         const id = f.idFor(evidence);
         const round = await invoke(
             f,
-            [releaseCall([Number(id)])],
+            [releaseCall([id])],
             signed ? { opaque: "original replay bytes" } : undefined,
         );
         const bytes = JSON.stringify(round.assistant);
@@ -141,7 +141,9 @@ for (const signed of [false, true])
             "released",
         );
         assertBalanced(f);
-        const replay = f.sessions.create("cleanup-replay", { seed: f.session.snapshotEvents() });
+        const replay = await f.createSession("cleanup-replay", {
+            seed: f.session.snapshotEvents(),
+        });
         assert.deepEqual(replay.deriveMessages(), f.session.deriveMessages());
         assert.deepEqual(f.engine.state(replay), f.engine.state(f.session));
         assert.equal(f.calls.length, 0);
@@ -151,9 +153,9 @@ test("an already settled release disappears without another body rewrite", async
     const f = await fixture();
     t.after(f.close);
     const id = f.idFor(f.toolRound("read", "Evidence"));
-    await invoke(f, [releaseCall([Number(id)], "first")]);
+    await invoke(f, [releaseCall([id], "first")]);
     await requestBoundary(f);
-    const round = await invoke(f, [releaseCall([Number(id)], "settled")]);
+    const round = await invoke(f, [releaseCall([id], "settled")]);
     assert.deepEqual(round.results[0].outcome.value.settled, [id]);
     await requestBoundary(f);
     assert.equal(visible(f, round.assistant), false);
@@ -165,8 +167,8 @@ test("a direct release-only group waits for all targets before disappearing toge
     const f = await fixture();
     t.after(f.close);
     const ids = [
-        Number(f.idFor(f.toolRound("read", "First evidence"))),
-        Number(f.idFor(f.toolRound("grep", "Second evidence"))),
+        f.idFor(f.toolRound("read", "First evidence")),
+        f.idFor(f.toolRound("grep", "Second evidence")),
     ];
     const round = await invoke(
         f,
@@ -185,10 +187,10 @@ test("pending and rejected releases keep their feedback", async (t) => {
     const f = await fixture();
     t.after(f.close);
     const id = f.idFor(f.toolRound("read", "Evidence"));
-    const pending = await invoke(f, [releaseCall([Number(id)], "pending")]);
+    const pending = await invoke(f, [releaseCall([id], "pending")]);
     await requestBoundary(f, false);
     assert.ok(visible(f, pending.assistant));
-    const rejected = await invoke(f, [releaseCall([999999], "rejected")]);
+    const rejected = await invoke(f, [releaseCall(["t999999"], "rejected")]);
     await requestBoundary(f);
     assert.equal(visible(f, pending.assistant), false);
     assert.ok(visible(f, rejected.assistant));
@@ -207,7 +209,7 @@ for (const kind of ["text", "reasoning", "mixed-call"])
                 : kind === "reasoning"
                   ? { type: "reasoning", text: "Preserve this substantive analysis." }
                   : { type: "text", text: "Preserve this substantive finding." };
-        const round = await invoke(f, [extra, releaseCall([Number(id)])]);
+        const round = await invoke(f, [extra, releaseCall([id])]);
         await requestBoundary(f);
         assert.ok(visible(f, round.assistant));
         assert.ok(round.results.every(({ result }) => visible(f, result)));
@@ -221,7 +223,7 @@ test("an interleaved business message prevents range cleanup", async (t) => {
     const unhook = f.ctx.on("tools/result", (exec) => {
         if (exec.name === "context_release") f.appendUser("Interleaved business context.");
     });
-    const round = await invoke(f, [releaseCall([Number(id)])]);
+    const round = await invoke(f, [releaseCall([id])]);
     unhook();
     await requestBoundary(f);
     assert.ok(visible(f, round.assistant));
@@ -253,9 +255,19 @@ for (const mode of ["void", "return", "array", "settled"])
         });
         t.after(f.close);
         const id = f.idFor(f.toolRound("read", "Evidence"));
-        ids = [Number(id)];
+        ids = [id];
         if (mode === "settled") {
-            await invoke(f, [releaseCall(ids)]);
+            await invoke(f, [
+                {
+                    type: "tool-call",
+                    id: "ptc-pre-settle",
+                    name: "run_code",
+                    arguments: JSON.stringify({
+                        code: "return await tools.context_release(args)",
+                        description: "Pre-settle evidence",
+                    }),
+                },
+            ]);
             await requestBoundary(f);
         }
         const round = await invoke(f, [
@@ -278,7 +290,10 @@ for (const mode of ["void", "return", "array", "settled"])
         assert.equal(round.results[0].outcome.content[0].text.includes("PTC reason"), false);
         const dispatches = f.session
             .snapshotEvents()
-            .filter((event) => event.type === "tool/ptc-dispatch");
+            .filter(
+                (event) =>
+                    event.type === "tool/ptc-dispatch" && event.data.rootCallId === "ptc-root",
+            );
         assert.equal(dispatches.length, 1);
         assert.equal(dispatches[0].data.rootCallId, "ptc-root");
         const receipt = dispatches[0].data.meta[RECEIPT_KEY];
@@ -300,7 +315,7 @@ for (const mode of ["void", "return", "array", "settled"])
             "released",
         );
         assertBalanced(f);
-        const replay = f.sessions.create("ptc-cleanup-replay", {
+        const replay = await f.createSession("ptc-cleanup-replay", {
             seed: f.session.snapshotEvents(),
         });
         assert.deepEqual(replay.deriveMessages(), f.session.deriveMessages());
@@ -326,7 +341,7 @@ test("a quiet PTC filesystem write and nested release both survive cleanup", asy
         },
     });
     const id = f.idFor(f.toolRound("read", "Source evidence used in business work."));
-    ids = [Number(id)];
+    ids = [id];
     const round = await invoke(
         f,
         [
@@ -350,7 +365,6 @@ test("a quiet PTC filesystem write and nested release both survive cleanup", asy
         { opaque: "Original provider replay for filesystem work" },
     );
     assert.equal(round.results[0].outcome.isError, false);
-    assert.deepEqual(round.results[0].outcome.value.logs, []);
     assert.equal(round.results[0].outcome.value.result, undefined);
     assert.equal(round.results[0].outcome.content[0].text, "(run_code completed with no output)");
     const original = JSON.stringify(round.assistant);
@@ -365,7 +379,7 @@ test("a quiet PTC filesystem write and nested release both survive cleanup", asy
     assert.equal(JSON.stringify(f.session.eventAt(round.assistant.seq)), original);
     assert.equal(await readFile(file, "utf8"), text);
     assertBalanced(f);
-    const replay = f.sessions.create("filesystem-work-replay", {
+    const replay = await f.createSession("filesystem-work-replay", {
         seed: f.session.snapshotEvents(),
     });
     assert.deepEqual(replay.deriveMessages(), f.session.deriveMessages());
@@ -391,7 +405,7 @@ for (const mode of ["logs", "custom-result", "sandbox", "policy-content"])
             },
         });
         t.after(f.close);
-        ids = [Number(f.idFor(f.toolRound("read", "Evidence")))];
+        ids = [f.idFor(f.toolRound("read", "Evidence"))];
         if (mode === "policy-content")
             f.ctx.on("tools/post-execute", async (exec, result, next) => {
                 const decision = await next();

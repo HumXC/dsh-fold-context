@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Session } from "@deepseek-ai/dsh-session";
 import { Context } from "@deepseek-ai/cordis";
 import { fixture } from "./fixture.mjs";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
@@ -19,7 +18,7 @@ test("a completed batch records one durable presentation receipt without alterin
     const second = f.toolRound("grep", "Original two. ".repeat(1000));
     const ids = [f.idFor(first), f.idFor(second)];
     const originals = JSON.stringify([first, second]);
-    await f.invoke("context_release", { ids: ids.map(Number), reason: "Evidence consumed" });
+    await f.invoke("context_release", { ids, reason: "Evidence consumed" });
     assert.equal(reports(f.session).length, 0, "queued intent is not a completion");
     await boundary(f);
     const completed = reports(f.session);
@@ -54,14 +53,14 @@ test("a completed batch records one durable presentation receipt without alterin
         const message = f.session.deriveEventMessage(event);
         if (message) assert.ok(!JSON.stringify(message.content).includes("foldContextRelease"));
     }
-    const replay = Session.create(
+    const replay = await f.restoreSession(
         f.session.id,
         JSON.parse(JSON.stringify(f.session.snapshotEvents())),
         f.session.header,
     );
     assert.deepEqual(reportOf(reports(replay)[0]), report);
     assert.deepEqual(f.engine.state(replay), f.engine.state(f.session));
-    await f.invoke("context_release", { ids: ids.map(Number), reason: "Repeated intent" });
+    await f.invoke("context_release", { ids, reason: "Repeated intent" });
     await boundary(f);
     assert.equal(reports(f.session).length, 1, "duplicate marks do not create another completion");
 });
@@ -90,7 +89,14 @@ test("attachment completion reports only newly changed occurrences across succes
     const signal = new AbortController().signal;
     const decision = await f.ctx.waterfall(
         "agent/pre-step",
-        { agent: f.agent, messages: [input], turn: 1, step: 1, signal },
+        {
+            agent: f.agent,
+            messages: [input],
+            turn: 1,
+            step: 1,
+            signal,
+            modelSelection: { provider: "test", model: "fixture" },
+        },
         async () => ({ kind: "enter", messages: [input] }),
     );
     for (const message of decision.messages)
@@ -100,14 +106,14 @@ test("attachment completion reports only newly changed occurrences across succes
         .numbering.attachments.filter((item) => item.kind === "image")
         .map((item) => item.id);
     assert.equal(ids.length, 2);
-    await f.invoke("context_release", { ids: [Number(ids[0])], reason: "First image used" });
+    await f.invoke("context_release", { ids: [ids[0]], reason: "First image used" });
     await boundary(f);
     const firstReport = reportOf(reports(f.session)[0]);
     assert.deepEqual(
         firstReport.released.map((item) => item.id),
         [ids[0]],
     );
-    await f.invoke("context_release", { ids: [Number(ids[1])], reason: "Second image used" });
+    await f.invoke("context_release", { ids: [ids[1]], reason: "Second image used" });
     await boundary(f);
     const allReports = reports(f.session).map(reportOf);
     assert.equal(allReports.length, 2);
@@ -122,7 +128,7 @@ test("small releases retain an estimated increase instead of inventing savings",
     const f = await fixture();
     t.after(f.close);
     const original = f.toolRound("read", "");
-    await f.invoke("context_release", { ids: [Number(f.idFor(original))], reason: "Consumed" });
+    await f.invoke("context_release", { ids: [f.idFor(original)], reason: "Consumed" });
     await boundary(f);
     const report = reportOf(reports(f.session)[0]);
     assert.ok(report.tokenEstimate.afterTokens > report.tokenEstimate.beforeTokens);
@@ -131,7 +137,7 @@ test("small releases retain an estimated increase instead of inventing savings",
 test("the profile mount owns settings without installing an engine", async () => {
     const ctx = new Context();
     apply(ctx, Config({}));
-    assert.deepEqual(ctx.foldContextSettings.current(), []);
+    assert.deepEqual(ctx.foldContextSettings.snapshot(), { defaults: {}, models: [], prompts: [] });
     assert.equal(ctx.get("compaction"), undefined);
     await ctx.fiber.dispose();
 });

@@ -2,215 +2,187 @@
 
 ## 职责边界
 
-模型判断证据是否仍有用，并通过 `context_release` 标记工具结果正文或单个附件。Host 保存意图，在安全步骤边界决定何时合批释放；释放后重新测量压力，必要时调用 DSH 官方摘要事务。Client 展示工具状态与已经提交的释放回执。
+模型判断证据是否仍有用，并通过 `context_release` 按类型化 ID 标记工具结果正文或单个附件。Host 保存意图，在安全步骤边界基于统一注意力-成本经济模型决定何时合批释放；释放后重新测量压力，必要时调用 DSH 官方摘要事务。Client 展示原生工具行、已提交释放回执、插件配置页及会话省流统计。
 
 实现分为三层：
 
-- `src/domain`：纯数字 ID、归档索引、释放账本、提醒、合批计划、摘要选区、预算和经济估算。
-- `src/integration`：工具注册、每请求控制消息、会话事件、官方压缩事务、原文恢复与附件校验。
-- [client.js](../src/client.js)：DSH 原生工具行、释放完成行及插件配置页；[client-release.js](../src/client-release.js) 提供原因分组、紧凑编号与按需详情；配置草稿、修订号冲突和模型目录状态由页面控制器处理。
+- `src/domain`：类型化 ID 与协议（`protocol.ts`）、表面操作共用辅助（`surface.ts`）、编号与附件索引（`numbering.ts`、`attachment-numbering.ts`）、归档索引（`archive.ts`）、释放账本与控制投影（`ledger.ts`、`release-controls.ts`、`release-report.ts`、`release-metadata.ts`）、统一经济模型与调度（`economics.ts`、`scheduler.ts`、`scheduling-diagnostics.ts`、`pressure.ts`、`pressure-budget.ts`）、同源提醒（`reminder.ts`、`allocation-notice.ts`）、摘要选区与策略（`summary-range.ts`、`summary-policy.ts`、`summary-projection.ts`、`summary-models.ts`、`summary-prompts.ts`、`session-summary.ts`、`session-summary-controls.ts`）、配置目录（`settings-catalog.ts`）与会话省流分析（`session-savings.ts`）。
+- `src/integration`：压缩引擎（`engine.ts`）、工具注册与参数归一化（`tools.ts`、`tool-arguments.ts`、`ptc-intent.ts`）、主循环投影期 `<ctx-ref>` 行内标注（`llm-tagging.ts`）、按需 `<system-reminder>` 提醒注入（`allocation.ts`）、原位释放与新鲜度跟踪（`inline-release.ts`、`release-freshness.ts`、`release-control.ts`）、沿用会话摘要与清理（`session-summary.ts`、`session-summary-cleanup.ts`、`summarizer.ts`）、原文与附件恢复（`recovery.ts`、`attachment-recovery.ts`）、会话切面观察（`session-cut.ts`）及后端配置与统计服务（`settings.ts`）。
+- Client 前端：[client.js](../src/client.js)（工具卡片、释放完成行、单一文档级样式表与插件入口）、[client-release.js](../src/client-release.js)（原因分组、双行测量与按需详情）、[client-policy.js](../src/client-policy.js) / [client-prompts.js](../src/client-prompts.js) / [client-settings.js](../src/client-settings.js)（以模型为中心的双标签设置页与控制器）、[client-savings.js](../src/client-savings.js)（挂载于 `conversation.session.header.utilities` 列表 slot 的上下文与缓存统计浮窗，使用 `useDocumentPortal()` 避开顶栏 `container-type` 包含块）。
 
-压缩事务由官方 `compaction` 服务提交。插件保留工具调用与结果配对、当前任务和安全尾部，通过 `sessionQuery` 恢复原始事件。会话持久化依赖官方 checkpoint policy；插件内部的释放意图、完成回执和摘要 checkpoint 各自承担不同职责。
+压缩事务由官方 `compaction` 服务提交，运行环境对齐 DSH `0.3.0-rc.2`（`SessionStore` / `SessionDataService`、`ToolsService` root registry、新 `PtcRuntime` 输出结构）。插件保留工具调用与结果配对、当前任务和安全尾部，通过 `sessionQuery` 恢复原始事件。
 
-## 会话 ID 与原始内容
+## 会话 ID 与投影期行内标注
 
-每会话使用同一个递增序列，为用户消息、助手消息、工具结果及每次图片、文件出现分配稳定 ID。ID 在内部为正整数的十进制字符串，在工具参数 `id` 和 `ids` 中为 JSON number，数值须处于安全整数范围。工具响应和归档索引保留数字字符串，条目类型由字段说明。
+每会话为不同角色维护独立单调递增序号，统一采用类型化字符串 ID（`ID_PATTERN = /^[tuam][1-9]\d*$/`，数值处于安全整数范围）：
 
-释放与摘要覆盖只改变状态，ID 不变。工具结果正文有自己的身份，附件通过 `ownerId` 关联所属消息，并保存附件顺序。同一附件出现在不同消息时，各次出现分别编号，释放范围按出现位置判断。
+- `t1, t2, ...`：工具结果正文
+- `a1, a2, ...`：图片或文件附件出现（通过 `ownerId` 与 `blockIndex` 绑定所属消息与块位置；同一附件重复出现各有独立 ID）
+- `u1, u2, ...`：用户消息
+- `m1, m2, ...`：助手消息
 
-用户、助手和工具原始正文保持原样。助手的 reasoning、签名与 `replayState` 完整保留，分配信息不写入业务正文。业务中出现的 `prev:`、`next:` 或 `try_release:` 文字仍属于业务内容。
+释放与摘要覆盖只改变状态，ID 永不改变或复用。用户、助手和工具的持久化原始正文保持原样，助手的 reasoning、签名与 `replayState` 完整保留。
 
-协议版本为 8。持久意图与释放回执通过准确的版本、类型和字段验证后参与处理。档案与回执仅支持当前协议，读取异常须以显式状态或错误呈现。
+`registerLlmTagging`（`src/integration/llm-tagging.ts`）拦截 `llm/stream` 上带有 `isAgentLoopRequest` 标记的主循环请求，在不修改持久化事件或冻结输入对象的前提下，仅在发往模型的请求副本中为活跃工具结果、用户消息及其附件附加 `<ctx-ref id="..."/>` 文本块：
 
-## 每次模型请求的控制消息
+- 已释放的条目与内部控制工具结果不附加 `<ctx-ref>`；
+- 当调用上下文未绑定 `this.stream`（如合成观测流）时自动透传 `next()`；
+- 常规步骤**不追加任何合成 `user` 编号消息**，彻底消除旧版每步 `prev:`/`next:` 噪声。
 
-在每次主模型请求前追加一条独立 `user` 消息：
+## 按需提醒消息（`<system-reminder>`）
+
+`registerAllocation`（`src/integration/allocation.ts`）仅在 `engine.releaseReminder()` 判定 `shouldEmit === true` 时，于 `agent/pre-step` 末尾追加一条 `source.kind = 'fold-context-allocation'` 的 `user` 消息，并剥离上游可能残留的过期同类通知：
 
 ```text
-prev: 101 102
-next: 103
-attachments:
-102 101 1
-
-Context maintenance — action requested
-try_release: 12 18
-In your next tool batch, review these candidates and mark consumed items with context_release. Keep anything still needed for the work ahead. Marking queues release; the plugin decides when to apply it.
+<system-reminder>
+try_release: t12(read 8.4k) a3(attachment 4.2k)
+Call context_release on consumed try_release items once their key findings are retained.
+</system-reminder>
 ```
 
-- `prev`：上次请求分配的 ID。
-- `next`：本次请求预留的 ID。
-- `attachments`：有附件时才出现，每行是附件 ID、owner ID、附件在 owner 中的序号，序号从 1 开始。
-- `try_release`：触发提醒时才出现，候选行只列 ID。独立的维护段落要求模型在下一次工具批次检查并标记已消费内容，保留后续工作仍需使用的原文。
-
-控制消息以 `source.kind = 'fold-context-allocation'` 识别。消费端根据 source 元数据处理，不用正则匹配正文来判断消息类型。source 同时承载持久化所需的分配和提醒状态。
-
-`fold-context:policy` 通过 DSH 的 `systemPrompt.section` 注册常驻规则：提取必要结论后及时批量标记已消费的工具结果或附件，无需等待提醒或任务结束。模型负责判断工作依赖，插件负责实际释放时机和缓存成本。收到候选提醒后应检查；下一步要用、仍在核实或尚未提取必要信息的内容继续保留，所有候选均不适合时可以继续任务，不强制凑数，也不要求向用户汇报例行标记。编号声明是后台信息，维护请求是行动指示，两者在提示中明确区分。
-
-控制消息参与实际主请求，其 token 计入压力。独立摘要的历史投影按来源过滤控制消息、release 清理通知与内部状态，图片能力检查忽略控制通知的附件。沿用会话生成摘要时使用原生主请求，历史 reasoning、图片和控制输入保持原样；准备指令要求摘要正文省略管理信息。
+- 锚点中的 token 大小直接来自 `planReleaseReminder` 计算并校准后的真实净节省；
+- `source.releaseReminderState` 持久化提醒冷却与忽略计数，只在消息真正被步骤采纳时推进；
+- 消费端（Web 聊天视图、独立摘要投影）均按 `source.kind` 识别并隐藏/过滤这类内部消息，不用正文正则误伤业务文本。
 
 ## 工具参数契约
 
-可选参数通过宿主 DSL 的 `oneOf` 显式接受原类型或 `null`，缺省与 `null` 使用相同默认行为。查询入口归一化兼容占位：`context_search` 的空 `tool`、空 `cursor` 和空 `roles` 数组分别对应无工具筛选、新搜索与全部角色；`context_status` 的空 `ids` 数组对应默认有界目录。归一化后的角色与工具筛选参与游标指纹，翻页仍绑定同一会话、查询、筛选及归档快照。
+可选参数通过宿主 DSL 的 `oneOf` 显式接受原类型或 `null`，缺省与 `null` 使用相同默认行为。查询入口归一化兼容占位：`context_search` 的空 `tool`、空 `cursor` 和空 `roles` 数组分别对应无工具筛选、新搜索与全部角色；`context_status` 的空 `ids` 数组对应默认有界目录。归一化后的角色与工具筛选参与游标指纹，翻页绑定同一会话、查询、筛选及归档快照。
 
-必填参数保持严格校验。释放 ID 数组必须包含 1–128 个正安全整数；释放与摘要请求的原因去除首尾空白后须为 1–1000 个字符。显式数值必须满足整数及范围约束，`0` 不作为 `limit` 的缺省值。宿主 DSL 未提供的长度和数值约束写入参数说明，由执行入口校验。
+必填参数保持严格校验：`context_release` 的 `ids` 必须包含 1–128 个匹配 `ID_PATTERN` 的类型化 ID 字符串；`context_expand` 的 `id` 必须为合法类型化 ID 字符串；释放与摘要请求的原因去除首尾空白后须为 1–1000 个字符；显式 `limit` 必须满足整数及范围约束，`0` 不作为缺省值。
 
-常规工具为 `context_release`、`context_compact`、`context_status`、`context_search` 和 `context_expand`。`context_submit_summary` 是沿用会话准备摘要的条件提交工具，当前全局注册；只有本会话存在对应的待处理 checkpoint 时，才接受其 `checkpointId` 与摘要正文。入口验证范围、路由、摘要及回执身份后返回验证排队状态；该工具不直接替换 surface。
+常规工具为 `context_release`、`context_compact`、`context_status`、`context_search` 和 `context_expand`。`context_submit_summary` 是沿用会话准备摘要的条件提交工具，当前全局注册；只有本会话存在对应的待处理 checkpoint 时才接受其 `checkpointId` 与摘要正文，且不直接替换 surface。
 
-## 释放账本
+## 释放账本与投影版本
 
-`context_release` 每次接受 1–128 个数字 ID。请求记录意图后返回排队、已结算、未知或不支持的目标。用户与助手文字可搜索和恢复，释放目标为工具结果正文和单个附件。
+`context_release` 仅接受工具结果正文（`t*`）和单个附件（`a*`）；用户消息（`u*`）与助手消息（`m*`）可搜索和恢复但不可释放，混合请求整体拒绝。
 
-普通 `tool/result` 的排队意图以 `data.meta.dshContextCompression` 为依据；正文只用于展示。只有成功的 `context_release` 或 `context_compact` 结果及有效 v8 回执参与账本处理，缺失或无效 meta 的普通历史正文不能作为排队凭据。
+- 普通 `tool/result` 的排队意图以 `data.meta.dshContextCompression`（v8）为唯一凭据；正文仅用于展示。
+- PTC 控制调用使用 v9 回执：在 SDK 的 `tools/result` 最终成功通知中，插件验证结构化 `value` 与实际 `arguments.reason`，追加 `source.kind = 'fold-context-ptc-intent'` 的原生空 `developer/message` 记录（不派生模型消息）。PTC 派发日志可被官方 spill 策略裁剪，其正文不能重复建立意图；失败或被后置策略拦截的结果不写入意图记录。
+- 历史 v8 `tool/ptc-dispatch` 仍按旧只读兼容路径解析；v9 派发正文不走该路径。
 
-PTC 控制调用使用 v9 回执。在 SDK 的 `tools/result` 最终成功通知中，插件验证完整结构化 `value` 与实际执行的 `arguments.reason`，追加 `source.kind = 'fold-context-ptc-intent'` 的原生空 developer 记录。记录包含子调用、根调用、工具名及完整意图；它必须位于已打开的 Agent 步骤中，并由账本在重放时处理。空 developer 记录不派生模型消息。PTC 派发日志可以由官方 spill 策略裁剪，其 v9 正文只供展示，不能重复建立意图；失败或被后置策略阻止的结果不产生意图记录。
+各会话投影当前版本：
 
-历史 v8 `tool/ptc-dispatch` 继续按独立的旧正文协议读取：单个 text 块必须是完整 JSON，原因来自有效 `arguments.reason`。v9 派发正文不使用这个历史入口。
-
-意图与完成事实各有来源。已经配对确认的原生 prune 和替换记录可恢复已生效的释放，原始归档继续保留；缺少 meta 的普通正文不会重新建立待处理意图。账本投影版本为 20，包含当前步骤位置及 PTC 意图记录的解码语义；摘要状态投影版本为 6，摘要控制记录投影版本为 3。严格身份 reader 改变历史事件的 fold 结果时，两个依赖投影各自使旧缓存失效；SDK 按 key 独立复用缓存，另一个 key 要求从头读取日志并不等于全部缓存失效。
+| 投影 Key                        | 模块                                     | `stateVersion` | 职责                                                     |
+| :------------------------------ | :--------------------------------------- | :------------- | :------------------------------------------------------- |
+| `contextCompression`            | `src/domain/ledger.ts`                   | `22`           | 类型化编号槽位、附件映射、释放账本、摘要请求与提醒状态   |
+| `contextSessionSummary`         | `src/domain/session-summary.ts`          | `7`            | 沿用会话两阶段摘要状态机与 `committedCheckpoints`        |
+| `contextSessionSummaryControls` | `src/domain/session-summary-controls.ts` | `3`            | 活跃 surface 上的摘要准备通知与纯管理调用组索引          |
+| `contextCompressionPressure`    | `src/domain/pressure.ts`                 | `2`            | 表面节点 token、密度比例校准、原生回放估价与压缩效果验证 |
+| `contextReleaseControls`        | `src/domain/release-controls.ts`         | `2`            | 可成对清理的纯原生 `context_release` 调用组索引          |
 
 状态独立于 ID：
 
-| 状态         | 含义                                       |
-| ------------ | ------------------------------------------ |
-| `available`  | 未标记，且未被摘要覆盖。                   |
-| `queued`     | 已接收意图，等待合批条件或安全的覆盖摘要。 |
-| `released`   | 目标正文或附件已实际替换。                 |
-| `summarized` | 目标正文或释放占位已被覆盖摘要吸收。       |
+| 状态         | 含义                                           |
+| :----------- | :--------------------------------------------- |
+| `available`  | 未标记，且未被摘要覆盖。                       |
+| `queued`     | 已接收意图，等待合批条件或安全的覆盖摘要。     |
+| `released`   | 目标正文或附件已实际替换为 `[released <id>]`。 |
+| `summarized` | 目标正文或释放占位已被覆盖摘要吸收。           |
 
-工具结果释放只替换结果正文，保留调用和助手原始记录；附件释放只替换对应出现。受原生回放保护的助手附件等待覆盖摘要，避免单独修改签名消息。
+受原生回放保护的助手附件等待覆盖摘要，避免单独修改签名消息。
 
-意图和实际替换分别提交。失败或取消时，未完成项目继续排队；账本只在观察到相应提交后结算。独立摘要投影可排除选区内可安全处理的释放目标，范围外目标继续保留。主 Agent 准备摘要时使用原生历史，不能把正文中省略某项内容解释为该项输入已被过滤或释放。
+## 统一注意力-成本调度（EOQ + 后缀最优性）
 
-## 合批调度
+释放合批、主动摘要与释放提醒共享同一无量纲经济模型（详见 [`docs/redesign-v2.md`](./redesign-v2.md)），核心参数为缓存读价比 $r$（`cacheReadRatio`，默认 `0.1`）、输出价比 $\kappa$（`outputPriceRatio`，默认 `4`）与用户单滑块 `attentionBalance`（`0–100`，默认 `50`），均支持按 `provider/model` 覆盖。
 
-释放请求先记录意图，安全边界从同一个公开 SessionCut 计算候选与许可。每项提供路由级净节省（含视觉图片 token 与文件句柄投影）、替换占位成本、完整后缀与可能已缓存的后缀；从较近候选开始选择，合批重建只计一次。窗口压力始终使用完整输入，稳定前缀不计入重建。重建信用逐项结算：独立改写失效点之后的条目重建成本记零，之前的条目保留完整后缀代价。
+### 1. 摘要周期与水位（定理 2）
 
-进程内 `ReleaseFreshness` 只记录公开 `session/event` 实时观察到的 append 工具结果序号；使用 Session 实例身份防止同 ID 的冷恢复复用证据，弱引用避免持有历史正文。公开 `llm/stream` 上具有 `isAgentLoopRequest` 标记的请求在转发前清空相应证据，失败、取消与路由切换均不会保留乐观假设；辅助请求不提供主请求证据。对于显式上报 `cacheWriteTokens` 的供应商，下一轮热缓存前缀取 `cacheReadTokens + cacheWriteTokens`；对于省略 `cacheWriteTokens` 的隐式前缀缓存供应商（如 DeepSeek、OpenAI、Gemini），已发送的 `cacheReadTokens + inputTokens` 均计入下一轮热缓存前缀。替换、LLM 输出、冷恢复与未观察到的历史保守视为可能已缓存。
+- 令 $\alpha = \text{attentionBalance}/100$、$\lambda(\alpha) = 0.5\alpha^{1.5}$、$\eta = 0.2$，则上下文增长持有单价 $r_{\text{ctx}} = r + \eta\lambda$，已消费垃圾持有单价 $r_{\text{rel}} = r + \lambda$。
+- 最优周期容量 $K^*(\alpha) = \sqrt{2 g F_c / r_{\text{ctx}}}$，其中固定开销 $F_c = \gamma L_0 + P_{\text{prep}} + \kappa O + (1-r)L_{\text{rebuild}}$（沿用会话 $\gamma = r$，独立摘要 $\gamma = 1$）。
+- 自动触发水位 $L_{\text{cap}}^_(\alpha) = \min(W\_{\text{safe}}, L_0 + K^_(\alpha))$；若用户显式设置 `targetTokens`，则作为 `targetTokensOverride` 限制在 $[L_0 + 1, W_{\text{safe}}]$ 内。
+- 引擎在边界评估自动摘要时直接以 EOQ 计算的 `plan.recommendedAtTokens` 决定是否触发，不再用旧版 2/3 窗口静态阈值提前拦截。
 
-成本收益对称计价：历史净删除量乘缓存读价比，尚未提交的工具结果净删除量按普通输入价计价；缓存后缀只扣除同批历史净删除量。占位成本在对应类别内计算，不能将新结果删除量误作缓存重建抵扣。`releaseBatch.evaluated` 保留本轮完整候选批次估算，已选择批次的 `rebuildTokens/rebuildCost/savingCost` 单独报告。`pendingReasons` 由同一规划结果提供给状态目录及当次释放报告；没有规划证据时报告 `awaiting_evaluation`，不能暗示已经批准。释放报告是历史快照，实时队列以状态查询为准。
+### 2. 后缀最优释放合批（定理 3 & 4）
 
-`policy.scheduling.releasePreference` 为 0–100 整数，默认 50。令 `p = releasePreference / 100`，`u` 为窗口压力（0–1），`C` 为额外重建成本，`S` 为预计读取成本节省，`D` 为净回收 token 数。普通边界在满足 `(1-p)(1-u)C ≤ (1-p)S + pD` 的可行近期前缀批次中，选择最大化净偏好效用 `((1-p)S + pD) - (1-p)(1-u)C` 的批次，防止高收益新条目交叉补贴边际负收益的老缓存失效。各批次共享的后缀仅估算一次；`evaluated.weightedRebuildCost` 与 `weightedSavingValue` 是最后一个被评估批次的不等式两侧。成本以单个普通输入 token 的价格归一化，不是实际账单。
+- 安全边界从同一个公开 `SessionCut` 计算候选与许可，单次构建缓存后缀查表，逐项计价净节省 $\Delta_i$（含路由级视觉图片 token 与文件句柄投影）及失效缓存后缀 $S_i$。
+- 进程内 `ReleaseFreshness` 记录公开 `session/event` 实时观察到的 append 工具结果序号（使用 Session 实例身份与弱引用隔离冷恢复），在 `llm/stream` 主请求转发前清空。显式上报 `cacheWriteTokens` / `cacheCreationTokens` 的供应商按 `cacheRead + cacheWrite` 估计热前缀；隐式缓存供应商（DeepSeek / OpenAI / Gemini）将已发送的 `cacheRead + inputTokens` 均计入热前缀。独立改写失效点之后的条目与未提交新工具结果重建成本记零。
+- 稳态工作量对齐净效用公式（对 $L < L_{\text{cap}}$ 与 $L \ge L_{\text{cap}}$ 均连续且零误差，且通过 $\Phi_{\text{eff}} = \max(-\gamma, \Phi_{\text{ctx}}(K))$ 保护极端 `targetTokensOverride` 下的单调性）保证了全局最优批次必为某个连续后缀。
+- `selectOptimalReleaseSuffix` 在 $O(m)$ 内从后往前扫描后缀，返回最大化净效用的连续后缀；当 `attentionBalance === 100` 或存在 `pressure` / `overflow` 安全机会时启用 `selectAllPositive` 释放全部 $\Delta_i > 0$ 条目。
+- 规划为每个选中项写入 `pendingReasons[seq] = "scheduled_at_boundary"`，为未选定项分别标记 `no_net_saving`、`active_compaction` 或 `cache_cost`。
 
-独立改写已经使候选所在后缀失效时，该候选的额外重建成本为零。本插件自己的 release 或管理清理不提供独立重建信用，历史 miss 和等待时间也不能证明未来缓存失效。所有偏好均保留正净收益、协议及活跃摘要保护；偏好不改变摘要的经济性判定。
+### 3. 处理顺序与 `context_compact` 准入
 
-规划返回精确 `selectedSeqs`，提交器在同一 revision 核对全部目标后同步替换；修改过的身份或选区使许可失效。摘要放行后不先单独改写覆盖区内的等待标记，而由完整摘要覆盖结算。`compaction.auto` 只控制无申请的常规主动摘要，独立 release 始终使用同一成本与窗口策略。
-
-## 压力处理与摘要
-
-处理顺序为：
+处理顺序始终为：
 
 ```text
 pressure -> release -> remeasure -> summary if still needed
 ```
 
-先基于实际输入与最新可信主请求 usage 测量压力，再处理安全可释放内容，按替换后的历史重新测量。释放已经足够时，本轮继续主请求。仍有压力时才进入摘要规划。实际 overflow 先处理可释放内容，再进入原生独立摘要恢复。用户 `/compact` 可执行独立摘要维护事务；满足沿用会话条件时，先在事务外准备摘要，再提交原选区。排队目标依据实际覆盖提交结算，切点保持工具配对。
+- 模型主动调用 `context_compact` 时，`shouldAllowModelCompact` 在已达水位（$L \ge L_{\text{cap}}$）或净增长满足 $\max(0.25 K^*(\alpha), \min(8\text{k}, 0.5 K))$ 时立即放行。
+- 选区为空（`selection === null`）时直接返回 `no_selection`，避免落入经济公式产生误判。
+- 安全压力（`totalTokens >= safety` 或 `totalTokens + growth >= safety`）与实际 `context-overflow` 绕过常规成本等待与普通失败冷却；一旦释放解除安全压力，回归常规调度检查。
+- 摘要提交后等待后续主请求 `inputTokens` 验证实际降幅（跳过失败的 `assistant/attempt`）；若仍超目标则收紧保留预算，确认回落至目标以下后恢复正常保留。
 
-窗口预算来自当前模型 `contextWindow`。自动目标约为窗口的三分之二；显式 `targetTokens` 按绝对 token 数覆盖，限制在安全边界之下。安全余量取至少窗口的 10% 或摘要输出预算加保守增长预留，最多占窗口三分之一。保留原文预算为有效目标的四分之一，再按合法切点与受保护尾部调整。这些均为内部估算，不保证真实请求装入窗口；小于 4、未知或无效窗口不构造预算。
+## 摘要执行与维护清理
 
-摘要覆盖较旧的连续历史前缀，保留开头的 system 与近期安全尾部。切点须保持工具调用与结果完整；原生 assistant 回放的规划成本参考同一 provider/model 的 output usage。最新主请求 input usage 校准总压力，历史请求的完整 input usage 不累加到选区成本。
+### 摘要路由与执行计划
 
-摘要路由由 fold 自有 `summaryModels` 有序列表决定。`preferWhenSessionMatches` 默认 `true`，供应商与模型都匹配会话的开启项稳定提前，其余项保持顺序。`useSessionAgent` 默认 `false`，界面标签为 **沿用会话生成摘要**。`onlyWhenSessionMatches` 默认 `false`，界面标签为 **仅为同模型会话生成摘要**，与前两个选项互斥；它先过滤不匹配的路由，匹配项与优先项一起稳定提前，并强制走会话准备路径。手写第三项为 `true` 且省略优先项时，优先项解析为 `false`，显式冲突则拒绝。仅排序后的首个候选开启会话选项且精确匹配供应商、模型时，才尝试主 Agent 准备。空列表构造跟随会话供应商和模型的独立候选；非空列表过滤后为空时报告 `no_matching_summary_model`，不会补入隐式候选。
+由当前会话模型解析后的 `ResolvedModelProfile` 经 `resolveExecutionPlan` 决定：
 
-显式思考强度用于该摘要项，未指定时使用供应商默认值。profile 根的 `dsh-fold-context/backend` 提供 `foldContextSettings` 服务，保存 `summaryModels` 和通用策略。预设只声明自己的 `policy`。引擎按字段优先使用预设值，其次使用通用值，最后使用插件默认值。缺少后端服务时，摘要模型列表为空，由会话路由提供候选。页面通过 settings Remote 的修订号保护写入。引擎保持 `BasicCompactionEngine` 继承，两条生成路径均由官方事务提交 checkpoint。
+- `summary.mode === "session"`（默认）：优先沿用当前会话 Agent 准备摘要，思考等级采用 `summary.reasoningEffort`（默认 `"low"`，经 `resolveModelReasoningEffort` 在非推理模型上自动省略，或在自定义档位模型上降级至最低档）。当准备不可用或失败时按 `summary.fallback` 处理：`"self"`（默认）回退当前模型独立请求、`"models"` 依次尝试 `summary.models`、`"none"` 禁止降级并报告 `session_summary_unavailable`。
+- `summary.mode === "other"`：不尝试会话内准备，直接按 `summary.models` 有序列表执行独立摘要（每项可指定独立 `reasoningEffort`，默认 `"low"`）。
 
 ### 独立摘要请求
 
-独立路径生成历史数据投影，携带官方提供的 system、工具定义和 toolHistory，追加摘要指令并标记 `purpose: compaction`。请求不携带主会话 `sessionId`，不隐式继承会话思考强度；该辅助调用不进入 Agent turn/inbox。
-
-投影剔除来源标记的控制信息，过滤选区内可安全排除的释放目标，默认省略 reasoning，附件保留归档引用；`summary.reasoning: preserve` 保留历史文字。`summary.images: auto` 只向明确支持图片的路由传原图。这两项输入过滤策略仅适用于独立请求。
-
-独立路径跳过所有 `onlyWhenSessionMatches` 项；其余候选按顺序执行，模型或传输失败、供应商确认窗口不足、无效/空/截断输出只推进到下一项。用户取消、未分类的内部错误及事务错误直接终止；候选之间不提交失败输出。候选窗口已知时，按估计输入收紧输出预算；估算不足以拒绝输入，超限判断以供应商响应为准。全部失败时保留各候选错误并由官方流程关闭事务。
-
-独立请求预算包括过滤后的历史、保留的 system、工具定义和 framing。固定输入、受保护尾部或摘要输出仍可能超过很小的模型窗口；预算规划只能预测，真实主请求 usage 验证结果。
-
-摘要正文首块使用 `fold-context-projection:3` 标记。独立摘要携带 `execution: independent` 与官方 `compactionId`；只有关联两阶段准备计划时才携带 `checkpointId`。无 checkpoint 的独立摘要可证明自身的输入投影策略，但不能作为准备计划的提交或清理凭据。沿用会话的摘要携带 `execution: session`、非空 `checkpointId`，并固定使用 `reasoning: preserve` 与 `images: native`。
-
-历史 v2 标记仅用于读取既有独立摘要的投影策略，且须匹配官方 `compactionId`；新写入统一使用 v3。正文标记、普通 v8 与 PTC v9 意图回执、v2 输入投影报告与 v1 摘要提交回执分别校验。
+构造历史数据投影（剔除 `fold-context-allocation`、清理通知与可安全排除的已标记条目），携带官方 system 与工具定义，标记 `purpose: compaction` 且不携带 `sessionId`。`summary.reasoning` 与 `summary.images` 仅控制该路径。正文首块写入 `fold-context-projection:3` 标记（`execution: independent`）。
 
 ### 沿用会话生成摘要
 
-协调器在官方 compaction 事务之外准备摘要。请求前检查窗口是否预计能容纳完整主请求、内部指令及输出预算，检查范围包含保留尾部。缺少可靠窗口或预算不满足时使用独立请求。
+在官方 compaction 事务之外冻结连续合法选区、节点指纹与编号映射，通过 `source.kind = 'fold-context-session-summary'` 的准备指令（其中 `messageIds` 经 `compactIdRanges` 折叠为如 `t1-t3` 的区间）驱动主 Agent 在正常循环内调用 `context_submit_summary`。下一安全边界复验选区未变后，才由官方 `compactRegion` 仅替换冻结范围，准备回合新增尾部保留原样。摘要首块写入 `execution: session` 与 `checkpointId`。
 
-准备计划先冻结原始连续合法 surface 范围，保存有序节点身份及内容指纹，再通过编号表的 `currentSeq` 映射消息和附件身份，并单独记录已有 checkpoint。编号表示分配身份，不是 event seq 或数值区间；替换后的工具结果、逆序完成的工具调用和附件出现各自保持原身份。计划使用插件 `checkpointId`，与提交阶段生成的官方 `compactionId` 分开。
+维护期间临时切换的 `reasoningEffort` 与 `maxTokens` 在恢复业务前自动归还，尊重用户中途的显式选择。当 `agent/pre-step` 异常抛错或计划取消导致摘要请求被退回 `agent.inbox` 时，`SessionSummaryCoordinator` 在 `agent/status === "idle"` 钩子中通过 `pruneCancelledInboxRequests` 立即清除已取消/已退役的摘要准备消息，防止阻断后续用户输入。
 
-内部指令以 `source.kind = 'fold-context-session-summary'`、`form: 'notice'` 进入可回放日志。主 Agent 按正常模型与工具循环准备摘要；模型可以利用保留尾部理解任务，但只能为冻结范围提交结果。`context_submit_summary` 验证 checkpoint、范围、路由与正文，返回待验证回执。下一安全步骤或停止边界再次核对范围仍连续、节点内容和编号身份一致、工具配对合法，然后调用官方 `compactRegion`；`summarize()` 返回已准备的结果，不在事务内等待主 Agent 的未来步骤。
+### 维护消息与纯管理调用清理
 
-提交只替换冻结的原始范围。准备期间新增的助手消息、工具结果和其他尾部输入保留，不因整个 session revision 已前进而扩入选区。原范围内容、身份或路由变化会使计划失效。正式事务仍使用官方锁、稳定性校验和提交事件；仅收到提交工具的排队回执不足以结算摘要覆盖。
+- **摘要维护清理**（`session-summary-cleanup.ts`）：当没有活跃事务且无进行中准备（`requested` / `submitted`）时，在下一 `agent/request` 前通过持久化 `compaction/prune` + 空 `developer/message`（`source.kind = 'fold-context-summary-cleanup'`）替换清理：
+    - 所有已进入终态（`committed`、`cancelled`、`failed`）的摘要准备/提醒/取消通知；
+    - 对应 `committed` checkpoint 的纯 `context_submit_summary` 调用组，以及账本已标记 `applied` 的纯 `context_compact` 调用组。
+- **直接释放调用清理**（`release-control.ts`）：目标全部结算后，纯原生 `context_release` 调用组在下一 `agent/request` 前成对清理；若因故延迟至已被大段热缓存覆盖的前缀中且清理净效用为负，则延后至后续摘要或失效边界。所有 PTC 程序及含业务文字/混合工具的调用组保持完整。
+- 两种空 developer 替换均不产生模型可见消息，不提供独立重建信用，且 Chat / Trajectory 仍从原始日志展示完整历史。
 
-手动 `/compact` 的准备阶段与最终提交也分开：空闲维护阶段用于检查和建立准备计划，退出后才能让主 Agent 运行；不能在持有 maintenance 或 compaction 锁时等待同一 Agent 生成摘要。最终在安全边界提交原范围，并保留辅助回合产生的尾部。
+- **PTC 释放支持**：PTC `run_code` 程序内可自由调用 `context_release`（包括与业务工具混用）；每个子调用在 SDK `tools/result` 终态时由 `ptc-intent.ts` 独立记录 v9 意图，结算在下一安全边界执行。
 
-普通项的会话开关关闭或不匹配时使用独立请求。主请求窗口不满足、实际 overflow、有限提醒与步骤限制内未提交、主会话模型失败时回退到允许独立执行的候选，跳过所有仅同模型会话项。只读估算使用实际可用候选的投影；若无法沿用会话且没有独立候选，报告 `session_summary_unavailable` 并等待。手动压缩与安全恢复同样不能绕过仅会话限制。已有请求重试和 overflow 处理器优先决定重试，未接管的失败才进入准备协调器的回退。取消、选区失效和事务错误不冒充成功提交。
+## 会话省流与插件开销分析（`session-savings`）
 
-主会话摘要保留 native replay、历史 reasoning 和原生图片。rc.5 在组装步骤前固定 provider、model 与思考强度。若摘要需要临时使用另一思考强度，Fold 在摘要控制消息出队时设置选择；已进入组装的自动摘要延至下一可用步骤。摘要输出上限仍在请求准备时设置。业务恢复时，Fold 只恢复自己仍持有的模型选择和请求头，用户中途更新的选择优先。需要以不同思考强度继续业务时，从新的步骤边界开始，以便宿主使用恢复后的选择。
+`src/domain/session-savings.ts` 提供只读的实测汇总与反事实节费分析，由 `FoldContextSettings`（继承 `TypertRemoteService`）通过 `@Remote("sessionSavings")` 暴露为 `foldContextSettings/sessionSavings` 供 Web 会话头工具栏（`src/client-savings.js`）调用：
 
-准备计划只有在精确匹配范围与摘要正文的官方 checkpoint 替换后，才写入 `contextSessionSummary.committedCheckpoints`；后续准备失败、取消或覆盖 `active` 不撤销先前凭据。事务结束且没有未完成准备时，`contextSessionSummaryControls` 投影提供当前 surface 中的控制 notice 和完整纯管理调用组。后续 `agent/request` 先持久追加 `compaction/prune` 与空 `developer/message` 替换记录，移除匹配 checkpoint 的准备指令、提醒和纯提交调用组；不在已经冻结的 LLM request 上过滤消息。`context_compact` 则以账本中对应请求已被官方摘要标记 `applied` 为清理条件。只有排队回执、取消或失败均不足以授权成功清理。
-
-调用与结果必须全部仍在当前 surface，完整替换必须保留工具配对，范围中不能夹入其他模型可见消息。回执须为单个规范 JSON 文本块，严格校验成功结构、checkpoint 所属和固定 scope；`context_compact` 还须匹配去除内部 reason 后的 presentationMeta。附加说明、附件、未知字段、重复 JSON 键及元数据不匹配均撤销整组清理资格，控制投影版本 2 从原始日志重建这项判断。非空正文、其他业务工具与 PTC 包装保持完整。纯控制消息里的 reasoning 和 opaque replay 随整个调用组移出模型 surface，不逐块改写签名或原始记录。空 developer 记录不产生模型消息，也不能给释放经济调度提供独立重建信用。
-
-原生循环在 `agent/request` 之后才追加本步骤的新输入，因此自动续跑使用一句通用的“继续用户任务”触发提示，不再在正文中重复 checkpoint 编号、提交状态或提交指令；这条触发在后续请求前清理。正式 checkpoint 提示与摘要、业务工具结果以及原始 append-origin 事件保持完整。Chat 和 Trajectory 从原始事件展示参数与结果；JSONL 重开与 fork 从持久替换重建模型 surface。
-
-`context_status.summaryPreparation` 暴露当前 checkpoint、阶段、已用与最多步骤数、手动标志、消息/附件/已有 checkpoint 数量、关联官方事务和原因；没有准备记录时为 `null`。缓存命中与节费效果由供应商和实际用量决定。
-
-摘要提交后记录预计降幅，等待后续主请求 input usage 验证。独立摘要请求的 usage 不参与主请求效果确认。仍超阈值时逐步缩小保留预算，必要时采用最大合法前缀；同次处理遵守官方重试上限。无预计改善，或普通压力选区只含 checkpoint、控制消息、baseline、MCP snapshot 等内部材料时，停止重复摘要。
-
-## 统一窗口成本规划
-
-摘要规划使用目标窗口、缓存读价比、摘要执行方式与预测摘要输出开销。缓存读价比 `r` 共享给独立释放规划，释放偏好只参与独立释放判定。
-
-规划比较候选启动窗口下的归一化周期成本：将摘要请求本身的输入/输出开销（独立路径按未命中输入加输出权重，沿用会话路径按缓存读加未缓存准备指令与输出权重）与一次性增量重建作为周期固定成本，缓存读取按周期平均输入累积，除以本周期的新增工作量。独立重建信用仅对立即执行有效，推迟后按重新预热计价。增长来自同路由近期业务主请求的滑动窗口样本（首轮摘要前即可观测，排除纯管理调用与替换/压缩跳变）；样本不足时使用冷启动估计。压力投影（版本 2）在检测到显著的 token 密度低估（如中文/代码）时采用有界比例校准，避免把消息估算偏差错归为固定 `headerOverheadTokens`。预测摘要长度受输出上限约束，稳定前缀保持不变。未来最多允许推迟到由缓存比、目标和安全余量共同决定的位置；缓存越贵，该上限越靠近目标，免费缓存仍不能越过安全边界。
-
-摘要规划只把当前尚在排队的标记作为摘要意图，且低于目标窗口时要求选区内排队标记的体量达到显著门槛，避免单条小标记触发全量历史摘要；已释放条目可以参与投影过滤，但不触发新的常规摘要。未执行的 release 不提前抵扣输入或声称已经获得缓存收益。独立 release 只选择正净收益候选，未选条目的原文继续计入后缀；它们保留排队状态。先执行获准 release 并重测，再规划摘要。实际 overflow 与窗口安全恢复不受常规经济延后阻挡；释放或裁剪解除安全压力后回到常规开关、显式申请、冷却和成本检查（并刷新 `toolResultPruner` 带来的独立重建证据），恢复循环在安全压力解除或无可执行候选时停止。一旦后续主请求确认压力回落到目标以下，先前超目标触发的零保留模式随之解除。
-
-两阶段摘要准备接管调度期间，冻结范围之外的新工具结果也可以记录释放意图，但保持原文。摘要进入 committed、failed 或 cancelled 终态后，下一业务请求的调度边界重新评估这些标记；符合经济条件时独立释放，不要求再有覆盖摘要。失败或取消不授予免费重建信用，成本不足的候选仍以 `cache_cost` 排队。重开会话从日志恢复终态和排队意图，沿用相同规则；释放只改变模型 surface，原始工具结果继续保留在日志中。
-
-`SessionSummaryCoordinator.estimate` 和 `prepare` 共用执行条件检查。只读估算不注册计划或控制器，也不修改请求头；它在异步模型准备完成后对最新合法选区冻结一次。正式准备仍提前冻结选区并在异步准备后重验，提交前的范围校验也保留。消息派生结果和适配器配置可能在 session revision 不变时变化，因此不跨调用缓存准入结果。
-
-普通边界在释放后重测：低于目标、没有摘要申请和排队标记时，跳过摘要准入与投影。完整诊断仍可按需估算；同次调度复用保护尾部扫描结果。会话摘要输入采用完整当前测量值加实际准备指令，输出上限采用模型解析结果；独立回退采用历史投影，没有主会话缓存折扣。缓存折扣受同路由用量证据和当前 surface 的稳定前缀约束，新准备指令始终按未缓存输入估算。`summaryInput.execution` 给出所采用的路径；后续环境变化仍可能使实际准备回退。
-
-`currentUnitCost`、`bestUnitCost`、`recommendedAtTokens`、`latestStartTokens` 与 `confidence` 提供可检查依据。成本是 HEURISTIC，实际效果通过后续主请求 usage 验证。安全边界刷新字段级继承的策略快照；活跃官方事务或两阶段准备保持原快照，底层冻结执行器配置不被修改。
-
-## 提醒与管理调用清理
-
-候选需要仍在上下文中（包括工具结果正文以及独立可释放的用户附件），且经过至少两个业务步骤；官方摘要事务或两阶段会话摘要准备期间暂停发送释放提醒。提醒按有效软目标计算压力，结合候选收益和失效后缀排序，每次最多列 5 个 ID，不附预览。候选显著增长、有效释放进展、成功摘要覆盖工具或附件证据或进入新的更高压力档位才重新就绪；仅时间经过、ID 变化或压力振荡不会重复触发。
-
-内部采用有界冷却与忽略退避。指纹记录当前摘要周期已经通知的最高压力档，仍符合持久账本的 64 字符限制。已确认摘要覆盖工具或附件证据后，清除旧周期的压力高水位、候选量基准与忽略次数，但保留上次提醒步骤以遵守最小间隔。`lastSummarySeq` 随下一条分配通知持久化，旧记录缺失该字段时按零处理；只读预览不推进它，同一摘要不会反复重置。请求、准备或失败的摘要不触发重置，摘要也不冒充语义释放进展。纯管理调用不推动业务年龄。排队与已释放内容退出候选池，提醒不授权释放；摘要准备指令只来自已获准计划。
-
-目标实际结算后，成功的直接 `context_release` 调用及结果可在后续模型请求前成对清理；若清理因故延迟到已被后续热缓存覆盖的前缀中且会带来净缓存损失，则延后至后续覆盖摘要或前缀失效边界。调用组必须只包含该工具，结果必须与原始身份、内容和元数据一致，组内不能夹杂业务消息。所有 PTC 程序、结果及混合调用组按业务内容保留；嵌套释放通过工具派发事件提交意图。清理产生的 developer 替换记录不提供独立重建信用。
-
-PTC 程序内 `context_release` 不得与其他工具混用，可以连续标记多个批次。准入使用 `tools.guard`，其他 `tools/pre-execute` 监听器返回放行不能覆盖禁令。静态检查使用 Acorn 语法树识别直接调用，区分正则字面量与除法，不把注释、字面量文本、工具属性引用或解构绑定本身当成执行；模板插值中的调用仍参与检查。它不做变量绑定或控制流分析，可识别的混用在整个程序执行前拒绝，别名和计算属性等调用由运行时检查兜底。语法解析失败时由执行器处理语法支持与报错，逐调用 guard 仍然生效。每个根 `run_code` 的原生 token 对应独立状态，子调用在同步准入时占用 release 或 other 类别，因此并发兄弟也不能同时通过两类。`tools/result` 最终通知清理根状态，包括错误与取消结果。运行期拒绝不会回滚已完成调用，成功记录的释放标记仍有效；错误说明被拒绝的工具及独立重试方式。
+- **按步路由费率与跨模型汇率折算**：顺序扫描 `request/header` 跟踪每一步的 `(provider, model)`，通过 `resolveRoutePricing` 解析各自生效的 `cacheReadRatio`、`cacheWriteRatio`、`outputPriceRatio` 与 `inputPricePer1M`。当全部参与步骤与独立摘要路由均配置了 `inputPricePer1M` 时，以最新步骤模型单价为基准做跨模型汇率折算并输出 `currency`（美元估算）。
+- **压缩与释放反事实核算**：
+    - 沿用会话摘要（`execution === "session"`）直接取对应准备步的真实 `equivCost`（不重复累加至 `actualEquivTokens`）；
+    - 独立摘要优先读取 `compaction/summary` 落盘的真实 `usage` 与 `(provider, model)`（旧日志缺失 `usage` 时退回字符估算），按摘要模型自身费率与单价折算；
+    - 压缩冷重建与原位释放缓存惩罚统一扣除正常步新增基线 `baselineUncachedDelta`（非事件后继缓存命中步的中位 `uncached`），兼容 `cacheWriteTokens` / `cacheCreationTokens`；当事件与下一步的时间差超过 `idleTtlMs`（默认 5 分钟）时归类为空闲缓存自然过期（记录于 `idleTtlExpiries`），不计入插件重建惩罚；
+    - 识别纯 `context_release` 步（含原生直接调用与纯释放 `run_code` 程序），将其整步成本计入 `release.pureStepCostEquiv`。
+- **插件自身上下文开销（Pass 2，零重复计费）**：
+    - 追踪 `system/message` 中的 `fold-context:policy` 提示与 `request/header.tools` 中挂载的 `context_*` 工具定义（`promptAndToolsEquiv`）；
+    - 追踪投影期活跃消息与附件的行内 `<ctx-ref>` 标记数（`inlineTagsEquiv`）、`fold-context-allocation` / `fold-context-ptc-intent` 提醒记录（`remindersEquiv`）以及混合步中的控制与 `context_search` / `context_expand` 恢复调用（`controlAndRecoveryEquiv`）；
+    - 随 `compaction/summary` 与 `compaction/prune` 的 `shadowedRange` / `shadowedSeqs` 自动清除已覆盖条目的后续步开销，并跳过已整步计费的 `pureReleaseStep` 与 `sessionSummaryStep`，避免重复扣费；
+    - 最终 `netEquivTokens = compNetEquiv + relNetEquiv - overhead.totalEquivTokens`，并在无压缩/释放活动（`idle`）时也保留负的插件开销供核查。
+- **Web 挂载与展示契约**：`SessionSavingsAction` 通过 `id: "dsh-fold-context-savings"`（`order: -5`）注册到 `conversation.session.header.utilities` 列表 slot，使用 `useDocumentPortal()` 将浮窗挂载至文档顶层，监听 `useSession((s) => s?.running)` 下降沿自动刷新，浮窗分区呈现「实测」三栏指标与「反事实估算」及三类明细（摘要压缩 / 内联释放 / 插件自身开销）。
 
 ## 归档与恢复
 
-`context_search` 对会话内原始正文做字面子串搜索，支持角色与工具名过滤、分页和 continuation cursor。`context_expand` 按稳定 ID 分页恢复文字，返回 `nextOffset` 供继续读取。恢复进入新的上下文，不改变原目标的释放或摘要状态。
+`context_search` 对会话原始正文做字面子串搜索，支持角色与工具名过滤、分页与游标校验。`context_expand` 按类型化 ID 分页恢复文字或校验并恢复图片/文件句柄，不撤销原有释放或摘要状态。已确认 `released` 的条目附带账本记录的 `releaseReason`（附件优先自身原因，其次所属消息原因）。
 
-恢复元数据通过 `recoveryReleaseMetadata` 从账本读取。只有确认 `released` 的记录才可带有可选 `releaseReason`，排队或仅由摘要覆盖的标记不冒充已完成释放。附件优先使用自身记录的原因，否则读取所属消息的原因；缺少历史原因时省略。分页、重放与冷启动沿用同一条账本证据。`context_search` 只返回原有状态信息，避免在多条搜索命中中重复加入原因。
+## 配置所有权与旧版配置迁移
 
-图片恢复校验原始存储并确认当前模型支持图片后传入原图。文件恢复校验完整内容并返回可读句柄；句柄交付与模型已读取文件正文分别表示。缺少服务、存储丢失、校验失败、能力不足或文件路径映射失败须显式报告。
+profile 根条目 `fold-context-backend` 是唯一配置源，持有三个 `.volatile()` 顶级字段：`defaults`（`[通用]` 基线）、`models`（按 `provider + model` 精确覆盖全套参数的数组）与 `prompts`（共享摘要提示词库），全部通过 DSH 原生 `remote.settings.describe` / `remote.settings.mutate` 原子读写并受修订号保护。各 Agent 预设内的 `dsh-fold-context` 引擎条目仅负责挂载压缩服务，**不接受任何配置字段**。
 
-归档是原始证据源，当前上下文的轻量占位与摘要只是投影。重启和 fork 需沿会话事件重建数字 ID、意图和状态，保留相同源记录的身份边界。
-
-## 配置所有权与生效
-
-profile 根条目 `fold-context-backend` 持有通用 `policy` 与共享的 `summaryModels`。各 Agent 预设的 Fold 引擎条目只声明 `policy`，与后端使用同一套策略字段。引擎逐字段采用预设显式值、通用配置、插件默认值的优先级。模型策略列表作为一个字段合并，显式空列表表示该预设不使用模型专属策略。
-
-通用配置通过 DSH Settings 服务的修订号更新。具名预设由 `agentPresets.list()` 提供目录。Fold 从 DSH ConfigEditor 定位该预设声明中的引擎条目，在锁定后的当前配置上校验修订号并修改 `policy`，由宿主写入 profile 补丁和协调 Loader。预设没有唯一且可编辑的 Fold 条目时，设置页显示不可用。已有 Agent 保留绑定的预设版本，下一次安全决策会读取最新通用值。已开始的事务保留自己的策略和模型快照。
+引擎在安全决策边界按当前会话 `(provider, model)` 逐字段执行 **模型覆盖 → `[通用]`（`defaults`）→ 插件内置默认值** 解析（`resolveProfileForRoute`）；其中 `targetTokens` 与 `inputPricePer1M` 支持在单模型档案上显式设置为 `null` 以覆盖 `[通用]` 恢复缺省。进行中的摘要事务保留原有快照不受并发刷新影响。
 
 ### 旧版配置迁移
 
-将旧 `fold-context-ui` 的 `summaryModels` 移到 `fold-context-backend.config.summaryModels`，将 `policyOverrides` 移到 `fold-context-backend.config.policy`。把 `presetPolicyOverrides` 中每个 ID 的策略字段移入对应预设的 Fold `config.policy`。旧版通用覆盖曾高于预设声明。若要保持有效值，把旧预设声明、旧通用覆盖、旧具名覆盖按这个顺序逐字段叠加，再保留原预设声明字段和有意单独设置的字段。迁移完成后移除旧的 UI 配置条目。
+1. **从 `policy` + `summaryModels` + `summaryPrompts` 升级至模型档案结构**：
+    - 将旧 `fold-context-backend.config.policy` 中的通用项移入 `defaults`（扁平化为 `auto`、`attentionBalance`、`cacheReadRatio`、`cacheWriteRatio`、`outputPriceRatio`、`inputPricePer1M`、`targetTokens`、`summaryMaxTokens`、`reminders`、`promptId`、`summary`）。
+    - 将旧 `policy.compaction.modelPolicies` 与各模型专属的摘要方式/提示词合并写入 `models` 数组；默认沿用当前会话 + `low` 思考等级 + `fallback: self`，无需为每个模型重复声明。
+    - 将旧 `summaryPrompts` 重命名为 `prompts`。
+    - 移除各 Agent 预设内 `dsh-fold-context` 条目下的 `config`（如旧 `policy`、`summaryPromptId`）。
+    - 依赖宿主需对齐 DSH `0.3.0-rc.2`。
 
-若历史配置还含有 `immediateReleaseSuffixTokens`、`cacheTtlMs` 或 `modelCosts`，先移除旧键。模型缓存成本可按 `cachedInput / input` 计算，并写入 `policy.compaction.modelPolicies` 中对应模型的 `cacheReadRatio`。
+## Client 回执与样式隔离
 
-## Client 回执与行展示
-
-最终释放 prune 在 `data.foldContextRelease` 写入 v8 回执。Client 验证版本、数字字符串 ID 及数组结构，并要求紧随的替换事件引用同一 prune 目标，才展示完成行。仅有排队意图、普通 pruner 截短或未完成的替换均不足以宣称释放完成。
-
-Host 回执包含 `released`、`pending` 数组，条目保留 `id`、类型、owner、预览、标记原因和等待原因等字段。Client 按精确的标记原因组合两类记录，再在每组内区分已释放与各类等待原因；分组与编号保持首次出现顺序。编号区域按实际可用宽度与字体测量，默认最多两行，隐藏编号不挂载到 DOM，可通过展开控件完整显示。单项详情只显示已有元数据，全视图同时只展开一项。预计 token 变化按本批消息替换差值计算，整条工具结果与所含附件只计一次，并扣除占位开销。
-
-工具与完成行沿用 DSH 原生样式：结果紧跟标题，悬停或聚焦时左侧图标切换为箭头，保持图标尺度；数字使用未分隔的十进制文本。页面文案支持中英切换，结构异常回退为可查看的原始输出。沿用会话生成摘要的 notice 与普通用户消息来源不同，但其主循环模型和工具输出仍按正常消息流处理，不提供整段辅助回合的专门隐藏或分组。
+- 最终释放 prune 在 `data.foldContextRelease` 写入 v8 回执；Client 校验版本、类型化 ID 及后续替换事件配对后才展示完成行。
+- 工具卡片、释放完成行、设置页与会话统计浮窗共享单一文档级 `<style data-fold-context="cards">` 样式表，图标统一使用内联矢量 SVG，颜色全部使用 DSH `--dsw-alias-*` 主题 token，支持中英切换。
 
 ## 验证边界
 
-Client 测试由 [client.test.mjs](../test/client.test.mjs) 和 [client-release.test.mjs](../test/client-release.test.mjs) 覆盖：工具状态、数字参数与响应、语言切换、回执与替换配对、旧协议拒绝，以及原因精确分组、超过 128 个编号、双行测量、单项详情、键盘焦点与字体加载重测。[release-reason.test.mjs](../test/release-reason.test.mjs) 与附件、持久化测试验证恢复原因及状态来源。Host 调度、编号与摘要由对应隔离测试验证；Client 测试不证明真实浏览器布局或供应商缓存收益。
-
-完整测试使用隔离临时构建，安装与打包构建更新仓库 `lib`。并行编辑时可仅把当前 Client 源码和直接测试复制到临时目录运行，避免覆盖其他代理的构建产物。
+`npm test`（`scripts/verify-isolated.mjs`）在隔离临时副本中完整构建并执行全套隔离测试，覆盖：EOQ 与定理 1–5 数学性质、后缀最优释放、投影期 `<ctx-ref>` 标注、`<system-reminder>` 提醒锚点、按模型配置继承与思考等级安全降级、沿用会话摘要生命周期与终态清理、PTC 静态/动态纯净性与 spill 兼容、原文与附件冷恢复及多进程 JSONL 重启/fork、会话省流反事实分析、以及 Web Client 挂载与交互契约。

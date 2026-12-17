@@ -9,7 +9,7 @@ import * as sessionRuntime from "@deepseek-ai/dsh-session";
 import * as meterRuntime from "@deepseek-ai/dsh-token-meter";
 import { fixture } from "./fixture.mjs";
 import { commitForcedReleases } from "./release-batch-fixture.mjs";
-import { entryId } from "../lib/domain/protocol.js";
+import { typedId } from "../lib/domain/protocol.js";
 import { summaryRecords } from "./summary-records.mjs";
 
 function appendAssistant(f, content, { step = 1, replayState, stream = [], usage } = {}) {
@@ -70,21 +70,21 @@ async function compactSurface(f) {
     return f.engine.compactRegion(nodes[0], nodes.at(-1), f.agent);
 }
 
-test("messages share one monotonic numeric ordinal independently of roles and event sequences", async (t) => {
+test("messages receive role-typed monotonic IDs independently of event sequences", async (t) => {
     const f = await fixture();
     t.after(f.close);
     f.session.append("turn/start", { turn: 1 });
     const user = f.appendUser("User evidence.");
     const tool = f.toolRound("read", "tool evidence");
-    assert.equal(f.idFor(user), "1");
-    assert.equal(f.idFor(tool), "3");
+    assert.equal(f.idFor(user), "u1");
+    assert.equal(f.idFor(tool), "t1");
     assert.deepEqual(
         f.engine.state(f.session).numbering.slots.map((slot) => slot.id),
-        ["1", "2", "3"],
+        ["u1", "m1", "t1"],
     );
-    assert.equal(entryId(17), "17");
-    assert.throws(() => entryId(0));
-    assert.throws(() => entryId(Number.MAX_SAFE_INTEGER + 1));
+    assert.equal(typedId("t", 17), "t17");
+    assert.throws(() => typedId("t", 0));
+    assert.throws(() => typedId("t", Number.MAX_SAFE_INTEGER + 1));
     assert.equal(
         (await f.invoke("context_release", { ids: ["§A1§"], reason: "Invalid string argument" }))
             .isError,
@@ -110,7 +110,7 @@ for (const autoEnabled of [false, true]) {
         const ids = [f.idFor(user), f.idFor(assistant)];
         const rejected = value(
             await f.invoke("context_release", {
-                ids: [...ids, tool.id].map(Number),
+                ids: [...ids, tool.id],
                 reason: "conversation text must reject the entire mixed request",
             }),
         );
@@ -124,7 +124,7 @@ for (const autoEnabled of [false, true]) {
         }
         const accepted = value(
             await f.invoke("context_release", {
-                ids: [Number(tool.id)],
+                ids: [tool.id],
                 reason: "the result body is consumed",
             }),
         );
@@ -149,10 +149,10 @@ for (const autoEnabled of [false, true]) {
         assert.deepEqual(f.session.deriveEventMessage(assistant), assistant.data.message);
         assert.deepEqual(assistant.data.message.source.replayState, replayState);
         assert.equal(
-            value(await f.invoke("context_expand", { id: Number(tool.id) })).text,
+            value(await f.invoke("context_expand", { id: tool.id })).text,
             "result retained",
         );
-        const restored = sessionRuntime.Session.create(f.session.id, f.session.snapshotEvents());
+        const restored = await f.restoreSession(f.session.id, f.session.snapshotEvents());
         assert.deepEqual(f.engine.state(restored), f.engine.state(f.session));
     });
 }
@@ -175,7 +175,7 @@ test("refused user-text release leaves summary evidence and structured originals
     assert.equal(
         value(
             await f.invoke("context_release", {
-                ids: [Number(id)],
+                ids: [id],
                 reason: "Requirements represented",
             }),
         ).accepted,
@@ -210,9 +210,9 @@ test("refused user-text release leaves summary evidence and structured originals
     assert.equal(entry.status, "summarized");
     assert.equal(entry.currentSeq, null);
     assert.deepEqual(f.engine.state(f.session).lastSummary.excludedIds, []);
-    const expanded = value(await f.invoke("context_expand", { id: Number(id), limit: 16000 }));
+    const expanded = value(await f.invoke("context_expand", { id, limit: 16000 }));
     assert.deepEqual(JSON.parse(expanded.text), content);
-    const restored = sessionRuntime.Session.create(f.session.id, f.session.snapshotEvents());
+    const restored = await f.restoreSession(f.session.id, f.session.snapshotEvents());
     assert.deepEqual(
         f.engine.state(restored).entries.find((entry) => entry.id === id),
         entry,
@@ -242,7 +242,7 @@ test("refused assistant-text release preserves explanations while reasoning poli
     assert.equal(
         value(
             await f.invoke("context_release", {
-                ids: [Number(id)],
+                ids: [id],
                 reason: "Explanation consumed",
             }),
         ).accepted,
@@ -278,7 +278,7 @@ test("refused assistant-text release preserves explanations while reasoning poli
         0,
     );
     assert.deepEqual(f.engine.state(f.session).lastSummary.excludedIds, []);
-    const expanded = value(await f.invoke("context_expand", { id: Number(id), limit: 16000 }));
+    const expanded = value(await f.invoke("context_expand", { id, limit: 16000 }));
     assert.deepEqual(JSON.parse(expanded.text), content);
 });
 
@@ -301,7 +301,7 @@ test("releasing a signed assistant's result retains conversation evidence and ex
     assert.equal(
         value(
             await f.invoke("context_release", {
-                ids: ids.map(Number),
+                ids,
                 reason: "Consumed mixed batch",
             }),
         ).accepted,
@@ -310,7 +310,7 @@ test("releasing a signed assistant's result retains conversation evidence and ex
     assert.equal(
         value(
             await f.invoke("context_release", {
-                ids: [Number(tool.id)],
+                ids: [tool.id],
                 reason: "Result consumed",
             }),
         ).accepted,
@@ -350,7 +350,7 @@ test("ordinary summarization needs no assistant rewrite capabilities in the orig
     assert.equal(
         value(
             await f.invoke("context_release", {
-                ids: [Number(id)],
+                ids: [id],
                 reason: "Consumed explanation",
             }),
         ).accepted,

@@ -224,14 +224,19 @@ test(
                 ),
             ),
         );
-        assert.ok(input.some((message) => message.source.kind === SESSION_SUMMARY_SOURCE));
+        // v2 cleanup prunes settled cancelled summary notices from the active model surface
+        // while keeping the durable cancellation record in the session log.
+        assert.equal(
+            input.some((message) => message.source.kind === SESSION_SUMMARY_SOURCE),
+            false,
+        );
         assert.equal(
             events(resumed).some(
                 (event) =>
                     event.type === "developer/message" &&
                     event.data.message.source.kind === "fold-context-summary-cleanup",
             ),
-            false,
+            true,
         );
     },
 );

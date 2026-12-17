@@ -1,7 +1,6 @@
 # 放在所选 Agent preset 的 config.plugins 列表内，替换原 compaction 组。
-# profile 的 fold-context-backend 提供通用策略与共享摘要模型。
-# 只填写此预设需要单独设置的字段。省略字段使用后端通用值或插件默认值。
-# 压缩引擎由用户自行接入 preset。
+# 所有模型配置（[通用] 基线、按模型覆盖与提示词库）均在 profile 根层的 fold-context-backend 中统一管理，
+# 预设内的 dsh-fold-context 条目本身不接受配置字段。
 # 这是组片段，不是顶层 profile 补丁，也不是完整 preset 声明。
 # 同一 scope 不要挂载第二个 compaction provider（如 compaction-basic）。
 # tool-result-pruner 可选共存，DSH 提供运行包；不需要时可省略末尾 pruner row。
@@ -16,11 +15,6 @@
   config:
     - id: fold-context
       name: dsh-fold-context
-      # 只在此预设需要覆盖时添加 config.policy，例如：
-      # config:
-      #   policy:
-      #     compaction:
-      #       targetTokens: 170000
     - id: command-compact
       name: "@deepseek-ai/dsh-command-compact"
     - id: tool-result-pruner

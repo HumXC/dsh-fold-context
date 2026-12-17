@@ -1,7 +1,7 @@
 import { PtcToolRegistry } from "@deepseek-ai/dsh-tool-registry-ptc";
 
 /** Supply the real PTC executor with a deterministic, in-process program runtime. */
-export function installPtcStub(ctx, program, cwd) {
+export function installPtcStub(ctx, program, cwd, options = {}) {
     ctx.provide("workingDirectory", {
         ensure: async (_agent, signal) => {
             signal.throwIfAborted();
@@ -15,11 +15,31 @@ export function installPtcStub(ctx, program, cwd) {
         release: async () => {},
         resolve: (request) => ({ ...request, timeoutMs: null }),
         run: async (spec) => {
-            const tools = spec.bindings.find((binding) => binding.global === "tools").functions;
-            return { logs: [], ...(await program(tools, spec)) };
+            const rawTools = spec.bindings.find((binding) => binding.global === "tools").functions;
+            const tools = Object.fromEntries(
+                Object.entries(rawTools).map(([name, fn]) => [
+                    name,
+                    async (...args) => {
+                        const out = await fn(...args);
+                        return out &&
+                            typeof out === "object" &&
+                            out.constructor?.name === "PtcInspectableValue" &&
+                            "value" in out
+                            ? out.value
+                            : out;
+                    },
+                ]),
+            );
+            const res = await program(tools, spec);
+            const output =
+                res?.output ??
+                (Array.isArray(res?.logs)
+                    ? res.logs.map((line) => ({ type: "text", text: `${line}\n` }))
+                    : []);
+            return { output, ...res };
         },
     });
     const registry = new PtcToolRegistry(ctx, { name: "run_code" });
-    registry.mountRoot();
+    if (options.mountRoot !== false) registry.mountRoot();
     return registry;
 }

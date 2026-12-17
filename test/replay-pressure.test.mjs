@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createAssistantMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
-import { Session, SessionLogOffset } from "@deepseek-ai/dsh-session";
 import { fixture } from "./fixture.mjs";
 import {
     createPressureProjection,
@@ -19,29 +18,32 @@ test("shared projections replay and accept new events after the registering engi
     const f = await fixture();
     t.after(f.close);
     const evidence = f.appendUser("Preserve this evidence across plugin instance replacement.");
-    const projections = f.ctx.sessionProjections;
+    let ledgerHandle;
+    let controlsHandle;
+    let pressureHandle;
     const remaining = f.ctx.plugin({
         name: "remaining-projection-consumer",
         inject: ["sessionProjections"],
         async apply(ctx) {
-            await ctx.sessionProjections.register(ledgerProjection);
-            await ctx.sessionProjections.register(releaseControlProjection);
-            await ctx.sessionProjections.register(
+            ledgerHandle = await ctx.sessionProjections.register(ledgerProjection);
+            controlsHandle = await ctx.sessionProjections.register(releaseControlProjection);
+            pressureHandle = await ctx.sessionProjections.register(
                 createPressureProjection((message) => f.meter.estimateMessage(message)),
             );
         },
     });
     await remaining.await();
-    const replay = () =>
-        projections.restore({}, f.session.snapshotEvents(), 0, f.session.header, 0).checkpoint;
-    const before = replay();
-    assert.ok(
-        before.contextCompressionPressure.val.nodes.some((node) => node.seq === evidence.seq),
-    );
+    const readStates = () => ({
+        contextCompression: ledgerHandle.stateOf(f.session),
+        contextReleaseControls: controlsHandle.stateOf(f.session),
+        contextCompressionPressure: pressureHandle.stateOf(f.session),
+    });
+    const before = readStates();
+    assert.ok(before.contextCompressionPressure.nodes.some((node) => node.seq === evidence.seq));
 
     await f.pluginFiber.dispose();
 
-    const after = replay();
+    const after = readStates();
     for (const key of [
         "contextCompression",
         "contextReleaseControls",
@@ -56,7 +58,7 @@ test("shared projections replay and accept new events after the registering engi
     const followup = f.appendUser("Continue processing after the original engine has unloaded.");
     const live = stateOf(f);
     assert.ok(live.nodes.some((node) => node.seq === followup.seq));
-    assert.deepEqual(replay().contextCompressionPressure.val, live);
+    assert.deepEqual(pressureHandle.stateOf(f.session), live);
 });
 function snapshot(f, kind, source, text = "Current configuration. ".repeat(80)) {
     return f.session.append(
@@ -477,21 +479,13 @@ test("verified budget miss preserves the fresh user task before trailing managem
     assert.ok(f.originals.every((e) => !f.session.surface.nodes.includes(e.seq)));
 });
 
-test("pressure state survives cached hydration and fork with an unverified compaction", async (t) => {
+test("pressure state survives cold replay and fork with an unverified compaction", async (t) => {
     const f = await replayWorld(t);
     await f.engine.compactIfNeeded(f.agent, "pressure", signal());
     const expected = f.engine.pressureStatus(f.session);
-    const checkpoint = JSON.parse(JSON.stringify(f.ctx.sessionProjections.checkpoint(f.session)));
     const seed = JSON.parse(JSON.stringify(f.session.snapshotEvents()));
-    const cold = Session.create(f.session.id, seed, f.session.header);
-    const floor = f.ctx.sessionProjections.restoreFloor(checkpoint) ?? SessionLogOffset(0);
-    f.ctx.sessionProjections.hydrate(
-        cold,
-        checkpoint,
-        seed.filter((e) => e.seq >= floor),
-        floor,
-    );
-    const fork = f.sessions.fork(f.session);
+    const cold = await f.restoreSession(f.session.id, seed, f.session.header);
+    const fork = await f.forkSession(f.session);
     for (const session of [cold, fork]) {
         assert.deepEqual(f.engine.pressureStatus(session), expected);
         assert.deepEqual(f.engine.pressureState(session).snapshots, stateOf(f).snapshots);

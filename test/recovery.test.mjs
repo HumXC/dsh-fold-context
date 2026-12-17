@@ -19,14 +19,14 @@ test("released Unicode originals expand exactly through bounded pages without un
     const original = "A🧠é\n".repeat(5000);
     const event = f.toolRound("read", original);
     const id = f.idFor(event);
-    await f.invoke("context_release", { ids: [Number(id)], reason: "Consumed" });
+    await f.invoke("context_release", { ids: [id], reason: "Consumed" });
     await commitForcedReleases(f);
     assert.equal(f.engine.state(f.session).entries[0].status, "released");
     const surface = [...f.session.surface.nodes];
     let offset = 0;
     let recovered = "";
     do {
-        const page = await invoke(f, "context_expand", { id: Number(id), offset, limit: 1703 });
+        const page = await invoke(f, "context_expand", { id, offset, limit: 1703 });
         assert.equal(page.status, "found");
         assert.equal(page.format, "text");
         assert.equal(page.sourceSeq, event.seq);
@@ -66,7 +66,7 @@ test("forgotten IDs can be found in summarized originals and expanded after repl
         [id],
     );
     assert.equal(hits.hits[0].releaseStatus, "summarized");
-    const restored = f.sessions.create("restored-recovery", {
+    const restored = await f.createSession("restored-recovery", {
         seed: f.session.snapshotEvents(),
         inheritedEventCount: f.session.seq,
         meta: { isSeeded: true, parentSession: f.session.id },
@@ -75,7 +75,7 @@ test("forgotten IDs can be found in summarized originals and expanded after repl
     const expanded = data(
         await f.execute({
             name: "context_expand",
-            arguments: { id: Number(id), limit: 40 },
+            arguments: { id, limit: 40 },
             callId: "restored-expansion",
             agent: { ...f.agent, id: restored.id, session: restored },
             signal: signal(),
@@ -149,23 +149,24 @@ test("literal search, missing IDs and argument bounds remain explicit", async (t
     assert.equal(hit.hits.length, 1);
     assert.equal(hit.hits[0].id, f.idFor(event));
     assert.equal((await invoke(f, "context_search", { query: "[aZZ]" })).hits.length, 0);
-    const unknown = await invoke(f, "context_expand", { id: 999999 });
+    const unknown = await invoke(f, "context_expand", { id: "t999999" });
     assert.equal(unknown.status, "unknown");
     const beyond = await invoke(f, "context_expand", {
-        id: Number(f.idFor(event)),
+        id: f.idFor(event),
         offset: 100000,
     });
     assert.equal(beyond.status, "offset_out_of_range");
     assert.equal(beyond.text, "");
     for (const [name, args] of [
         ["context_expand", { id: "c1" }],
-        ["context_expand", { id: f.idFor(event) }],
+        ["context_expand", { id: "1" }],
         ["context_expand", { id: "§T1§" }],
+        ["context_expand", { id: "t0" }],
         ["context_expand", { id: 0 }],
         ["context_expand", { id: -1 }],
         ["context_expand", { id: 1.5 }],
-        ["context_expand", { id: Number.MAX_SAFE_INTEGER + 1 }],
-        ["context_expand", { id: Number(f.idFor(event)), limit: 16001 }],
+        ["context_expand", { id: `t${Number.MAX_SAFE_INTEGER + 1}` }],
+        ["context_expand", { id: f.idFor(event), limit: 16001 }],
         ["context_search", { query: "", limit: 1 }],
         ["context_search", { query: "Regex", limit: 21 }],
         ["context_search", { query: "Regex", cursor: "bad" }],
@@ -214,9 +215,9 @@ test("user and assistant originals retain structured content without normalizati
     );
     f.session.append("step/end", { turn: 1, step: 1 });
     f.advanceSteps(1);
-    const userResult = await invoke(f, "context_expand", { id: Number(f.idFor(user)) });
+    const userResult = await invoke(f, "context_expand", { id: f.idFor(user) });
     assert.equal(userResult.text, "user original\n  whitespace");
-    const assistantResult = await invoke(f, "context_expand", { id: Number(f.idFor(assistant)) });
+    const assistantResult = await invoke(f, "context_expand", { id: f.idFor(assistant) });
     assert.equal(assistantResult.format, "content-json");
     assert.deepEqual(JSON.parse(assistantResult.text), content);
     assert.equal(assistantResult.complete, true);
@@ -246,7 +247,7 @@ test("overlapping session ordinals cannot expose another session's originals or 
     });
     assert.equal(foreign.isError, true);
     assert.equal(
-        (await invoke(right, "context_expand", { id: Number(left.idFor(leftEvent)) })).text,
+        (await invoke(right, "context_expand", { id: left.idFor(leftEvent) })).text,
         "right-private needle",
     );
     assert.ok(left.query.reads.every((id) => id === left.session.id));

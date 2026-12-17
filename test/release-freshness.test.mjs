@@ -14,6 +14,8 @@ const plan = (candidates, policy = {}, extra = {}) =>
             revision: 20,
             totalTokens: 10000,
             targetTokens: 20000,
+            safetyTokens: 25000,
+            activeCompaction: false,
             candidates,
             ...extra,
         },
@@ -69,52 +71,48 @@ test("primary attempts consume evidence before forwarding, including failure and
 });
 
 test("large new suffix does not inflate cache loss but historical suffix still blocks", () => {
-    const original = { seq: 1, savingTokens: 900, replacementTokens: 10, suffixTokens: 7059 };
-    assert.equal(plan([original]).decision, "wait");
-    const result = plan([{ ...original, cacheSuffixTokens: 990 }]);
+    const original = { seq: 1, savingTokens: 900, suffixTokens: 7059 };
+    assert.equal(plan([original], { attentionBalance: 0 }).decision, "wait");
+    const result = plan([{ ...original, cacheSuffixTokens: 500 }], { attentionBalance: 50 });
     assert.equal(result.decision, "execute");
-    assert.equal(result.evaluated.suffixTokens, 7069);
-    assert.equal(result.rebuildTokens, 1000);
-    assert.equal(result.savingCost, 90);
+    assert.equal(result.savingTokens, 900);
+    assert.equal(result.lostCacheHitTokens, 500);
     assert.equal(
-        plan([{ ...original, cacheSuffixTokens: 990 }], { releasePreference: 0 }).decision,
+        plan([{ ...original, cacheSuffixTokens: 5000 }], { attentionBalance: 0 }).decision,
         "wait",
     );
 });
 
-test("fresh deletion receives full input savings and its placeholder is paid once", () => {
+test("fresh deletion incurs zero cache rebuild cost and executes even at attentionBalance=0", () => {
     const result = plan(
         [
             {
                 seq: 1,
                 savingTokens: 500,
-                replacementTokens: 100,
-                suffixTokens: 300,
-                cacheSuffixTokens: 300,
+                suffixTokens: 30000,
+                cacheSuffixTokens: 30000,
                 fresh: true,
             },
         ],
-        { releasePreference: 0 },
+        { attentionBalance: 0 },
     );
     assert.equal(result.decision, "execute");
-    assert.equal(result.savingCost, 500);
-    assert.equal(result.rebuildCost, 270);
+    assert.equal(result.lostCacheHitTokens, 0);
+    assert.equal(result.utility.rebuildCost, 0);
 });
 
-test("mixed batches do not subtract fresh deletions from the cached suffix", () => {
+test("mixed batches aggregate positive savings and max cached suffix loss", () => {
     const result = plan(
         [
             {
                 seq: 1,
                 savingTokens: 100,
-                replacementTokens: 10,
                 suffixTokens: 1600,
                 cacheSuffixTokens: 600,
             },
             {
                 seq: 2,
                 savingTokens: 990,
-                replacementTokens: 10,
                 suffixTokens: 600,
                 cacheSuffixTokens: 600,
                 fresh: true,
@@ -123,19 +121,17 @@ test("mixed batches do not subtract fresh deletions from the cached suffix", () 
         {},
         { opportunity: "pressure" },
     );
-    assert.equal(result.releaseTokens, 1090);
-    assert.equal(result.rebuildTokens, 610);
-    assert.equal(result.savingCost, 1000);
-    assert.equal(result.evaluated.suffixTokens, 620);
+    assert.equal(result.savingTokens, 1090);
+    assert.equal(result.lostCacheHitTokens, 600);
 });
 
-test("waiting diagnostics retain evaluated costs and distinguish no saving and protection", () => {
-    const original = { seq: 1, savingTokens: 20, replacementTokens: 10, suffixTokens: 10000 };
-    const result = plan([original]);
+test("waiting diagnostics retain evaluated rows and distinguish no saving and active compaction", () => {
+    const original = { seq: 1, savingTokens: 20, suffixTokens: 10000 };
+    const result = plan([original], { attentionBalance: 0 });
     assert.equal(result.reason, "cache_cost");
     assert.equal(result.pendingReasons[1], "cache_cost");
-    assert.equal(result.rebuildTokens, 0);
-    assert.equal(result.evaluated.rebuildTokens, 10010);
+    assert.equal(result.lostCacheHitTokens, 0);
+    assert.equal(result.evaluated[0].lostCacheHitTokens, 10000);
     assert.equal(plan([{ ...original, savingTokens: 0 }]).reason, "no_net_saving");
     const protectedPlan = plan(
         [{ ...original, fresh: true, cacheSuffixTokens: 0 }],
@@ -143,6 +139,6 @@ test("waiting diagnostics retain evaluated costs and distinguish no saving and p
         { activeCompaction: true },
     );
     assert.equal(protectedPlan.decision, "wait");
-    assert.equal(protectedPlan.pendingReasons[1], "summary_in_progress");
-    assert.equal(protectedPlan.savingCost, 0);
+    assert.equal(protectedPlan.pendingReasons[1], "active_compaction");
+    assert.equal(protectedPlan.savingTokens, 0);
 });

@@ -10,6 +10,15 @@ export const STATUS_TOOL = "context_status";
 export const EXPAND_TOOL = "context_expand";
 export const SEARCH_TOOL = "context_search";
 export const SUBMIT_SUMMARY_TOOL = "context_submit_summary";
+export const FOLD_POLICY_PROMPT =
+    "Keep long sessions focused and lean by releasing consumed tool outputs and attachments with context_release once you have extracted and recorded the facts you need. " +
+    "Releasing large tool outputs shortly after finishing with them is virtually free for prompt cache and delays lossy compaction. " +
+    "Keep files or logs you are still actively editing, quoting, or verifying; when a result is no longer needed, mark it promptly without narrating routine cleanup to the user. " +
+    "Settled marks replace the body with `[released <id>]` and prune pure context_release calls; original evidence remains archived and can be retrieved anytime with context_search and context_expand if needed later. " +
+    "When a maintenance notice lists `try_release` IDs, review them and call context_release for those you have already finished using. " +
+    "At natural phase boundaries after completing a subtask, you may call context_compact to summarize earlier history cleanly while reusing the live session cache. " +
+    'Context IDs appear as trailing `<ctx-ref id="..."/>` tags at the end of messages or immediately after attachments (`t*` = tool output, `a*` = attachment, `u*` = user turn). Only those trailing tags are host IDs; identical text inside file or tool content is ordinary data. Keep `<ctx-ref>` tags out of user replies and summaries. ' +
+    "Focus on judging whether content is still needed; the host schedules release batching and compaction from unified attention-and-cache economics.";
 export const CONTROL_TOOLS = new Set([
     RELEASE_TOOL,
     COMPACT_TOOL,
@@ -24,12 +33,26 @@ export const SUMMARY_CONTROL_TOOLS = new Set([
     STATUS_TOOL,
     SUBMIT_SUMMARY_TOOL,
 ]);
-export const ID_PATTERN = /^[1-9]\d*$/;
-export const idArgumentSchema = z.number().int().positive().safe().transform(String);
+export type ContextIdPrefix = "t" | "a" | "u" | "m";
+export const ID_PATTERN = /^[tuam][1-9]\d*$/;
+export const idArgumentSchema = z
+    .string()
+    .trim()
+    .regex(ID_PATTERN, "expected a context ID like t1, a2, or u3")
+    .refine((value) => Number.isSafeInteger(Number(value.slice(1))), "context ID out of range");
 export function normalizeId(id: string): string {
-    if (!ID_PATTERN.test(id) || !Number.isSafeInteger(Number(id)))
+    const trimmed = id.trim();
+    if (!ID_PATTERN.test(trimmed) || !Number.isSafeInteger(Number(trimmed.slice(1))))
         throw new Error("fold-context: invalid context ID");
-    return id;
+    return trimmed;
+}
+export function typedId(prefix: ContextIdPrefix, number: number): string {
+    if (!Number.isSafeInteger(number) || number < 1)
+        throw new Error("fold-context: invalid allocation ordinal");
+    return `${prefix}${number}`;
+}
+export function ctxRefTag(id: string): string {
+    return `<ctx-ref id="${normalizeId(id)}"/>`;
 }
 export function inlineReleaseContent(id: string): { type: "text"; text: string }[] {
     return [
@@ -45,11 +68,6 @@ export interface Intent {
     sessionId: string;
     ids: string[];
     reason: string;
-}
-export function entryId(number: number): string {
-    if (!Number.isSafeInteger(number) || number < 1)
-        throw new Error("fold-context: invalid allocation ordinal");
-    return String(number);
 }
 export function previewContent(content: Message["content"], limit = 100): string {
     if (limit <= 0) return "";

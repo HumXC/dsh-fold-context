@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Session } from "@deepseek-ai/dsh-session";
 import { fixture } from "./fixture.mjs";
 
 const signal = () => new AbortController().signal;
@@ -45,7 +44,6 @@ for (const auto of [false, true]) {
         const f = await fixture({
             pruner: {},
             compaction: { auto },
-            compaction: { auto: false },
         });
         t.after(f.close);
         const original = originalText();
@@ -53,7 +51,7 @@ for (const auto of [false, true]) {
         const id = f.idFor(event);
         const originalEvents = f.session.snapshotEvents();
         const receipt = await f.invoke("context_release", {
-            ids: [Number(id)],
+            ids: [id],
             reason: "Consumed",
         });
         assert.equal(decode(receipt).accepted, true);
@@ -100,10 +98,14 @@ for (const auto of [false, true]) {
         const slot = f.engine.state(f.session).numbering.slots.find((item) => item.id === id);
         assert.equal(slot.sourceSeq, event.seq);
         assert.equal(slot.currentSeq, replacement.seq);
-        const replay = Session.create(f.session.id, f.session.snapshotEvents(), f.session.header);
+        const replay = await f.restoreSession(
+            f.session.id,
+            f.session.snapshotEvents(),
+            f.session.header,
+        );
         assert.deepEqual(f.engine.state(replay), f.engine.state(f.session));
         const surface = [...f.session.surface.nodes];
-        assert.equal(await recover(f, Number(id)), original);
+        assert.equal(await recover(f, id), original);
         assert.equal(
             f.engine.state(f.session).entries.find((item) => item.id === id).status,
             "released",
@@ -135,5 +137,5 @@ test("an official-pruned tool pair without release is summarized normally and re
     assert.ok(state.lastSummary.ids.includes(id));
     assert.equal(state.lastSummary.excludedIds.includes(id), false);
     assert.equal(JSON.stringify(f.calls[0].messages).includes("tool result middle pruned"), true);
-    assert.equal(await recover(f, Number(id)), original);
+    assert.equal(await recover(f, id), original);
 });
