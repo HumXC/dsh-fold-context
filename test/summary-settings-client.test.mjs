@@ -214,7 +214,47 @@ function visibleText(node) {
 function fixture(initial = {}, { writable = true, language = "en" } = {}) {
     let entry = descriptor(initial);
     let currentCatalog = copy(catalog);
+    let currentPresets = {
+        available: true,
+        presets: [
+            {
+                id: "standard",
+                name: "Standard",
+                description: "Default coding preset",
+                isDefault: true,
+                enabled: true,
+                state: "fold",
+                engineName: "dsh-fold-context",
+                editable: true,
+                readOnlyReason: null,
+                revision: "rev-std-1",
+            },
+            {
+                id: "chat",
+                name: "Chat",
+                isDefault: false,
+                enabled: false,
+                state: "basic",
+                engineName: "@deepseek-ai/dsh-compaction-basic",
+                editable: true,
+                readOnlyReason: null,
+                revision: "rev-chat-1",
+            },
+            {
+                id: "locked",
+                name: "Locked",
+                isDefault: false,
+                enabled: false,
+                state: "other",
+                engineName: "custom-compaction",
+                editable: false,
+                readOnlyReason: "other_engine",
+                revision: "rev-locked-1",
+            },
+        ],
+    };
     const calls = [];
+    const presetCalls = [];
     const remote = {
         settings: {
             describe: async () => ok({ writable, namespaces: [entry] }),
@@ -233,6 +273,22 @@ function fixture(initial = {}, { writable = true, language = "en" } = {}) {
         models: {
             catalog: async () => ok(currentCatalog),
         },
+        foldContextSettings: {
+            presetSwitches: async () => ok(currentPresets),
+            setPresetEnabled: async (presetId, enabled, revision) => {
+                presetCalls.push({ presetId, enabled, revision });
+                const target = currentPresets.presets.find((p) => p.id === presetId);
+                if (!target || target.revision !== revision)
+                    return fail("Preset configuration changed", "CONFLICT");
+                target.enabled = enabled;
+                target.state = enabled ? "fold" : "basic";
+                target.engineName = enabled
+                    ? "dsh-fold-context"
+                    : "@deepseek-ai/dsh-compaction-basic";
+                target.revision = `${revision}-next`;
+                return ok(currentPresets);
+            },
+        },
     };
     const client = load(remote, { language });
     const controller = new client.plugin.SummarySettingsController(remote);
@@ -240,6 +296,7 @@ function fixture(initial = {}, { writable = true, language = "en" } = {}) {
         client,
         controller,
         calls,
+        presetCalls,
         remote,
         getEntry: () => entry,
         setEntry: (next) => {
@@ -247,6 +304,9 @@ function fixture(initial = {}, { writable = true, language = "en" } = {}) {
         },
         setCatalog: (next) => {
             currentCatalog = next;
+        },
+        setPresets: (next) => {
+            currentPresets = next;
         },
     };
 }
@@ -422,6 +482,7 @@ test("localized zh/en rendering, read-only guard, conflict retention and mount/u
         assert.match(text, locale === "zh" ? /通用/ : /General/);
         assert.match(text, locale === "zh" ? /模型配置/ : /Model profiles/);
         assert.match(text, locale === "zh" ? /提示词库/ : /Prompts/);
+        assert.match(text, locale === "zh" ? /预设启用/ : /Agent presets/);
     }
 
     // Remote conflict preserves draft
@@ -445,4 +506,174 @@ test("localized zh/en rendering, read-only guard, conflict retention and mount/u
     assert.equal(f.client.remoteListeners.size, 0);
     assert.equal(f.client.localListeners.size, 0);
     f.client.dispose();
+});
+
+test("Agent presets tab loads switches, toggles editable presets, guards read-only items and preserves model drafts", async () => {
+    const f = fixture();
+    await f.controller.start();
+    // Create an unsaved model draft first to verify switching to presets preserves it
+    f.controller.changeField("cacheReadRatio", "0.2");
+    assert.equal(f.controller.getSnapshot().dirty, true);
+
+    assert.equal(f.controller.navigate("presets"), true);
+    await settle();
+    assert.equal(f.controller.getSnapshot().presetsStatus, "ready");
+    assert.equal(f.controller.getSnapshot().presetItems.length, 3);
+    assert.equal(f.controller.getSnapshot().dirty, true);
+
+    for (const locale of ["en", "zh"]) {
+        f.client.setLanguage(locale);
+        const text = visibleText(f.client.render(f.controller));
+        assert.match(text, /Standard/);
+        assert.match(text, /Chat/);
+        assert.match(text, /custom-compaction/);
+        assert.match(text, locale === "zh" ? /未保存的修改/ : /Unsaved changes/);
+    }
+
+    // Read-only preset ignores toggle
+    assert.equal(await f.controller.togglePreset("locked", true), false);
+    assert.equal(f.presetCalls.length, 0);
+
+    // Enable Fold for Chat preset
+    assert.equal(await f.controller.togglePreset("chat", true), true);
+    assert.deepEqual(f.presetCalls[0], { presetId: "chat", enabled: true, revision: "rev-chat-1" });
+    assert.equal(f.controller.getSnapshot().presetItems.find((p) => p.id === "chat").enabled, true);
+    assert.equal(f.controller.getSnapshot().presetSavedNotice.enabled, true);
+    assert.equal(f.controller.getSnapshot().presetSavedNotice.name, "Chat");
+
+    // Disable Fold for Standard preset
+    assert.equal(await f.controller.togglePreset("standard", false), true);
+    assert.equal(
+        f.controller.getSnapshot().presetItems.find((p) => p.id === "standard").enabled,
+        false,
+    );
+
+    // Conflict error is surfaced cleanly without dropping the list
+    f.remote.foldContextSettings.setPresetEnabled = async () =>
+        fail("Changed externally", "CONFLICT");
+    assert.equal(await f.controller.togglePreset("chat", false), false);
+    assert.match(f.controller.getSnapshot().presetActionError.message, /Changed externally/);
+    assert.equal(f.controller.getSnapshot().presetBusyId, null);
+
+    // Returning to models still retains the unsaved model draft
+    f.controller.navigate("models");
+    assert.equal(f.controller.getSnapshot().defaultsDraft.cacheReadRatio, "0.2");
+    assert.equal(f.controller.getSnapshot().dirty, true);
+});
+
+async function presetFixture() {
+    const f = fixture();
+    await f.controller.start();
+    f.controller.navigate("presets");
+    await settle();
+    return f;
+}
+
+test("preset refresh blocks stale writes across page changes", async () => {
+    const f = await presetFixture();
+    const { controller, remote, client } = f;
+    assert.equal(await controller.togglePreset("chat", true), true);
+    assert.equal(controller.getSnapshot().presetSavedNotice.enabled, true);
+
+    const refresh = Promise.withResolvers();
+    remote.foldContextSettings.presetSwitches = () => refresh.promise;
+    const loading = controller.loadPresetSwitches();
+    controller.navigate("models");
+    controller.navigate("presets");
+    const chatSwitch = nodes(client.render(controller)).find((n) => n.props.id === "s-preset-chat");
+    assert.equal(chatSwitch.props.disabled, true);
+    assert.equal(await controller.togglePreset("chat", false), false);
+    assert.equal(f.presetCalls.length, 1);
+    refresh.resolve(ok({ available: true, presets: [] }));
+    await loading;
+    assert.equal(controller.getSnapshot().presetsStatus, "ready");
+    assert.equal(controller.getSnapshot().presetItems.length, 0);
+});
+
+test("failed preset writes reload the current revision and the next refresh clears the error", async () => {
+    const f = await presetFixture();
+    const { controller } = f;
+    const chat = controller.getSnapshot().presetItems.find((row) => row.id === "chat");
+    f.setPresets({ available: true, presets: [{ ...chat, revision: "rev-chat-2" }] });
+
+    assert.equal(await controller.togglePreset("chat", true), false);
+    const recovered = controller.getSnapshot();
+    assert.match(recovered.presetActionError.message, /changed/);
+    assert.equal(recovered.presetBusyId, null);
+    assert.equal(recovered.presetsStatus, "ready");
+    assert.equal(recovered.presetItems[0].revision, "rev-chat-2");
+    await controller.loadPresetSwitches();
+    assert.equal(controller.getSnapshot().presetActionError, null);
+    assert.equal(await controller.togglePreset("chat", true), true);
+    assert.equal(f.presetCalls[1].revision, "rev-chat-2");
+
+    f.setPresets({ available: true, presets: [{ ...chat, revision: "rev-chat-3" }] });
+    await controller.loadPresetSwitches();
+    assert.equal(controller.getSnapshot().presetItems[0].enabled, false);
+    assert.equal(controller.getSnapshot().presetSavedNotice, null);
+});
+
+test("a failed conflict refresh leaves manual reload available but prevents stale writes", async () => {
+    const { controller, remote, client } = await presetFixture();
+    const api = remote.foldContextSettings;
+    const read = api.presetSwitches;
+    let writes = 0;
+    api.setPresetEnabled = async () => {
+        writes++;
+        return fail("changed", "CONFLICT");
+    };
+    api.presetSwitches = async () => fail("disconnected", "UNAVAILABLE");
+    assert.equal(await controller.togglePreset("chat", true), false);
+    assert.equal(controller.getSnapshot().presetsStatus, "error");
+    assert.match(controller.getSnapshot().presetsError.message, /disconnected/);
+    assert.match(controller.getSnapshot().presetActionError.message, /changed/);
+    assert.equal(await controller.togglePreset("chat", true), false);
+    assert.equal(writes, 1);
+    const refresh = nodes(client.render(controller)).find(
+        (n) => n.type === "button" && n.props.className === "fc-settings-primary",
+    );
+    assert.equal(refresh.props.disabled, false);
+    api.presetSwitches = read;
+    await refresh.props.onClick();
+    assert.equal(controller.getSnapshot().presetsStatus, "ready");
+    assert.equal(controller.getSnapshot().presetsError, null);
+    assert.equal(controller.getSnapshot().presetActionError, null);
+});
+
+test("a queued preset refresh runs once after a write and supersedes the save notice", async () => {
+    const { controller, remote } = await presetFixture();
+    const api = remote.foldContextSettings;
+    const current = await api.presetSwitches();
+    const write = Promise.withResolvers();
+    api.setPresetEnabled = () => write.promise;
+    let reads = 0;
+    api.presetSwitches = async () => {
+        reads++;
+        return current;
+    };
+    const saving = controller.togglePreset("chat", true);
+    await controller.loadPresetSwitches();
+    await controller.loadPresetSwitches();
+    assert.equal(reads, 0);
+    const chat = current.value.presets.find((row) => row.id === "chat");
+    write.resolve(ok({ available: true, presets: [{ ...chat, enabled: true, state: "fold" }] }));
+    assert.equal(await saving, true);
+    assert.equal(reads, 1);
+    const updated = controller.getSnapshot().presetItems.find((row) => row.id === "chat");
+    assert.equal(updated.enabled, false);
+    assert.equal(controller.getSnapshot().presetSavedNotice, null);
+});
+
+test("remounting during a preset write reloads the list and ignores the stale result", async () => {
+    const { controller, remote } = await presetFixture();
+    const write = Promise.withResolvers();
+    remote.foldContextSettings.setPresetEnabled = () => write.promise;
+    const saving = controller.togglePreset("chat", true);
+    controller.stop();
+    await controller.start();
+    write.resolve(ok({ available: true, presets: [] }));
+    assert.equal(await saving, false);
+    assert.equal(controller.getSnapshot().presetBusyId, null);
+    assert.equal(controller.getSnapshot().presetsStatus, "ready");
+    assert.equal(controller.getSnapshot().presetItems.length, 3);
 });

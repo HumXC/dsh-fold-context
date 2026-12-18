@@ -129,8 +129,9 @@ class SummarySettingsController {
         this.remote = remote;
         this.listeners = new Set();
         this.active = false;
-        this.generations = { settings: 0, catalog: 0, save: 0 };
+        this.generations = { settings: 0, catalog: 0, save: 0, presets: 0 };
         this.settingsRefreshPending = false;
+        this.presetsRefreshPending = false;
         this.keySequence = 0;
         this.state = {
             page: "models",
@@ -138,6 +139,13 @@ class SummarySettingsController {
             activePrompt: DEFAULT_SUMMARY_PROMPT_ID,
             settingsStatus: "loading",
             catalogStatus: "loading",
+            presetsStatus: "idle",
+            presetsAvailable: false,
+            presetItems: [],
+            presetsError: null,
+            presetBusyId: null,
+            presetActionError: null,
+            presetSavedNotice: null,
             namespace: null,
             revision: null,
             writable: false,
@@ -177,30 +185,48 @@ class SummarySettingsController {
     isCurrent(key, generation) {
         return this.active && generation === this.generations[key];
     }
-    async start() {
+    start() {
         this.active = true;
-        await Promise.all([this.loadSettings(), this.loadCatalog()]);
+        return this.reconnect();
     }
     stop() {
         this.active = false;
-        this.bump("settings", "catalog", "save");
+        this.bump("settings", "catalog", "save", "presets");
     }
     async reconnect() {
         if (!this.active) return;
-        this.bump("settings", "catalog", "save");
+        this.bump("settings", "catalog", "save", "presets");
         this.publish({
             saving: false,
             saved: false,
+            presetBusyId: null,
+            presetActionError: null,
+            presetSavedNotice: null,
             conflicted: this.state.dirty,
             groups: [],
             failures: [],
             saveError: null,
         });
-        await Promise.all([this.loadSettings(), this.loadCatalog()]);
+        await Promise.all([
+            this.loadSettings(),
+            this.loadCatalog(),
+            this.state.page === "presets" || this.state.presetsStatus !== "idle"
+                ? this.loadPresetSwitches()
+                : undefined,
+        ]);
     }
     navigate(page) {
-        if (!["models", "prompts"].includes(page) || this.state.saving) return false;
-        this.publish({ page, saved: false, saveError: null });
+        if (!["models", "prompts", "presets"].includes(page) || this.state.saving) return false;
+        this.publish({
+            page,
+            saved: false,
+            saveError: null,
+            presetActionError: null,
+            presetSavedNotice: null,
+        });
+        if (page === "presets" && this.state.presetsStatus === "idle") {
+            void this.loadPresetSwitches();
+        }
         return true;
     }
     selectProfile(key) {
@@ -294,6 +320,99 @@ class SummarySettingsController {
         } catch (error) {
             if (this.isCurrent("catalog", generation))
                 this.publish({ catalogStatus: "error", catalogError: error });
+        }
+    }
+    async loadPresetSwitches() {
+        if (!this.active) return;
+        if (this.state.presetBusyId) {
+            this.presetsRefreshPending = true;
+            return;
+        }
+        return this.refreshPresetSnapshot();
+    }
+    async refreshPresetSnapshot(actionError = null) {
+        this.presetsRefreshPending = false;
+        const generation = this.bump("presets");
+        this.publish({
+            presetsStatus: "loading",
+            presetsError: null,
+            presetBusyId: null,
+            presetActionError: actionError,
+            presetSavedNotice: null,
+        });
+        try {
+            if (!this.remote?.foldContextSettings?.presetSwitches) {
+                if (!this.isCurrent("presets", generation)) return;
+                this.publish({
+                    presetsStatus: "ready",
+                    presetsAvailable: false,
+                    presetItems: [],
+                });
+                return;
+            }
+            const parsed = parsePresetSwitches(
+                settingsValue(await this.remote.foldContextSettings.presetSwitches()),
+            );
+            if (!this.isCurrent("presets", generation)) return;
+            this.publish({
+                presetsStatus: "ready",
+                presetsAvailable: parsed.available,
+                presetItems: parsed.presets,
+                presetsError: null,
+            });
+        } catch (error) {
+            if (this.isCurrent("presets", generation))
+                this.publish({ presetsStatus: "error", presetsError: error });
+        }
+    }
+    canTogglePreset(item) {
+        return (
+            this.active &&
+            this.state.presetsStatus === "ready" &&
+            this.state.presetsAvailable &&
+            !this.state.presetBusyId &&
+            !!item?.editable &&
+            !!item.revision &&
+            typeof this.remote?.foldContextSettings?.setPresetEnabled === "function"
+        );
+    }
+    async togglePreset(presetId, enabled) {
+        const item = this.state.presetItems.find((row) => row.id === presetId);
+        if (!this.canTogglePreset(item)) return false;
+        const generation = this.bump("presets");
+        this.publish({
+            presetBusyId: presetId,
+            presetActionError: null,
+            presetSavedNotice: null,
+        });
+        try {
+            const parsed = parsePresetSwitches(
+                settingsValue(
+                    await this.remote.foldContextSettings.setPresetEnabled(
+                        presetId,
+                        enabled,
+                        item.revision,
+                    ),
+                ),
+            );
+            if (!this.isCurrent("presets", generation)) return false;
+            this.publish({
+                presetsStatus: "ready",
+                presetsAvailable: parsed.available,
+                presetItems: parsed.presets,
+                presetBusyId: null,
+                presetActionError: null,
+                presetSavedNotice: { enabled, name: item.name },
+            });
+            return true;
+        } catch (error) {
+            // A rejected RPC may be a revision conflict without a distinct error code.
+            if (this.isCurrent("presets", generation)) await this.refreshPresetSnapshot(error);
+            return false;
+        } finally {
+            if (this.isCurrent("presets", generation) && this.presetsRefreshPending) {
+                await this.loadPresetSwitches();
+            }
         }
     }
     applyDraft(patch) {
@@ -572,6 +691,19 @@ const summarySettingsCss = `
 .fc-settings-ext-row{border:1px solid var(--dsw-alias-border-l1);border-radius:6px;padding:10px;background:var(--dsw-alias-bg-layer-1)}
 .fc-settings-prompt-preview{margin:6px 0 0;padding:8px 10px;border-radius:6px;background:var(--dsw-alias-bg-layer-2);white-space:pre-wrap;word-break:break-word;font:inherit;font-size:12px;color:var(--dsw-alias-label-secondary);max-height:220px;overflow:auto}
 .fc-prompts{display:grid;gap:12px}
+.fc-presets{display:grid;gap:12px}
+.fc-preset-row{display:flex;align-items:center;justify-content:space-between;gap:14px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:12px 14px;background:var(--dsw-alias-bg-layer-1)}
+.fc-preset-info{display:grid;gap:4px;min-width:0;flex:1}
+.fc-preset-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.fc-preset-name{font-weight:600;cursor:pointer}
+.fc-preset-id{font-size:11.5px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);padding:1px 6px;border-radius:4px}
+.fc-badge-active{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary)}
+.fc-preset-switch{display:inline-flex;align-items:center;gap:8px;flex:none;padding:5px 10px;border-radius:999px}
+.fc-preset-switch-track{position:relative;display:inline-block;width:32px;height:18px;border-radius:999px;background:var(--dsw-alias-border-l1);transition:background-color .15s}
+.fc-preset-switch.is-on .fc-preset-switch-track{background:var(--dsw-alias-brand-primary)}
+.fc-preset-switch-thumb{position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--dsw-alias-bg-base,#fff);transition:transform .15s}
+.fc-preset-switch.is-on .fc-preset-switch-thumb{transform:translateX(14px)}
+.fc-preset-switch-text{font-size:12px;min-width:36px;text-align:left}
 .fc-settings-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .fc-settings-row-actions{justify-content:flex-end;margin-top:8px}
 .fc-settings-footer{border-top:1px solid var(--dsw-alias-border-l1);padding-top:10px;margin-top:4px}
@@ -622,13 +754,18 @@ function renderSummarySettings(controller, state, t, id) {
                 { className: "fc-settings-tabs", "aria-label": t("settingsTitle") },
                 navBtn("models", "settingsTabModels"),
                 navBtn("prompts", "settingsTabPrompts"),
+                navBtn("presets", "settingsTabPresets"),
             ),
-            h("p", { className: "fc-settings-note" }, t("settingsApplies")),
-            state.settingsStatus === "loading" ? message("summarySettingsLoading") : null,
-            state.settingsError
+            state.page !== "presets"
+                ? h("p", { className: "fc-settings-note" }, t("settingsApplies"))
+                : null,
+            state.page !== "presets" && state.settingsStatus === "loading"
+                ? message("summarySettingsLoading")
+                : null,
+            state.page !== "presets" && state.settingsError
                 ? message("summarySettingsLoadFailed", "alert", errorText(state.settingsError))
                 : null,
-            state.settingsStatus === "ready" && !state.writable
+            state.page !== "presets" && state.settingsStatus === "ready" && !state.writable
                 ? message("summarySettingsReadOnly")
                 : null,
             state.page === "models" && state.catalogStatus === "loading"
@@ -646,70 +783,100 @@ function renderSummarySettings(controller, state, t, id) {
             state.settingsStatus === "ready" && state.page === "prompts"
                 ? renderPromptTab(controller, state, t, id)
                 : null,
+            state.page === "presets" ? renderPresetsTab(controller, state, t, id) : null,
         ),
-        h(
-            "div",
-            { className: "fc-settings-actions fc-settings-footer" },
-            state.conflicted ? message("summarySettingsConflict", "alert") : null,
-            state.saveError && !state.conflicted
-                ? message("summarySettingsSaveFailed", "alert", errorText(state.saveError))
-                : null,
-            validationErr && !state.conflicted && !state.saveError
-                ? message(
-                      "settingsInvalidSummary",
-                      "alert",
-                      validationErr.key
-                          ? t(validationErr.key)
-                          : text(validationErr.path || validationErr.message),
-                  )
-                : null,
-            state.dirty && !validationErr && !state.conflicted && !state.saveError
-                ? message("settingsDraft")
-                : null,
-            state.saved ? message("settingsSaved") : null,
-            state.page === "models"
-                ? h(
+        state.page === "presets"
+            ? h(
+                  "div",
+                  { className: "fc-settings-actions fc-settings-footer" },
+                  state.presetActionError
+                      ? message("presetsToggleFailed", "alert", errorText(state.presetActionError))
+                      : null,
+                  state.presetSavedNotice && !state.presetActionError
+                      ? h(
+                            "p",
+                            { role: "status", className: "fc-settings-note" },
+                            t(
+                                state.presetSavedNotice.enabled
+                                    ? "presetsEnabledNotice"
+                                    : "presetsDisabledNotice",
+                            ).replace("{name}", state.presetSavedNotice.name),
+                        )
+                      : null,
+                  h(
                       "button",
                       {
                           type: "button",
-                          disabled: state.catalogStatus === "loading" || state.saving,
-                          onClick: () => controller.loadCatalog(),
+                          className: "fc-settings-primary",
+                          disabled: state.presetsStatus === "loading" || !!state.presetBusyId,
+                          onClick: () => controller.loadPresetSwitches(),
                       },
-                      t("summarySettingsRefreshCatalog"),
-                  )
-                : null,
-            state.settingsStatus === "error"
-                ? h(
+                      t("presetsRefresh"),
+                  ),
+              )
+            : h(
+                  "div",
+                  { className: "fc-settings-actions fc-settings-footer" },
+                  state.conflicted ? message("summarySettingsConflict", "alert") : null,
+                  state.saveError && !state.conflicted
+                      ? message("summarySettingsSaveFailed", "alert", errorText(state.saveError))
+                      : null,
+                  validationErr && !state.conflicted && !state.saveError
+                      ? message(
+                            "settingsInvalidSummary",
+                            "alert",
+                            validationErr.key
+                                ? t(validationErr.key)
+                                : text(validationErr.path || validationErr.message),
+                        )
+                      : null,
+                  state.dirty && !validationErr && !state.conflicted && !state.saveError
+                      ? message("settingsDraft")
+                      : null,
+                  state.saved ? message("settingsSaved") : null,
+                  state.page === "models"
+                      ? h(
+                            "button",
+                            {
+                                type: "button",
+                                disabled: state.catalogStatus === "loading" || state.saving,
+                                onClick: () => controller.loadCatalog(),
+                            },
+                            t("summarySettingsRefreshCatalog"),
+                        )
+                      : null,
+                  state.settingsStatus === "error"
+                      ? h(
+                            "button",
+                            {
+                                type: "button",
+                                disabled: state.saving,
+                                onClick: () => controller.loadSettings(),
+                            },
+                            t("summarySettingsRetry"),
+                        )
+                      : null,
+                  state.dirty || state.conflicted
+                      ? h(
+                            "button",
+                            {
+                                type: "button",
+                                disabled: state.saving || state.settingsStatus === "loading",
+                                onClick: () => controller.reload(),
+                            },
+                            t("summarySettingsReload"),
+                        )
+                      : null,
+                  h(
                       "button",
                       {
                           type: "button",
-                          disabled: state.saving,
-                          onClick: () => controller.loadSettings(),
+                          className: "fc-settings-primary",
+                          disabled: !controller.canSave(),
+                          onClick: () => controller.save(),
                       },
-                      t("summarySettingsRetry"),
-                  )
-                : null,
-            state.dirty || state.conflicted
-                ? h(
-                      "button",
-                      {
-                          type: "button",
-                          disabled: state.saving || state.settingsStatus === "loading",
-                          onClick: () => controller.reload(),
-                      },
-                      t("summarySettingsReload"),
-                  )
-                : null,
-            h(
-                "button",
-                {
-                    type: "button",
-                    className: "fc-settings-primary",
-                    disabled: !controller.canSave(),
-                    onClick: () => controller.save(),
-                },
-                t(state.saving ? "summarySettingsSaving" : "summarySettingsSave"),
-            ),
-        ),
+                      t(state.saving ? "summarySettingsSaving" : "summarySettingsSave"),
+                  ),
+              ),
     );
 }

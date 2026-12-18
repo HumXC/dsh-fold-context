@@ -27,6 +27,8 @@ export interface RoutePricing {
 }
 
 export interface SessionSavingsOptions {
+    /** A fork shares this prefix as visible context, not as billable operations. */
+    readonly inheritedEventCount?: number;
     readonly cacheReadRatio?: number;
     readonly cacheWriteRatio?: number;
     readonly outputPriceRatio?: number;
@@ -366,10 +368,115 @@ function routeKey(route: SummaryRoute | undefined): string | null {
     return route ? `${route.provider}/${route.model}` : null;
 }
 
+class TokenCost {
+    private raw = 0;
+    private priced = 0;
+    private unpriced = 0;
+
+    add(tokens: number, pricing: RoutePricing): void {
+        this.raw += tokens;
+        if (pricing.inputPricePer1M === null) this.unpriced += tokens;
+        else this.priced += tokens * pricing.inputPricePer1M;
+    }
+
+    // Missing prices apply only to their own steps, never to the entire session.
+    at(reference: number | null): number {
+        return reference === null ? this.raw : this.priced / reference + this.unpriced;
+    }
+}
+
+interface SessionCharges {
+    readonly actualCost: TokenCost;
+    readonly compGross: TokenCost;
+    readonly compSummary: TokenCost;
+    readonly compColdRebuild: TokenCost;
+    readonly relGross: TokenCost;
+    readonly relPenalty: TokenCost;
+    readonly relPure: TokenCost;
+    readonly staticCost: TokenCost;
+    readonly tagCost: TokenCost;
+    readonly reminderCost: TokenCost;
+    readonly controlCost: TokenCost;
+}
+
+function projectCharges(charges: SessionCharges, reference: number | null, settled: boolean) {
+    const compGross = charges.compGross.at(reference);
+    const summary = charges.compSummary.at(reference);
+    const rebuild = charges.compColdRebuild.at(reference);
+    const compNet = compGross - summary - rebuild;
+    const releaseGross = charges.relGross.at(reference);
+    const penalty = charges.relPenalty.at(reference);
+    const pure = charges.relPure.at(reference);
+    const releaseNet = releaseGross - penalty - pure;
+    const promptAndToolsEquiv = charges.staticCost.at(reference);
+    const inlineTagsEquiv = charges.tagCost.at(reference);
+    const remindersEquiv = charges.reminderCost.at(reference);
+    const controlAndRecoveryEquiv = charges.controlCost.at(reference);
+    const totalEquivTokens =
+        promptAndToolsEquiv + inlineTagsEquiv + remindersEquiv + controlAndRecoveryEquiv;
+    return {
+        actualEquivTokens: charges.actualCost.at(reference),
+        netEquivTokens: (settled ? compNet + releaseNet : 0) - totalEquivTokens,
+        compaction: {
+            grossEquivSaved: compGross,
+            summaryCostEquiv: summary,
+            coldRebuildCostEquiv: rebuild,
+            netEquivTokens: compNet,
+        },
+        release: {
+            grossEquivSaved: releaseGross,
+            cachePenaltyEquiv: penalty,
+            pureStepCostEquiv: pure,
+            netEquivTokens: releaseNet,
+        },
+        overhead: {
+            promptAndToolsEquiv,
+            inlineTagsEquiv,
+            remindersEquiv,
+            controlAndRecoveryEquiv,
+            totalEquivTokens,
+        },
+    };
+}
+
+interface SessionMeasurement extends SessionSavingsSummary {
+    readonly charges: SessionCharges;
+}
+
+function savingsOutcome(
+    actual: number,
+    net: number,
+    active: boolean,
+    settled: boolean,
+): Pick<SessionSavingsSummary, "status" | "counterfactualEquivTokens" | "savingsPercent"> {
+    let status: SessionSavingsStatus;
+    if (!active) status = "idle";
+    else if (!settled) status = "pending";
+    else if (net > 0.5) status = "saved";
+    else if (net < -0.5) status = "cost";
+    else status = "neutral";
+
+    const counterfactualEquivTokens = Math.max(0, actual + net);
+    const baseline = counterfactualEquivTokens || actual;
+    return {
+        status,
+        counterfactualEquivTokens,
+        savingsPercent: baseline > 0 ? (net / baseline) * 100 : 0,
+    };
+}
+
 export function analyzeSessionSavings(
     events: readonly SessionEventLike[],
     options: SessionSavingsOptions = {},
 ): SessionSavingsSummary {
+    return aggregateSessionSavings([measureSessionSavings(events, options)]);
+}
+
+/** Keep fractional equivalents until every independent session is measured. */
+export function measureSessionSavings(
+    events: readonly SessionEventLike[],
+    options: SessionSavingsOptions = {},
+): SessionMeasurement {
     const fallbackPricing: RoutePricing = {
         cacheReadRatio: clampRatio(options.cacheReadRatio, 0.1, 0, 1),
         cacheWriteRatio: clampRatio(options.cacheWriteRatio, 1.25, 0, 5),
@@ -458,7 +565,10 @@ export function analyzeSessionSavings(
     let currentControlToolsTokens = 0;
     let foldTaggingActive = false;
 
-    for (const event of events) {
+    const inheritedCount = options.inheritedEventCount ?? 0;
+    const firstOwnSeq = Number(events[inheritedCount]?.seq ?? Number.POSITIVE_INFINITY);
+    for (const [index, event] of events.entries()) {
+        const inherited = index < inheritedCount;
         const seq = Number(event.seq);
         const time = eventTime(event.time);
         const data = isRecord(event.data) ? event.data : null;
@@ -475,7 +585,7 @@ export function analyzeSessionSavings(
                 cfg.model.trim()
             ) {
                 currentRoute = { provider: cfg.provider.trim(), model: cfg.model.trim() };
-                seenRouteKeys.add(`${currentRoute.provider}/${currentRoute.model}`);
+                if (!inherited) seenRouteKeys.add(`${currentRoute.provider}/${currentRoute.model}`);
             }
             if (header && "tools" in header) {
                 currentControlToolsTokens = estimateControlToolsTokens(header.tools);
@@ -486,26 +596,29 @@ export function analyzeSessionSavings(
             currentPolicyTokens = hasFoldPolicyPrompt(text) ? FOLD_POLICY_TOKENS : 0;
             if (currentPolicyTokens > 0) foldTaggingActive = true;
         } else if (event.type === "user/message") {
-            const msg = isRecord(data.message) ? data.message : null;
-            const src = msg && isRecord(msg.source) ? msg.source : null;
+            const msg = isRecord(data.message) ? data.message : data;
+            const src = isRecord(msg.source) ? msg.source : null;
             const sourceKind = src && typeof src.kind === "string" ? src.kind : null;
             if (sourceKind === ALLOCATION_SOURCE) {
                 foldTaggingActive = true;
-                const tokens = estimateContentTokens(msg?.content);
+                const tokens = estimateContentTokens(msg.content);
                 if (tokens > 0) {
                     overheadEvents.push({ kind: "reminder", seq, tokens });
                 }
             } else if (sourceKind === null || !MAINTENANCE_SOURCES.has(sourceKind)) {
-                const count = 1 + countAttachmentBlocks(msg?.content);
+                const count = 1 + countAttachmentBlocks(msg.content);
                 overheadEvents.push({ kind: "tag", seq, count });
             }
         } else if (event.type === "assistant/message") {
+            if (inherited) continue;
             const key = stepKey(data.turn, data.step);
             if (key && hasVisibleAssistantText(data.message))
                 ensureStepTools(key).hasVisibleText = true;
             const usage = parseUsage(data.usage);
             if (usage) {
                 const pricing = pricingFor(currentRoute);
+                if (currentRoute)
+                    seenRouteKeys.add(`${currentRoute.provider}/${currentRoute.model}`);
                 const promptTokens = usage.uncached + usage.cacheRead + usage.cacheWrite;
                 const equivCost = usageEquiv(usage, pricing);
                 steps.push({
@@ -531,7 +644,7 @@ export function analyzeSessionSavings(
             const key = stepKey(data.turn, data.step);
             const name = typeof data.name === "string" ? data.name : "";
             const callId = typeof data.callId === "string" ? data.callId : "";
-            if (key) {
+            if (!inherited && key) {
                 const entry = ensureStepTools(key);
                 if (name === RELEASE_TOOL) entry.hasRelease = true;
                 else if (name === "run_code") {
@@ -544,7 +657,8 @@ export function analyzeSessionSavings(
                 if (name !== SUBMIT_SUMMARY_TOOL) {
                     if (callId) controlCallIds.add(callId);
                     let argLen = 0;
-                    if (typeof data.argsRaw === "string") argLen = data.argsRaw.length;
+                    if (typeof data.arguments === "string") argLen = data.arguments.length;
+                    else if (typeof data.argsRaw === "string") argLen = data.argsRaw.length;
                     else if (data.args !== undefined) {
                         try {
                             argLen = JSON.stringify(data.args).length;
@@ -600,7 +714,7 @@ export function analyzeSessionSavings(
                     : typeof data.name === "string"
                       ? data.name
                       : "";
-            if (rootCallId && name) {
+            if (!inherited && rootCallId && name) {
                 if (name === RELEASE_TOOL) {
                     runCodeHadReleasePtc.add(rootCallId);
                     foldTaggingActive = true;
@@ -614,7 +728,7 @@ export function analyzeSessionSavings(
             if (src && src.kind === PTC_INTENT_SOURCE) {
                 foldTaggingActive = true;
                 const key = stepKey(data.turn, data.step);
-                if (key) ensureStepTools(key).hasRelease = true;
+                if (!inherited && key) ensureStepTools(key).hasRelease = true;
                 const tokens = estimateContentTokens(msg?.content);
                 if (tokens > 0) {
                     overheadEvents.push({ kind: "reminder", seq, tokens });
@@ -627,6 +741,9 @@ export function analyzeSessionSavings(
                 provider && model ? { provider, model } : undefined;
             const sessionExecution = isSessionExecutionSummary(data);
             if (sessionExecution) foldTaggingActive = true;
+            const shadow = parseShadowSpec(seq, data);
+            if (shadow) overheadEvents.push({ kind: "shadow", seq, shadow });
+            if (inherited) continue;
             compactions.push({
                 seq,
                 time,
@@ -635,8 +752,6 @@ export function analyzeSessionSavings(
                 route: summaryRoute,
                 usage: parseUsage(data.usage),
             });
-            const shadow = parseShadowSpec(seq, data);
-            if (shadow) overheadEvents.push({ kind: "shadow", seq, shadow });
         } else if (event.type === "compaction/prune") {
             const shadow = parseShadowSpec(seq, data);
             if (shadow) overheadEvents.push({ kind: "shadow", seq, shadow });
@@ -648,6 +763,7 @@ export function analyzeSessionSavings(
                 : null;
             if (target || report) {
                 foldTaggingActive = true;
+                if (inherited) continue;
                 const count =
                     target && Array.isArray(target.ids)
                         ? target.ids.length
@@ -686,18 +802,6 @@ export function analyzeSessionSavings(
     const displayRoute = lastStep?.route ?? currentRoute;
     const displayPricing = lastStep?.pricing ?? pricingFor(displayRoute);
     const refPrice = displayPricing.inputPricePer1M;
-
-    const convertEquiv = (tokens: number, sourcePricing: RoutePricing): number => {
-        if (
-            refPrice !== null &&
-            sourcePricing.inputPricePer1M !== null &&
-            refPrice > 0 &&
-            sourcePricing.inputPricePer1M !== refPrice
-        ) {
-            return tokens * (sourcePricing.inputPricePer1M / refPrice);
-        }
-        return tokens;
-    };
 
     const findNextStepIndex = (afterSeq: number): number => {
         let lo = 0;
@@ -775,16 +879,17 @@ export function analyzeSessionSavings(
     const baselineUncachedDelta = median(normalUncachedValues);
 
     let idleTtlExpiries = 0;
-    let allPriced = steps.length > 0 && refPrice !== null;
+    let allPriced = true;
+    let hasBillableUsage = steps.length > 0;
 
     let compPendingCount = 0;
     let totalContextDrop = 0;
     let compStepsBenefited = 0;
     let compRawSaved = 0;
-    let compGrossEquiv = 0;
-    let compSummaryCost = 0;
-    let independentSummaryCost = 0;
-    let compColdRebuildCost = 0;
+    const actualCost = new TokenCost();
+    const compGross = new TokenCost();
+    const compSummary = new TokenCost();
+    const compColdRebuild = new TokenCost();
 
     for (let i = 0; i < compactions.length; i++) {
         const c = compactions[i]!;
@@ -796,55 +901,53 @@ export function analyzeSessionSavings(
             postIdx < steps.length && steps[postIdx]!.seq < nextCompSeq
                 ? steps[postIdx]
                 : undefined;
-        if (!preStep || !postStep) {
+        // A completed summary is billable even if the surrounding steps are not observable.
+        const contextDrop =
+            preStep && postStep ? Math.max(0, preStep.promptTokens - postStep.promptTokens) : null;
+        if (c.sessionExecution) {
+            if (preStep) {
+                preStep.sessionSummaryStep = true;
+                compSummary.add(preStep.equivCost, preStep.pricing);
+            }
+        } else {
+            const pricing = pricingFor(c.route ?? preStep?.route);
+            let cost: number | null = null;
+            if (c.usage) cost = usageEquiv(c.usage, pricing);
+            else if (preStep && contextDrop !== null) {
+                const output = Math.ceil(c.summaryChars / CHARS_PER_TOKEN_ESTIMATE);
+                const input = Math.min(preStep.promptTokens, contextDrop + output);
+                cost = input + output * pricing.outputPriceRatio;
+            }
+            if (cost !== null) {
+                hasBillableUsage = true;
+                if (pricing.inputPricePer1M === null) allPriced = false;
+                compSummary.add(cost, pricing);
+                actualCost.add(cost, pricing);
+            }
+        }
+        if (!preStep || !postStep || contextDrop === null) {
             compPendingCount++;
             continue;
         }
-        const contextDrop = Math.max(0, preStep.promptTokens - postStep.promptTokens);
         let endIdx = postIdx;
         while (endIdx < steps.length && steps[endIdx]!.seq < nextCompSeq) endIdx++;
         const k = endIdx - postIdx;
         const rawSaved = contextDrop * k;
-        let grossEquiv = 0;
         for (let j = postIdx; j < endIdx; j++) {
-            const s = steps[j]!;
-            grossEquiv += convertEquiv(contextDrop * s.pricing.cacheReadRatio, s.pricing);
-        }
-
-        let summaryCost: number;
-        if (c.sessionExecution) {
-            preStep.sessionSummaryStep = true;
-            summaryCost = convertEquiv(preStep.equivCost, preStep.pricing);
-        } else {
-            const summaryPricing = pricingFor(c.route ?? preStep.route);
-            if (summaryPricing.inputPricePer1M === null) allPriced = false;
-            let rawSummaryEquiv: number;
-            if (c.usage) {
-                rawSummaryEquiv = usageEquiv(c.usage, summaryPricing);
-            } else {
-                const summaryOutputTokens = Math.ceil(c.summaryChars / CHARS_PER_TOKEN_ESTIMATE);
-                const summaryInputTokens = Math.min(
-                    preStep.promptTokens,
-                    contextDrop + summaryOutputTokens,
-                );
-                rawSummaryEquiv =
-                    summaryInputTokens + summaryOutputTokens * summaryPricing.outputPriceRatio;
-            }
-            summaryCost = convertEquiv(rawSummaryEquiv, summaryPricing);
-            independentSummaryCost += summaryCost;
+            const pricing = steps[j]!.pricing;
+            compGross.add(contextDrop * pricing.cacheReadRatio, pricing);
         }
 
         const refTime = c.time ?? preStep.time;
         const idleExpired =
             refTime !== null && postStep.time !== null && postStep.time - refTime > idleTtlMs;
-        let coldRebuildCost = 0;
         if (idleExpired) {
             idleTtlExpiries += 1;
         } else {
             const extraUncached = Math.max(0, postStep.uncached - baselineUncachedDelta);
             const postR = postStep.pricing.cacheReadRatio;
             const postW = postStep.pricing.cacheWriteRatio;
-            coldRebuildCost = convertEquiv(
+            compColdRebuild.add(
                 extraUncached * (1 - postR) + postStep.cacheWrite * Math.max(0, postW - postR),
                 postStep.pricing,
             );
@@ -853,20 +956,16 @@ export function analyzeSessionSavings(
         totalContextDrop += contextDrop;
         compStepsBenefited += k;
         compRawSaved += rawSaved;
-        compGrossEquiv += grossEquiv;
-        compSummaryCost += summaryCost;
-        compColdRebuildCost += coldRebuildCost;
     }
-    const compNetEquiv = compGrossEquiv - compSummaryCost - compColdRebuildCost;
 
     let relItemCount = 0;
     let relPureSteps = 0;
     let relTokensReleased = 0;
     let relStepsBenefited = 0;
     let relRawSaved = 0;
-    let relGrossEquiv = 0;
-    let relCachePenalty = 0;
-    let relPureStepCost = 0;
+    const relGross = new TokenCost();
+    const relPenalty = new TokenCost();
+    const relPure = new TokenCost();
 
     for (const b of releaseBatches) {
         relItemCount += b.itemCount;
@@ -880,7 +979,7 @@ export function analyzeSessionSavings(
 
         if (preStep && preStep.pureReleaseStep) {
             relPureSteps++;
-            relPureStepCost += convertEquiv(preStep.equivCost, preStep.pricing);
+            relPure.add(preStep.equivCost, preStep.pricing);
         }
         if (!postStep) continue;
 
@@ -888,23 +987,21 @@ export function analyzeSessionSavings(
         while (endIdx < steps.length && steps[endIdx]!.seq < limitSeq) endIdx++;
         const k = endIdx - postIdx;
         const rawSaved = b.tokensReleased * k;
-        let grossEquiv = 0;
         for (let j = postIdx; j < endIdx; j++) {
             const s = steps[j]!;
-            grossEquiv += convertEquiv(b.tokensReleased * s.pricing.cacheReadRatio, s.pricing);
+            relGross.add(b.tokensReleased * s.pricing.cacheReadRatio, s.pricing);
         }
 
         const refTime = b.time ?? preStep?.time ?? null;
         const idleExpired =
             refTime !== null && postStep.time !== null && postStep.time - refTime > idleTtlMs;
-        let cachePenalty = 0;
         if (idleExpired) {
             idleTtlExpiries += 1;
         } else {
             const extraUncached = Math.max(0, postStep.uncached - baselineUncachedDelta);
             const postR = postStep.pricing.cacheReadRatio;
             const postW = postStep.pricing.cacheWriteRatio;
-            cachePenalty = convertEquiv(
+            relPenalty.add(
                 extraUncached * (1 - postR) + postStep.cacheWrite * Math.max(0, postW - postR),
                 postStep.pricing,
             );
@@ -912,10 +1009,7 @@ export function analyzeSessionSavings(
 
         relStepsBenefited += k;
         relRawSaved += rawSaved;
-        relGrossEquiv += grossEquiv;
-        relCachePenalty += cachePenalty;
     }
-    const relNetEquiv = relGrossEquiv - relCachePenalty - relPureStepCost;
 
     // Pass 2: measure plugin's own context overhead (excluding pureReleaseStep & sessionSummaryStep
     // whose full equivCost is already accounted for above).
@@ -929,35 +1023,37 @@ export function analyzeSessionSavings(
     const activeReminders = new Map<number, { tokens: number; seen: boolean }>();
     const activeControlItems = new Map<number, { tokens: number; seen: boolean }>();
 
-    let promptAndToolsEquiv = 0;
+    const staticCost = new TokenCost();
     let inlineTagsCount = 0;
-    let inlineTagsEquiv = 0;
+    const tagCost = new TokenCost();
     let reminderCount = 0;
-    let remindersEquiv = 0;
+    const reminderCost = new TokenCost();
     let controlCalls = 0;
     let recoveryCalls = 0;
-    let controlAndRecoveryEquiv = 0;
+    const controlCost = new TokenCost();
 
     let ovIdx = 0;
     const applyOverheadEvent = (ev: OverheadEvent) => {
+        const inherited = ev.seq < firstOwnSeq;
         if (ev.kind === "tag") {
             if (foldTaggingActive) {
-                inlineTagsCount += ev.count;
+                if (!inherited) inlineTagsCount += ev.count;
                 activeTagged.set(ev.seq, { count: ev.count, seen: false });
             }
         } else if (ev.kind === "reminder") {
-            reminderCount += 1;
+            if (!inherited) reminderCount += 1;
             activeReminders.set(ev.seq, { tokens: ev.tokens, seen: false });
         } else if (ev.kind === "control-call") {
+            if (inherited) {
+                activeControlItems.set(ev.seq, { tokens: ev.tokens, seen: false });
+                return;
+            }
             const ownerStep = ev.stepKey ? stepByKey.get(ev.stepKey) : undefined;
             if (ownerStep && (ownerStep.pureReleaseStep || ownerStep.sessionSummaryStep)) return;
             if (ev.isRecovery) recoveryCalls += 1;
             else controlCalls += 1;
             const callPricing = ownerStep?.pricing ?? displayPricing;
-            controlAndRecoveryEquiv += convertEquiv(
-                ev.tokens * callPricing.outputPriceRatio,
-                callPricing,
-            );
+            controlCost.add(ev.tokens * callPricing.outputPriceRatio, callPricing);
             activeControlItems.set(ev.seq, { tokens: ev.tokens, seen: false });
         } else if (ev.kind === "control-result") {
             activeControlItems.set(ev.seq, { tokens: ev.tokens, seen: false });
@@ -986,28 +1082,28 @@ export function analyzeSessionSavings(
         if (!alreadyAccounted) {
             const staticTokens = s.policyTokens + s.controlToolsTokens;
             if (staticTokens > 0) {
-                promptAndToolsEquiv += convertEquiv(staticTokens * warmRate, s.pricing);
+                staticCost.add(staticTokens * warmRate, s.pricing);
             }
         }
 
         for (const item of activeTagged.values()) {
             const rate = item.seen ? warmRate : coldRate;
             if (!alreadyAccounted) {
-                inlineTagsEquiv += convertEquiv(item.count * INLINE_TAG_TOKENS * rate, s.pricing);
+                tagCost.add(item.count * INLINE_TAG_TOKENS * rate, s.pricing);
             }
             item.seen = true;
         }
         for (const item of activeReminders.values()) {
             const rate = item.seen ? warmRate : coldRate;
             if (!alreadyAccounted) {
-                remindersEquiv += convertEquiv(item.tokens * rate, s.pricing);
+                reminderCost.add(item.tokens * rate, s.pricing);
             }
             item.seen = true;
         }
         for (const item of activeControlItems.values()) {
             const rate = item.seen ? warmRate : coldRate;
             if (!alreadyAccounted) {
-                controlAndRecoveryEquiv += convertEquiv(item.tokens * rate, s.pricing);
+                controlCost.add(item.tokens * rate, s.pricing);
             }
             item.seen = true;
         }
@@ -1017,61 +1113,48 @@ export function analyzeSessionSavings(
         ovIdx += 1;
     }
 
-    const overheadTotalEquiv =
-        promptAndToolsEquiv + inlineTagsEquiv + remindersEquiv + controlAndRecoveryEquiv;
-
     let totalPromptTokens = 0;
     let totalCacheReadTokens = 0;
     let totalUncachedTokens = 0;
     let totalOutputTokens = 0;
-    let actualEquivTokens = 0;
     for (const s of steps) {
         if (s.pricing.inputPricePer1M === null) allPriced = false;
         totalPromptTokens += s.promptTokens;
         totalCacheReadTokens += s.cacheRead;
         totalUncachedTokens += s.uncached;
         totalOutputTokens += s.output;
-        actualEquivTokens += convertEquiv(s.equivCost, s.pricing);
+        actualCost.add(s.equivCost, s.pricing);
     }
 
     const sessionHitRate = totalPromptTokens > 0 ? totalCacheReadTokens / totalPromptTokens : null;
     const latestHitRate =
         lastStep && lastStep.promptTokens > 0 ? lastStep.cacheRead / lastStep.promptTokens : null;
 
-    const actualTotalEquiv = actualEquivTokens + independentSummaryCost;
-    const hasActivity = compactions.length > 0 || releaseBatches.length > 0;
-    const rawInputSaved = compRawSaved + relRawSaved;
-
-    let status: SessionSavingsStatus;
-    let netEquivTokens: number;
-    if (!hasActivity) {
-        status = "idle";
-        netEquivTokens = overheadTotalEquiv > 0 ? -overheadTotalEquiv : 0;
-    } else if (compStepsBenefited === 0 && relStepsBenefited === 0 && relPureSteps === 0) {
-        status = "pending";
-        netEquivTokens = overheadTotalEquiv > 0 ? -overheadTotalEquiv : 0;
-    } else {
-        netEquivTokens = compNetEquiv + relNetEquiv - overheadTotalEquiv;
-        if (netEquivTokens > 0.5) status = "saved";
-        else if (netEquivTokens < -0.5) status = "cost";
-        else status = "neutral";
-    }
-
-    const counterfactualEquivTokens = Math.max(0, actualTotalEquiv + netEquivTokens);
-    const savingsPercent =
-        counterfactualEquivTokens > 0
-            ? (netEquivTokens / counterfactualEquivTokens) * 100
-            : actualTotalEquiv > 0
-              ? (netEquivTokens / actualTotalEquiv) * 100
-              : 0;
+    const charges = {
+        actualCost,
+        compGross,
+        compSummary,
+        compColdRebuild,
+        relGross,
+        relPenalty,
+        relPure,
+        staticCost,
+        tagCost,
+        reminderCost,
+        controlCost,
+    };
+    const active = compactions.length > 0 || releaseBatches.length > 0;
+    const settled = compStepsBenefited > 0 || relStepsBenefited > 0 || relPureSteps > 0;
+    const costs = projectCharges(charges, refPrice, settled);
+    const { actualEquivTokens, netEquivTokens } = costs;
 
     const currency: CurrencySummary | null =
-        allPriced && refPrice !== null
+        hasBillableUsage && allPriced && refPrice !== null
             ? {
                   inputPricePer1M: refPrice,
-                  actualUsd: (actualTotalEquiv * refPrice) / 1_000_000,
+                  actualUsd: (actualEquivTokens * refPrice) / 1_000_000,
                   netSavedUsd: (netEquivTokens * refPrice) / 1_000_000,
-                  overheadUsd: (overheadTotalEquiv * refPrice) / 1_000_000,
+                  overheadUsd: (costs.overhead.totalEquivTokens * refPrice) / 1_000_000,
               }
             : null;
 
@@ -1082,7 +1165,8 @@ export function analyzeSessionSavings(
 
     return {
         version: 1,
-        status,
+        charges,
+        ...savingsOutcome(actualEquivTokens, netEquivTokens, active, settled),
         stepCount: steps.length,
         idleTtlExpiries,
         assumptions: {
@@ -1094,54 +1178,179 @@ export function analyzeSessionSavings(
             routeLabel: routeKey(displayRoute),
             multiModel: seenRouteKeys.size > 1,
         },
-        actualEquivTokens: Math.round(actualTotalEquiv) || 0,
-        counterfactualEquivTokens: Math.round(counterfactualEquivTokens) || 0,
-        netEquivTokens: Math.round(netEquivTokens) || 0,
-        savingsPercent: Math.round(savingsPercent * 10) / 10 || 0,
-        rawInputSaved: Math.round(rawInputSaved) || 0,
+        actualEquivTokens,
+        netEquivTokens,
+        rawInputSaved: compRawSaved + relRawSaved,
         compaction: {
             count: compactions.length,
             pendingCount: compPendingCount,
-            totalContextDrop: Math.round(totalContextDrop),
+            totalContextDrop,
             stepsBenefited: compStepsBenefited,
-            rawInputSaved: Math.round(compRawSaved),
-            grossEquivSaved: Math.round(compGrossEquiv),
-            summaryCostEquiv: Math.round(compSummaryCost),
-            coldRebuildCostEquiv: Math.round(compColdRebuildCost),
-            netEquivTokens: Math.round(compNetEquiv),
+            rawInputSaved: compRawSaved,
+            ...costs.compaction,
         },
         release: {
             batchCount: releaseBatches.length,
             itemCount: relItemCount,
             pureReleaseSteps: relPureSteps,
-            tokensReleased: Math.round(relTokensReleased),
+            tokensReleased: relTokensReleased,
             stepsBenefited: relStepsBenefited,
-            rawInputSaved: Math.round(relRawSaved),
-            grossEquivSaved: Math.round(relGrossEquiv),
-            cachePenaltyEquiv: Math.round(relCachePenalty),
-            pureStepCostEquiv: Math.round(relPureStepCost),
-            netEquivTokens: Math.round(relNetEquiv),
+            rawInputSaved: relRawSaved,
+            ...costs.release,
         },
         overhead: {
-            promptAndToolsTokens: Math.round(latestStaticTokens),
-            promptAndToolsEquiv: Math.round(promptAndToolsEquiv),
+            promptAndToolsTokens: latestStaticTokens,
             inlineTagsCount,
-            inlineTagsEquiv: Math.round(inlineTagsEquiv),
             reminderCount,
-            remindersEquiv: Math.round(remindersEquiv),
             controlCalls,
             recoveryCalls,
-            controlAndRecoveryEquiv: Math.round(controlAndRecoveryEquiv),
-            totalEquivTokens: Math.round(overheadTotalEquiv),
+            ...costs.overhead,
         },
         cache: {
             sessionHitRate,
             latestHitRate,
-            totalPromptTokens: Math.round(totalPromptTokens),
-            totalCacheReadTokens: Math.round(totalCacheReadTokens),
-            totalUncachedTokens: Math.round(totalUncachedTokens),
-            totalOutputTokens: Math.round(totalOutputTokens),
+            totalPromptTokens,
+            totalCacheReadTokens,
+            totalUncachedTokens,
+            totalOutputTokens,
         },
         currency,
+    };
+}
+
+type Metric = (session: SessionSavingsSummary) => number;
+
+function sumBreakdowns(
+    main: SessionSavingsSummary,
+    sum: (select: Metric) => number,
+): Pick<SessionSavingsSummary, "compaction" | "release" | "overhead"> {
+    return {
+        compaction: {
+            count: sum((s) => s.compaction.count),
+            pendingCount: sum((s) => s.compaction.pendingCount),
+            totalContextDrop: Math.round(sum((s) => s.compaction.totalContextDrop)),
+            stepsBenefited: sum((s) => s.compaction.stepsBenefited),
+            rawInputSaved: Math.round(sum((s) => s.compaction.rawInputSaved)),
+            grossEquivSaved: Math.round(sum((s) => s.compaction.grossEquivSaved)),
+            summaryCostEquiv: Math.round(sum((s) => s.compaction.summaryCostEquiv)),
+            coldRebuildCostEquiv: Math.round(sum((s) => s.compaction.coldRebuildCostEquiv)),
+            netEquivTokens: Math.round(sum((s) => s.compaction.netEquivTokens)),
+        },
+        release: {
+            batchCount: sum((s) => s.release.batchCount),
+            itemCount: sum((s) => s.release.itemCount),
+            pureReleaseSteps: sum((s) => s.release.pureReleaseSteps),
+            tokensReleased: Math.round(sum((s) => s.release.tokensReleased)),
+            stepsBenefited: sum((s) => s.release.stepsBenefited),
+            rawInputSaved: Math.round(sum((s) => s.release.rawInputSaved)),
+            grossEquivSaved: Math.round(sum((s) => s.release.grossEquivSaved)),
+            cachePenaltyEquiv: Math.round(sum((s) => s.release.cachePenaltyEquiv)),
+            pureStepCostEquiv: Math.round(sum((s) => s.release.pureStepCostEquiv)),
+            netEquivTokens: Math.round(sum((s) => s.release.netEquivTokens)),
+        },
+        overhead: {
+            promptAndToolsTokens: main.overhead.promptAndToolsTokens,
+            promptAndToolsEquiv: Math.round(sum((s) => s.overhead.promptAndToolsEquiv)),
+            inlineTagsCount: sum((s) => s.overhead.inlineTagsCount),
+            inlineTagsEquiv: Math.round(sum((s) => s.overhead.inlineTagsEquiv)),
+            reminderCount: sum((s) => s.overhead.reminderCount),
+            remindersEquiv: Math.round(sum((s) => s.overhead.remindersEquiv)),
+            controlCalls: sum((s) => s.overhead.controlCalls),
+            recoveryCalls: sum((s) => s.overhead.recoveryCalls),
+            controlAndRecoveryEquiv: Math.round(sum((s) => s.overhead.controlAndRecoveryEquiv)),
+            totalEquivTokens: Math.round(sum((s) => s.overhead.totalEquivTokens)),
+        },
+    };
+}
+
+function sumCurrency(
+    sessions: readonly SessionSavingsSummary[],
+    reference: number | null,
+): CurrencySummary | null {
+    if (reference === null || !sessions.some((s) => s.currency !== null)) return null;
+    let actualUsd = 0;
+    let netSavedUsd = 0;
+    let overheadUsd = 0;
+    for (const session of sessions) {
+        const { currency } = session;
+        if (!currency) {
+            // An empty fork has no bill and must not hide known charges.
+            if (
+                session.stepCount ||
+                session.actualEquivTokens ||
+                session.netEquivTokens ||
+                session.overhead.totalEquivTokens
+            )
+                return null;
+            continue;
+        }
+        actualUsd += currency.actualUsd;
+        netSavedUsd += currency.netSavedUsd;
+        overheadUsd += currency.overheadUsd;
+    }
+    return { inputPricePer1M: reference, actualUsd, netSavedUsd, overheadUsd };
+}
+
+function inDisplayUnits(
+    measurement: SessionMeasurement,
+    reference: number | null,
+): SessionSavingsSummary {
+    if (measurement.assumptions.inputPricePer1M === reference) return measurement;
+    const settled = measurement.status !== "idle" && measurement.status !== "pending";
+    const costs = projectCharges(measurement.charges, reference, settled);
+    return {
+        ...measurement,
+        actualEquivTokens: costs.actualEquivTokens,
+        netEquivTokens: costs.netEquivTokens,
+        compaction: { ...measurement.compaction, ...costs.compaction },
+        release: { ...measurement.release, ...costs.release },
+        overhead: { ...measurement.overhead, ...costs.overhead },
+    };
+}
+
+/** Aggregate disjoint measurements, using the main session for display units and latest-step values. */
+export function aggregateSessionSavings(
+    measurements: readonly SessionMeasurement[],
+): SessionSavingsSummary {
+    const main = measurements[0];
+    if (!main) throw new RangeError("Session savings require a main session");
+    const reference = main.assumptions.inputPricePer1M;
+    const summaries = measurements.map((s) => inDisplayUnits(s, reference));
+    const sum = (read: Metric) => summaries.reduce((total, s) => total + read(s), 0);
+    const actual = sum((s) => s.actualEquivTokens);
+    const net = sum((s) => s.netEquivTokens);
+    const active = summaries.some((s) => s.status !== "idle");
+    const settled = summaries.some((s) => s.status !== "idle" && s.status !== "pending");
+    const outcome = summaries.length === 1 ? main : savingsOutcome(actual, net, active, settled);
+    const routes = new Set(
+        summaries.map((s) => s.assumptions.routeLabel).filter((r) => r !== null),
+    );
+    const prompts = sum((s) => s.cache.totalPromptTokens);
+    const hits = sum((s) => s.cache.totalCacheReadTokens);
+
+    return {
+        version: 1,
+        status: outcome.status,
+        stepCount: sum((s) => s.stepCount),
+        idleTtlExpiries: sum((s) => s.idleTtlExpiries),
+        assumptions: {
+            ...main.assumptions,
+            multiModel: routes.size > 1 || summaries.some((s) => s.assumptions.multiModel),
+        },
+        actualEquivTokens: Math.round(actual) || 0,
+        counterfactualEquivTokens: Math.round(outcome.counterfactualEquivTokens) || 0,
+        netEquivTokens: Math.round(net) || 0,
+        savingsPercent: Math.round(outcome.savingsPercent * 10) / 10 || 0,
+        rawInputSaved: Math.round(sum((s) => s.rawInputSaved)) || 0,
+        ...sumBreakdowns(main, sum),
+        cache: {
+            sessionHitRate: prompts > 0 ? hits / prompts : null,
+            latestHitRate: main.cache.latestHitRate,
+            totalPromptTokens: Math.round(prompts),
+            totalCacheReadTokens: Math.round(hits),
+            totalUncachedTokens: Math.round(sum((s) => s.cache.totalUncachedTokens)),
+            totalOutputTokens: Math.round(sum((s) => s.cache.totalOutputTokens)),
+        },
+        currency: sumCurrency(summaries, reference),
     };
 }

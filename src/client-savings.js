@@ -74,6 +74,7 @@ const SAVINGS_CSS = `
 }
 .dsh-fold-sav-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
@@ -88,6 +89,42 @@ const SAVINGS_CSS = `
     display: inline-flex;
     align-items: center;
     gap: 2px;
+    margin-left: auto;
+}
+.dsh-fold-sav-subagents {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 7px;
+    height: 24px;
+    border: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.22));
+    border-radius: 6px;
+    background: transparent;
+    color: var(--dsw-alias-label-secondary, #4b5563);
+    font-size: 11px;
+    cursor: pointer;
+}
+.dsh-fold-sav-subagents::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border: 1px solid currentColor;
+    border-radius: 50%;
+}
+.dsh-fold-sav-subagents:hover {
+    background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.14));
+}
+.dsh-fold-sav-subagents[aria-pressed="true"] {
+    color: var(--dsw-alias-label-primary, inherit);
+    background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 15%, transparent);
+}
+.dsh-fold-sav-subagents[aria-pressed="true"]::before {
+    background: var(--dsw-alias-state-success-primary, #16a34a);
+    border-color: transparent;
+}
+.dsh-fold-sav-incomplete {
+    margin-bottom: 8px;
+    color: var(--dsw-alias-state-warn-label, #d97706);
 }
 .dsh-fold-sav-iconbtn {
     display: inline-flex;
@@ -243,6 +280,8 @@ Object.assign(zh, {
     savingsTitle: "上下文与缓存统计",
     savingsTriggerAria: "查看当前会话上下文与缓存统计",
     savingsRefresh: "刷新",
+    savingsIncludeSubagents: "包含子代理",
+    savingsIncomplete: "有 {n} 个子代理无法统计",
     savingsClose: "关闭",
     savingsLoading: "正在计算当前会话统计…",
     savingsError: "暂时无法读取会话统计",
@@ -292,6 +331,8 @@ Object.assign(en, {
     savingsTitle: "Context & Cache Stats",
     savingsTriggerAria: "Inspect context and cache statistics for this session",
     savingsRefresh: "Refresh",
+    savingsIncludeSubagents: "Include subagents",
+    savingsIncomplete: "Subagents unavailable: {n}",
     savingsClose: "Close",
     savingsLoading: "Calculating session statistics…",
     savingsError: "Unable to load session statistics",
@@ -429,10 +470,67 @@ function CloseIcon() {
     );
 }
 
+function createSubagentPreference() {
+    const key = "dsh-fold-context.savings.includeSubagents";
+    const listeners = new Set();
+    let enabled = false;
+    let unsaved = false;
+
+    function readPreference(event) {
+        if (event && event.key !== key && event.key !== null) return;
+        try {
+            const storage = window.localStorage;
+            if (!storage || (event?.storageArea && event.storageArea !== storage)) return;
+            const next = storage.getItem(key) === "true";
+            unsaved = false;
+            if (enabled === next) return;
+            enabled = next;
+        } catch (error) {
+            console.warn("[dsh-fold-context] Cannot read subagent preference", error);
+            return;
+        }
+        for (const listener of listeners) listener();
+    }
+
+    return {
+        getSnapshot() {
+            if (!listeners.size && !unsaved) readPreference();
+            return enabled;
+        },
+        subscribe(listener) {
+            if (!listeners.size) {
+                window.addEventListener("storage", readPreference);
+                if (!unsaved) readPreference();
+            }
+            listeners.add(listener);
+            return () => {
+                listeners.delete(listener);
+                if (!listeners.size) window.removeEventListener("storage", readPreference);
+            };
+        },
+        toggle() {
+            enabled = !enabled;
+            try {
+                const storage = window.localStorage;
+                storage?.setItem(key, String(enabled));
+                unsaved = !storage;
+            } catch (error) {
+                unsaved = true;
+                console.warn("[dsh-fold-context] Cannot save subagent preference", error);
+            }
+            for (const listener of listeners) listener();
+        },
+    };
+}
+
 function createSessionSavingsAction(savingsCtx, useText) {
-    function fetchSessionSavings(sessionId) {
+    const subagentPreference = createSubagentPreference();
+
+    function fetchSessionSavings(sessionId, includeSubagents) {
         return savingsCtx.connection.rpc
-            .call("/api", "foldContextSettings/sessionSavings", { args: { sessionId } })
+            .call("/api", "foldContextSettings/sessionSavings", {
+                args: { sessionId, includeSubagents },
+            })
             .then((res) => {
                 if (res && res.ok === true) return res.value;
                 if (res && res.ok === false) {
@@ -440,6 +538,57 @@ function createSessionSavingsAction(savingsCtx, useText) {
                 }
                 return res;
             });
+    }
+
+    function createSavingsLoader(sessionId, includeSubagents, setResponse) {
+        let disposed = false;
+        let inFlight = false;
+        let refreshPending = false;
+        let popoverOpen;
+        let wasRunning = false;
+        let timer;
+
+        async function refresh() {
+            if (disposed) return;
+            if (inFlight) {
+                refreshPending = true;
+                return;
+            }
+            clearTimeout(timer);
+            inFlight = true;
+            setResponse((previous) => (previous?.error ? null : previous));
+            try {
+                const data = await fetchSessionSavings(sessionId, includeSubagents);
+                if (!disposed) setResponse({ sessionId, includeSubagents, data });
+            } catch (error) {
+                if (!disposed) setResponse({ sessionId, includeSubagents, error });
+            }
+            inFlight = false;
+            if (disposed) return;
+            if (refreshPending) {
+                refreshPending = false;
+                return refresh();
+            }
+            if (popoverOpen) timer = setTimeout(refresh, 15000);
+        }
+
+        return {
+            refresh,
+            update(open, running) {
+                // The title badge also needs initial and end-of-run totals when closed.
+                const initial = popoverOpen === undefined;
+                const opened = open && !popoverOpen;
+                const finished = wasRunning && !running;
+                popoverOpen = open;
+                wasRunning = running;
+                if (!open) clearTimeout(timer);
+                if (initial || finished || (opened && !inFlight)) refresh();
+            },
+            dispose() {
+                disposed = true;
+                clearTimeout(timer);
+            },
+        };
     }
 
     function StatRow({ label, value, tone }) {
@@ -468,58 +617,33 @@ function createSessionSavingsAction(savingsCtx, useText) {
             openState === "open" && typeof sessionId === "string" && sessionId.length > 0;
 
         const [open, setOpen] = React.useState(false);
-        const [data, setData] = React.useState(null);
-        const [loading, setLoading] = React.useState(false);
-        const [error, setError] = React.useState(null);
+        const includeSubagents = React.useSyncExternalStore(
+            subagentPreference.subscribe,
+            subagentPreference.getSnapshot,
+        );
+        const [response, setResponse] = React.useState(null);
         const [pos, setPos] = React.useState({ top: 52, left: 16 });
 
         const rootRef = React.useRef(null);
         const triggerRef = React.useRef(null);
         const popRef = React.useRef(null);
-        const reqGen = React.useRef(0);
-        const lastLoadedSession = React.useRef(null);
-        const wasRunning = React.useRef(running);
-
-        const load = React.useCallback(() => {
-            if (!sessionId) return;
-            const gen = ++reqGen.current;
-            setLoading(true);
-            setError(null);
-            fetchSessionSavings(sessionId)
-                .then((summary) => {
-                    if (reqGen.current !== gen) return;
-                    setData(summary || null);
-                    setLoading(false);
-                })
-                .catch((err) => {
-                    if (reqGen.current !== gen) return;
-                    setError(err instanceof Error ? err.message : String(err));
-                    setLoading(false);
-                });
-        }, [sessionId]);
+        const loader = React.useRef(null);
+        const load = () => loader.current?.refresh();
 
         React.useEffect(() => {
             if (!visible) return;
-            if (lastLoadedSession.current !== sessionId) {
-                lastLoadedSession.current = sessionId;
-                setData(null);
-                setError(null);
-            }
-            load();
-            if (!open) return;
-            const timer = setInterval(load, 15000);
-            return () => clearInterval(timer);
-        }, [visible, sessionId, open, load]);
+            const scope = createSavingsLoader(sessionId, includeSubagents, setResponse);
+            loader.current = scope;
+            return () => {
+                scope.dispose();
+                loader.current = null;
+            };
+        }, [visible, sessionId, includeSubagents]);
 
         React.useEffect(() => {
             if (!visible && open) setOpen(false);
-        }, [visible, open]);
-
-        React.useEffect(() => {
-            const prev = wasRunning.current;
-            wasRunning.current = running;
-            if (visible && prev && !running) load();
-        }, [visible, running, load]);
+            loader.current?.update(open, running);
+        }, [visible, sessionId, includeSubagents, open, running]);
 
         const updatePosition = React.useCallback(() => {
             const el = triggerRef.current;
@@ -562,6 +686,12 @@ function createSessionSavingsAction(savingsCtx, useText) {
 
         if (!visible) return null;
 
+        // Effects run after paint, so never render results from a different scope.
+        const current =
+            response?.sessionId === sessionId && response.includeSubagents === includeSubagents
+                ? response
+                : null;
+        const data = current?.data;
         const status = data?.status || "idle";
         const attentionInvest =
             status === "cost" &&
@@ -579,10 +709,10 @@ function createSessionSavingsAction(savingsCtx, useText) {
         const badgeText = showBadge ? fmtSignedTokens(data.netEquivTokens) : "";
 
         const renderPopoverBody = () => {
-            if (loading && !data) {
+            if (!current) {
                 return h("div", { className: "dsh-fold-sav-sub" }, t("savingsLoading"));
             }
-            if (error && !data) {
+            if ("error" in current) {
                 return h(
                     "div",
                     { className: "dsh-fold-sav-hero" },
@@ -980,6 +1110,16 @@ function createSessionSavingsAction(savingsCtx, useText) {
                               "button",
                               {
                                   type: "button",
+                                  className: "dsh-fold-sav-subagents",
+                                  "aria-pressed": includeSubagents,
+                                  onClick: subagentPreference.toggle,
+                              },
+                              t("savingsIncludeSubagents"),
+                          ),
+                          h(
+                              "button",
+                              {
+                                  type: "button",
                                   className: "dsh-fold-sav-iconbtn",
                                   title: t("savingsRefresh"),
                                   "aria-label": t("savingsRefresh"),
@@ -1000,6 +1140,13 @@ function createSessionSavingsAction(savingsCtx, useText) {
                           ),
                       ),
                   ),
+                  includeSubagents &&
+                      data?.unavailableSubagents > 0 &&
+                      h(
+                          "div",
+                          { className: "dsh-fold-sav-incomplete", role: "status" },
+                          t("savingsIncomplete").replace("{n}", String(data.unavailableSubagents)),
+                      ),
                   renderPopoverBody(),
               )
             : null;

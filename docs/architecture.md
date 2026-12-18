@@ -157,15 +157,24 @@ pressure -> release -> remeasure -> summary if still needed
     - 追踪投影期活跃消息与附件的行内 `<ctx-ref>` 标记数（`inlineTagsEquiv`）、`fold-context-allocation` / `fold-context-ptc-intent` 提醒记录（`remindersEquiv`）以及混合步中的控制与 `context_search` / `context_expand` 恢复调用（`controlAndRecoveryEquiv`）；
     - 随 `compaction/summary` 与 `compaction/prune` 的 `shadowedRange` / `shadowedSeqs` 自动清除已覆盖条目的后续步开销，并跳过已整步计费的 `pureReleaseStep` 与 `sessionSummaryStep`，避免重复扣费；
     - 最终 `netEquivTokens = compNetEquiv + relNetEquiv - overhead.totalEquivTokens`，并在无压缩/释放活动（`idle`）时也保留负的插件开销供核查。
+- **子代理统计范围**：`includeSubagents` 首次默认关闭。同一页面的会话通过 `useSyncExternalStore` 共享选择，首个请求前从 `localStorage` 读取，点击时保存，其他标签页通过 `storage` 事件同步。当前请求结束后才安排下一次轮询，关闭浮窗时取消轮询。浏览器限制存储时，状态仅在本页保留。开启后沿父会话 `subagentCatalog` 投影遍历本地子会话，校验父 ID 和子会话自有的身份记录，按会话 ID 去重。继承的事件用于还原上下文和遮蔽状态，仅分叉后的请求产生新增费用。独立摘要已有用量时立即计费，缺少相邻步骤时收益待结算。各项费用按原模型价格累计，缺价部分保留原等价量，合并时按主会话参考输入价换算并统一舍入。整体命中率按 token 加权，最近一步仍取主会话。读取失败或身份无法核实的分支以 `unavailableSubagents` 提示。
 - **Web 挂载与展示契约**：`SessionSavingsAction` 通过 `id: "dsh-fold-context-savings"`（`order: -5`）注册到 `conversation.session.header.utilities` 列表 slot，使用 `useDocumentPortal()` 将浮窗挂载至文档顶层，监听 `useSession((s) => s?.running)` 下降沿自动刷新，浮窗分区呈现「实测」三栏指标与「反事实估算」及三类明细（摘要压缩 / 内联释放 / 插件自身开销）。
 
 ## 归档与恢复
 
 `context_search` 对会话原始正文做字面子串搜索，支持角色与工具名过滤、分页与游标校验。`context_expand` 按类型化 ID 分页恢复文字或校验并恢复图片/文件句柄，不撤销原有释放或摘要状态。已确认 `released` 的条目附带账本记录的 `releaseReason`（附件优先自身原因，其次所属消息原因）。
 
-## 配置所有权与旧版配置迁移
+## 配置所有权、预设开关与旧版配置迁移
 
-profile 根条目 `fold-context-backend` 是唯一配置源，持有三个 `.volatile()` 顶级字段：`defaults`（`[通用]` 基线）、`models`（按 `provider + model` 精确覆盖全套参数的数组）与 `prompts`（共享摘要提示词库），全部通过 DSH 原生 `remote.settings.describe` / `remote.settings.mutate` 原子读写并受修订号保护。各 Agent 预设内的 `dsh-fold-context` 引擎条目仅负责挂载压缩服务，**不接受任何配置字段**。
+profile 根条目 `fold-context-backend` 是唯一参数配置源，持有三个 `.volatile()` 顶级字段：`defaults`（`[通用]` 基线）、`models`（按 `provider + model` 精确覆盖全套参数的数组）与 `prompts`（共享摘要提示词库），全部通过 DSH 原生 `remote.settings.describe` / `remote.settings.mutate` 原子读写并受修订号保护。各 Agent 预设内的 `dsh-fold-context` 引擎条目仅负责挂载压缩服务，**不接受任何配置字段**。
+
+### 预设启用开关（`preset-switches.ts`）
+
+`FoldContextSettings` 额外暴露 `@Remote("presetSwitches")` 与 `@Remote("setPresetEnabled")` 两个远程方法，支撑 Web 设置页的 **预设启用** 标签页（`src/client-presets.js`）：
+
+- 读取 `agentPresets.list()` 与 `configEditor.entries()`，通过 `inspectPresetPlugins` 检查每个预设的压缩引擎状态（`fold` / `basic` / `none` / `other` / `unreadable`），并允许无关兄弟插件保留 `!!js` 条件表达式。
+- 启用时原位替换继承的 Basic 引擎；若 Basic 有自定义覆盖，则在零配置 Fold 旁保留停用的 Basic，关闭时原样恢复。无压缩组时追加标准组。插入 Fold 时用引擎 ID 区分原本无引擎、无压缩组和无 `plugins` 字段的情况，关闭时保留用户原有覆盖，只有仍与自动生成结构完全一致的新增组才整体移除。
+- `presetYamlGuard` 按 `ConfigEditor` 的实际写入层检查 profile 或 home 补丁中的跨节点 YAML 引用。保存时再次检查引用与 SHA-256 `revision`，拒绝覆盖第三方引擎、动态挂载条件、ID 冲突或引擎所属组不明确的结构。
 
 引擎在安全决策边界按当前会话 `(provider, model)` 逐字段执行 **模型覆盖 → `[通用]`（`defaults`）→ 插件内置默认值** 解析（`resolveProfileForRoute`）；其中 `targetTokens` 与 `inputPricePer1M` 支持在单模型档案上显式设置为 `null` 以覆盖 `[通用]` 恢复缺省。进行中的摘要事务保留原有快照不受并发刷新影响。
 

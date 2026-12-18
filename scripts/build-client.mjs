@@ -43,8 +43,8 @@ if (original.split(savingsMarker).length !== 2)
     throw new Error("Expected one savings view injection point");
 const policyClient = (
     await Promise.all(
-        ["client-policy.js", "client-prompts.js", "client-settings.js"].map((name) =>
-            readFile(resolve(root, "src", name), "utf8"),
+        ["client-policy.js", "client-prompts.js", "client-presets.js", "client-settings.js"].map(
+            (name) => readFile(resolve(root, "src", name), "utf8"),
         ),
     )
 ).join("\n");

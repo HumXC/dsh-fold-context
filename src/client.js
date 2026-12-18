@@ -712,6 +712,7 @@ window.__ModuleLoader__.load({
             artwork,
             summarySettingsNamespace,
             parseBackendSettingsValue,
+            parsePresetSwitches,
             summarySettingsCatalog,
             DEFAULT_PROFILE,
             normalizeProfileSettings,
@@ -1279,6 +1280,20 @@ window.__ModuleLoader__.load({
                                     new SummarySettingsController({
                                         settings: settingsCtx.remote.settings,
                                         models: settingsCtx.remote.models,
+                                        foldContextSettings: {
+                                            presetSwitches: () =>
+                                                settingsCtx.connection.rpc.call(
+                                                    "/api",
+                                                    "foldContextSettings/presetSwitches",
+                                                    { args: {} },
+                                                ),
+                                            setPresetEnabled: (presetId, enabled, revision) =>
+                                                settingsCtx.connection.rpc.call(
+                                                    "/api",
+                                                    "foldContextSettings/setPresetEnabled",
+                                                    { args: { presetId, enabled, revision } },
+                                                ),
+                                        },
                                     }),
                             );
                             const state = React.useSyncExternalStore(
@@ -1298,6 +1313,11 @@ window.__ModuleLoader__.load({
                                             controller.loadSettings();
                                         } else {
                                             controller.loadCatalog();
+                                            if (
+                                                controller.state.page === "presets" ||
+                                                controller.state.presetsStatus !== "idle"
+                                            )
+                                                controller.loadPresetSwitches();
                                         }
                                     }),
                                 );
